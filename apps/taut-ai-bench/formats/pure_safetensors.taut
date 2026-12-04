@@ -4,9 +4,9 @@
 // Parses the 8-byte LE header length + JSON tensor index into an O(1) open-addressed
 // FNV-1a hash table mapping `tensor_name -> absolute byte offset` in the mmap'd file!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
 
 pub record StTensor {
     name     Text

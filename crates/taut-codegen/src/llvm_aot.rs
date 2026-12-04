@@ -2879,6 +2879,10 @@ pub fn emit_llvm_ir_units_with_build_options(
         ir.push_str("declare i64 @taut_rt_print_float(i64)\n");
         ir.push_str("declare i64 @taut_rt_print_bool(i64)\n");
         ir.push_str("declare i64 @taut_rt_print_text(i64)\n");
+        ir.push_str("declare i64 @taut_rt_print_int_part(i64)\n");
+        ir.push_str("declare i64 @taut_rt_print_float_part(i64)\n");
+        ir.push_str("declare i64 @taut_rt_print_bool_part(i64)\n");
+        ir.push_str("declare i64 @taut_rt_print_text_part(i64)\n");
         ir.push_str("declare i64 @taut_rc_alloc(i64, i64)\n");
         ir.push_str("declare void @taut_rc_set_rc_mask(i64, i64)\n");
         ir.push_str("declare i64 @taut_rc_inc(i64)\n");
@@ -11451,14 +11455,25 @@ impl<'a> LlvmFnGen<'a> {
                     }
                     if matches!(
                         fname.as_str(),
-                        "print_int" | "__print_int" | "__print_float" | "__print_bool" | "__print_text"
+                        "__print_int"
+                            | "__print_float"
+                            | "__print_bool"
+                            | "__print_text"
+                            | "__print_int_part"
+                            | "__print_float_part"
+                            | "__print_bool_part"
+                            | "__print_text_part"
                     ) && args.len() == 1
                     {
                         let rt_sym = match fname.as_str() {
-                            "print_int" | "__print_int" => "@taut_rt_print_int",
+                            "__print_int" => "@taut_rt_print_int",
                             "__print_float" => "@taut_rt_print_float",
                             "__print_bool" => "@taut_rt_print_bool",
                             "__print_text" => "@taut_rt_print_text",
+                            "__print_int_part" => "@taut_rt_print_int_part",
+                            "__print_float_part" => "@taut_rt_print_float_part",
+                            "__print_bool_part" => "@taut_rt_print_bool_part",
+                            "__print_text_part" => "@taut_rt_print_text_part",
                             _ => unreachable!(),
                         };
                         let mut temps = Vec::new();

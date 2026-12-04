@@ -1,11 +1,13 @@
 // packages/taut-web/service.taut — Formally Verified Web/Server Contracts, Rate Limiter & SQL Safety
 // Standalone ecosystem package (extractable to independent Git repo per ADR-0008).
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/encoding/json.taut"
-import "std/text/builder.taut"
-import "std/db/ddl.taut"
+import std.core.types
+import std.core.ops
+import std.encoding.json
+import std.text.builder
+import std.db.ddl
+import std.math
+import std.text.text
 
 pub attr api_endpoint(spec Text)
 
@@ -16,7 +18,7 @@ pub attr api_endpoint(spec Text)
 @derive(SqlDdl, Eq, Display)
 pub record AccountEntity {
     @primary_key
-    id          Positive
+    id          types.Positive
     @unique
     @sql_col("account_email")
     email       Text
@@ -79,24 +81,24 @@ pub record ApiEnvelope {
 
 /// Verified token-bucket rate limiter: dependent record invariant guarantees `0 <= tokens <= capacity`!
 pub record RateLimiter {
-    capacity   Positive
+    capacity   types.Positive
     tokens     Int where self >= 0 && self <= capacity
-    refill_per Positive
+    refill_per types.Positive
 }
 
 impl RateLimiter {
-    pub pure fn new(capacity Positive, refill_per Positive) RateLimiter {
+    pub pure fn new(capacity types.Positive, refill_per types.Positive) RateLimiter {
         RateLimiter { capacity = capacity, tokens = capacity, refill_per = refill_per }
     }
 
-    pub pure fn refill(self, ticks NonNegative) RateLimiter {
+    pub pure fn refill(self, ticks types.NonNegative) RateLimiter {
         let cap = self.capacity
         let added = self.tokens + ticks * self.refill_per
-        let next = clamp(added, 0, cap)
+        let next = math.clamp(added, 0, cap)
         RateLimiter { capacity = cap, tokens = next, refill_per = self.refill_per }
     }
 
-    pub pure fn try_acquire(self, cost Positive) (RateLimiter, Bool) {
+    pub pure fn try_acquire(self, cost types.Positive) (RateLimiter, Bool) {
         if self.tokens >= cost {
             let rem = self.tokens - cost
             (RateLimiter { capacity = self.capacity, tokens = rem, refill_per = self.refill_per }, true)
@@ -122,7 +124,7 @@ pub pure fn build_select_by_keys(
     requires len(columns) > 0 && len(keys) == len(values)
     ensures len(result.params) == len(keys)
 {
-    var b = TextBuilder.new()
+    var b = builder.TextBuilder.new()
     b.push("SELECT ")
     var i = 0
     while i < len(columns) {
@@ -139,7 +141,7 @@ pub pure fn build_select_by_keys(
             if j > 0 { b.push(" AND ") }
             b.push(keys[j])
             b.push(" = $")
-            b.push(int_to_text(j + 1))
+            b.push(text.int_to_text(j + 1))
             j += 1
         }
     }
@@ -161,11 +163,11 @@ pub enum OrderEvent {
 }
 
 pub record OrderWorkflow {
-    order_id Positive
+    order_id types.Positive
     stage    OrderStage
 }
 
-impl StateMachine for OrderWorkflow {
+impl ops.StateMachine for OrderWorkflow {
     type Event = OrderEvent
     type Rejection = Text
 

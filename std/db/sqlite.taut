@@ -1,7 +1,7 @@
 // std/db/sqlite.taut — Production SQLite3 C-FFI Driver + Refinement-to-SQL `CHECK` DDL Builder
 
-import "std/core/ops.taut"
-import "std/text/builder.taut"
+import std.core.ops
+import std.text.builder
 
 @link("sqlite3")
 extern "C" fn sqlite3_open(filename Ptr[UInt8], pp_db MutPtr[MutPtr[CVoid]]) CInt
@@ -41,7 +41,7 @@ pub record SqliteDb {
 
 /// Builds a `CREATE TABLE IF NOT EXISTS` DDL embedding Taut refinement `CHECK(...)` constraints.
 pub pure fn sql_create_table_ddl(table Text, columns List[Text], check_constraints List[Text]) Text {
-    var b = TextBuilder.new()
+    var b = builder.TextBuilder.new()
     b.push("CREATE TABLE IF NOT EXISTS ")
     b.push(table)
     b.push(" (")
@@ -151,7 +151,7 @@ impl SqliteDb {
     }
 }
 
-impl Drop for SqliteDb {
+impl ops.Drop for SqliteDb {
     fn drop(inout self) {
         if atomic_swap(self.open_state, 0, 3) != 0 {
             unsafe {

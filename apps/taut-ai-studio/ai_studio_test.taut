@@ -2,11 +2,11 @@
 // Verifies RFC 2083 PNG encoder + Prompt-Steered 3D PBR Raytracer, OpenAI Chat/Image JSON & SSE Codecs,
 // Refinement Bounds, Base64 PNG Encoding, and Live HTTP Studio Server!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/sync/sync.taut"
-import "std/net/http.taut"
-import "std/web/app.taut"
+import std.core.types
+import std.text.text
+import std.sync.sync
+import std.net.http
+import std.web.app as webapp
 
 test fn test_ai_studio_png_encoder_pbr_raytracer_and_openai_api() {
     // 1. Verify Pure-Taut RFC 2083 PNG Encoder + 3D PBR Raytracer!
@@ -34,8 +34,8 @@ test fn test_ai_studio_png_encoder_pbr_raytracer_and_openai_api() {
     assert done.contains("\"tok_per_sec\":94.5") && done.contains("data: [DONE]")
 
     // 4. Verify live HTTP loopback OpenAI `/v1/images/generations` & Web UI `/`!
-    let app = web_app_new()
-        .get("/", |ctx| http_response(200, "text/html; charset=utf-8", studio_ui_html("Llama-3.2-1B-Q4_0", true)))
+    let app = webapp.web_app_new()
+        .get("/", |ctx| http.http_response(200, "text/html; charset=utf-8", studio_ui_html("Llama-3.2-1B-Q4_0", true)))
         .post("/v1/images/generations", |ctx| {
             let (prompt, _, w, h, _, err) = parse_image_payload(ctx.body())
             if len(err) > 0 { return ctx.bad_request(err) }
@@ -44,16 +44,16 @@ test fn test_ai_studio_png_encoder_pbr_raytracer_and_openai_api() {
         })
     let port_box = atomic_new(0)
     let stop_flag = atomic_new(0)
-    let srv = thread_start(|| app.serve("127.0.0.1:0", 2, port_box, stop_flag))
+    let srv = sync.thread_start(|| app.serve("127.0.0.1:0", 2, port_box, stop_flag))
     var port = 0
     while port == 0 {
-        port = port_box.load(ORDER_SEQ_CST)
-        if port == 0 { sleep_ms(2) }
+        port = port_box.load(sync.ORDER_SEQ_CST)
+        if port == 0 { sync.sleep_ms(2) }
     }
-    var conn = match http_connect("127.0.0.1:" ++ int_to_text(port)) {
+    var conn = match http.http_connect("127.0.0.1:" ++ text.int_to_text(port)) {
         Ok(c) => c
         Err(_) => {
-            stop_flag.store(1, ORDER_SEQ_CST)
+            stop_flag.store(1, sync.ORDER_SEQ_CST)
             let _ = srv.join()
             assert false
             return
@@ -68,6 +68,6 @@ test fn test_ai_studio_png_encoder_pbr_raytracer_and_openai_api() {
         Err(_) => { assert false }
     }
     let _ = net_close(conn.fd)
-    stop_flag.store(1, ORDER_SEQ_CST)
+    stop_flag.store(1, sync.ORDER_SEQ_CST)
     let _ = srv.join()
 }

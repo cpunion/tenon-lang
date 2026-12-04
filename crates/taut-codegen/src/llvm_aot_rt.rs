@@ -272,6 +272,35 @@ int64_t taut_rt_print_text(int64_t s) {
     return 0;
 }
 
+int64_t taut_rt_print_int_part(int64_t v) {
+    printf("%lld ", (long long)v);
+    return v;
+}
+
+int64_t taut_rt_print_float_part(int64_t bits) {
+    union { double d; int64_t i; } u;
+    u.i = bits;
+    double d = (u.d == 0.0) ? 0.0 : u.d;
+    printf("%.15g ", d);
+    return 0;
+}
+
+int64_t taut_rt_print_bool_part(int64_t v) {
+    fputs(v ? "true " : "false ", stdout);
+    return 0;
+}
+
+int64_t taut_rt_print_text_part(int64_t s) {
+    if (s != 0) {
+        TautObj* hdr = (TautObj*)(uintptr_t)s;
+        if (hdr->len > 0) {
+            fwrite((const void*)hdr->fields, 1, (size_t)hdr->len, stdout);
+        }
+    }
+    fputc(' ', stdout);
+    return 0;
+}
+
 #define TAUT_FREELIST_MAX_CAP 8
 #define TAUT_FREELIST_LIMIT 512
 

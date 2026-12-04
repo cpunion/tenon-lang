@@ -16,12 +16,12 @@
 //       * `EmbeddingQ8`, `SwiGLUMLP`, `PagedGQAAttn`
 //       * `LlamaBlock` (`impl GpuModule`), `LlamaModel` (composed with `Sequential`!)
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "gpu_rt.taut"
-import "../formats/pure_gguf.taut"
-import "../formats/tensor_nn.taut"
-import "../formats/vllm_scheduler.taut"
+import std.core.types
+import std.text.text
+import gpu_rt
+import formats.pure_gguf
+import formats.tensor_nn
+import formats.vllm_scheduler
 
 // =========================================================================
 // 1. Execution Context & Core `GpuModule` Interface
@@ -32,8 +32,8 @@ pub const EXEC_DECODE_BATCH Int = 1
 pub const EXEC_PREFILL      Int = 2
 
 pub record GpuContext {
-    pipes            AiPipelines
-    arena            ArenaAlloc
+    pipes            gpu_rt.AiPipelines
+    arena            tensor_nn.ArenaAlloc
     b_split          Int
     // PagedAttention KV-cache & per-step metadata bindings (set once per forward step!)
     exec_mode        Int
@@ -58,18 +58,18 @@ pub record GpuContext {
 
 impl GpuContext {
     pub fn new(
-        pipes AiPipelines,
+        pipes gpu_rt.AiPipelines,
         arena_bytes Int,
         split_bytes Int,
         max_batch Int,
     ) GpuContext {
         // Compact single MTLBuffer scratch arena (reused O(1) across all layers via mark()/rewind()).
         let cap = if arena_bytes > 0 { arena_bytes } else { 32 * 1024 * 1024 }
-        let slab = gpu_buf_alloc(cap)
+        let slab = gpu_rt.gpu_buf_alloc(cap)
         GpuContext {
             pipes = pipes,
-            arena = ArenaAlloc.new(slab, cap),
-            b_split = gpu_buf_alloc(split_bytes),
+            arena = tensor_nn.ArenaAlloc.new(slab, cap),
+            b_split = gpu_rt.gpu_buf_alloc(split_bytes),
             exec_mode = EXEC_DECODE_B1,
             b_kpool = 0,
             b_vpool = 0,
@@ -84,16 +84,16 @@ impl GpuContext {
             b_slens = 0,
             max_blks_per_seq = 64,
             prefill_start = 0,
-            b_pv = gpu_buf_alloc(max_batch * 256 * 4),
-            b_pi = gpu_buf_alloc(max_batch * 256 * 4),
-            b_tok = gpu_buf_alloc(max_batch * 4),
+            b_pv = gpu_rt.gpu_buf_alloc(max_batch * 256 * 4),
+            b_pi = gpu_rt.gpu_buf_alloc(max_batch * 256 * 4),
+            b_tok = gpu_rt.gpu_buf_alloc(max_batch * 4),
         }
     }
 
     /// Multi-slab GPU context rotating allocations across distinct MTLBuffers to avoid false
     /// per-buffer Metal hazard barriers between parallel Q/K/V and Gate/Up projections!
     pub fn new_multi_slab(
-        pipes AiPipelines,
+        pipes gpu_rt.AiPipelines,
         n_slabs Int,
         slab_bytes Int,
         split_bytes Int,
@@ -104,13 +104,13 @@ impl GpuContext {
         var slabs List[Int] = []
         var i = 0
         while i < count {
-            slabs = push(slabs, gpu_buf_alloc(cap))
+            slabs = push(slabs, gpu_rt.gpu_buf_alloc(cap))
             i += 1
         }
         GpuContext {
             pipes = pipes,
-            arena = ArenaAlloc.new_slabs(slabs, cap),
-            b_split = gpu_buf_alloc(split_bytes),
+            arena = tensor_nn.ArenaAlloc.new_slabs(slabs, cap),
+            b_split = gpu_rt.gpu_buf_alloc(split_bytes),
             exec_mode = EXEC_DECODE_B1,
             b_kpool = 0,
             b_vpool = 0,
@@ -125,22 +125,22 @@ impl GpuContext {
             b_slens = 0,
             max_blks_per_seq = 64,
             prefill_start = 0,
-            b_pv = gpu_buf_alloc(max_batch * 256 * 4),
-            b_pi = gpu_buf_alloc(max_batch * 256 * 4),
-            b_tok = gpu_buf_alloc(max_batch * 4),
+            b_pv = gpu_rt.gpu_buf_alloc(max_batch * 256 * 4),
+            b_pi = gpu_rt.gpu_buf_alloc(max_batch * 256 * 4),
+            b_tok = gpu_rt.gpu_buf_alloc(max_batch * 4),
         }
     }
 
     pub fn free(self) {
         var i = 0
         while i < len(self.arena.slabs) {
-            gpu_buf_free(self.arena.slabs[i])
+            gpu_rt.gpu_buf_free(self.arena.slabs[i])
             i += 1
         }
-        gpu_buf_free(self.b_split)
-        gpu_buf_free(self.b_pv)
-        gpu_buf_free(self.b_pi)
-        gpu_buf_free(self.b_tok)
+        gpu_rt.gpu_buf_free(self.b_split)
+        gpu_rt.gpu_buf_free(self.b_pv)
+        gpu_rt.gpu_buf_free(self.b_pi)
+        gpu_rt.gpu_buf_free(self.b_tok)
     }
 
     pub pure fn reset_arena(inout self) {
@@ -151,7 +151,7 @@ impl GpuContext {
 /// Universal PyTorch-style GPU Neural Network Module Interface!
 /// Supports BOTH static generic monomorphization (`[M GpuModule]`) AND heterogeneous `List[dyn GpuModule]` (`Sequential`)!
 pub interface GpuModule {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor
 }
 
 // =========================================================================
@@ -177,7 +177,7 @@ impl Sequential {
 }
 
 impl GpuModule for Sequential {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         var cur = x
         var i = 0
         while i < len(self.layers) {
@@ -199,17 +199,17 @@ impl Residual {
 }
 
 impl GpuModule for Residual {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let mark = ctx.arena.mark()
         let y = self.inner.forward(ctx, x)
         let n = x.numel()
-        if x.dtype == DTYPE_F16 && y.dtype == DTYPE_F16 {
+        if x.dtype == tensor_nn.DTYPE_F16 && y.dtype == tensor_nn.DTYPE_F16 {
             let _ = unsafe {
                 tn_gpu_dispatch(
                     ctx.pipes.add_vec_f16,
                     x.buf, x.off, y.buf, y.off, x.buf, x.off, 0, 0, 0, 0, 0, 0, 3,
                     n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n, 256), 1, 1, 256, 1, 1,
+                    gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
                 )
             }
         } else {
@@ -218,7 +218,7 @@ impl GpuModule for Residual {
                     ctx.pipes.add_vec,
                     x.buf, x.off, y.buf, y.off, x.buf, x.off, 0, 0, 0, 0, 0, 0, 3,
                     n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n, 256), 1, 1, 256, 1, 1,
+                    gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
                 )
             }
         }
@@ -232,23 +232,23 @@ impl GpuModule for Residual {
 // =========================================================================
 
 pub record RMSNorm {
-    weight  GpuTensor
+    weight  tensor_nn.GpuTensor
     d_model Int
     eps     Float
 }
 
 impl RMSNorm {
-    pub pure fn load(vb VarBuilder, name Text, d_model Int, eps Float) Result[RMSNorm, Text] {
-        match vb.tensor_1d(name, DTYPE_F32, d_model) {
+    pub pure fn load(vb tensor_nn.VarBuilder, name Text, d_model Int, eps Float) Result[RMSNorm, Text] {
+        match vb.tensor_1d(name, tensor_nn.DTYPE_F32, d_model) {
             Ok(w) => Ok(RMSNorm { weight = w, d_model = d_model, eps = eps })
             Err(e) => Err(e)
         }
     }
 
     /// Forward with explicit FP32 output (used for single-stream `k_q8_0_gemv` path).
-    pub fn forward_f32(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    pub fn forward_f32(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let rows = x.d0
-        let out = ctx.arena.alloc_2d(DTYPE_F32, rows, self.d_model)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F32, rows, self.d_model)
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.rmsnorm,
@@ -261,9 +261,9 @@ impl RMSNorm {
     }
 
     /// Forward with direct FP16 output (zero conversion overhead into hardware MMA!).
-    pub fn forward_f16(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    pub fn forward_f16(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let rows = x.d0
-        let out = ctx.arena.alloc_2d(DTYPE_F16, rows, self.d_model)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, rows, self.d_model)
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.rmsnorm_f16,
@@ -278,7 +278,7 @@ impl RMSNorm {
 
 impl GpuModule for RMSNorm {
     /// Auto-selects FP32 (`B=1` GEMV) vs FP16 (`B>=2` / Prefill MMA) based on `ctx.exec_mode`!
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         if ctx.exec_mode == EXEC_DECODE_B1 && x.d0 == 1 {
             self.forward_f32(ctx, x)
         } else {
@@ -288,20 +288,20 @@ impl GpuModule for RMSNorm {
 }
 
 pub record RMSNormF16 {
-    weight  GpuTensor
+    weight  tensor_nn.GpuTensor
     d_model Int
     eps     Float
 }
 
 impl RMSNormF16 {
-    pub pure fn load(vb VarBuilder, d_model Int, eps Float) Result[RMSNormF16, Text] {
-        match vb.tensor_1d("weight", DTYPE_F16, d_model) {
+    pub pure fn load(vb tensor_nn.VarBuilder, d_model Int, eps Float) Result[RMSNormF16, Text] {
+        match vb.tensor_1d("weight", tensor_nn.DTYPE_F16, d_model) {
             Ok(w) => Ok(RMSNormF16 { weight = w, d_model = d_model, eps = eps })
             Err(e) => Err(e)
         }
     }
 
-    pub fn forward_into(self, ctx GpuContext, x GpuTensor, out GpuTensor) GpuTensor {
+    pub fn forward_into(self, ctx GpuContext, x tensor_nn.GpuTensor, out tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let rows = x.d0
         let _ = unsafe {
             tn_gpu_dispatch(
@@ -316,27 +316,27 @@ impl RMSNormF16 {
 }
 
 impl GpuModule for RMSNormF16 {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
-        let out = ctx.arena.alloc_2d(DTYPE_F16, x.d0, self.d_model)
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, x.d0, self.d_model)
         self.forward_into(ctx, x, out)
     }
 }
 
 pub record LayerNorm {
-    weight  GpuTensor
-    bias    GpuTensor
+    weight  tensor_nn.GpuTensor
+    bias    tensor_nn.GpuTensor
     d_model Int
     eps     Float
 }
 
 impl LayerNorm {
-    pub pure fn load(vb VarBuilder, d_model Int, eps Float) Result[LayerNorm, Text] {
-        let w = match vb.tensor_1d("weight", DTYPE_F16, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
-        let b = match vb.tensor_1d("bias", DTYPE_F16, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
+    pub pure fn load(vb tensor_nn.VarBuilder, d_model Int, eps Float) Result[LayerNorm, Text] {
+        let w = match vb.tensor_1d("weight", tensor_nn.DTYPE_F16, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
+        let b = match vb.tensor_1d("bias", tensor_nn.DTYPE_F16, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
         Ok(LayerNorm { weight = w, bias = b, d_model = d_model, eps = eps })
     }
 
-    pub fn forward_into(self, ctx GpuContext, x GpuTensor, out GpuTensor) GpuTensor {
+    pub fn forward_into(self, ctx GpuContext, x tensor_nn.GpuTensor, out tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let rows = x.d0
         let _ = unsafe {
             tn_gpu_dispatch(
@@ -351,24 +351,24 @@ impl LayerNorm {
 }
 
 impl GpuModule for LayerNorm {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let rows = x.d0
-        let out = ctx.arena.alloc_2d(DTYPE_F16, rows, self.d_model)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, rows, self.d_model)
         self.forward_into(ctx, x, out)
     }
 }
 
 pub record SiLU {}
 impl GpuModule for SiLU {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let n = x.numel()
-        let out = ctx.arena.alloc_2d(DTYPE_F16, x.d0, x.d1)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, x.d0, x.d1)
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.silu_f16,
                 x.buf, x.off, out.buf, out.off, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
             )
         }
         out
@@ -377,15 +377,15 @@ impl GpuModule for SiLU {
 
 pub record GELU {}
 impl GpuModule for GELU {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let n = x.numel()
-        let out = ctx.arena.alloc_2d(DTYPE_F16, x.d0, x.d1)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, x.d0, x.d1)
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.gelu_f16,
                 x.buf, x.off, out.buf, out.off, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
             )
         }
         out
@@ -395,15 +395,15 @@ impl GpuModule for GELU {
 /// Exact ERF GELU (`0.5 * x * (1 + erf(x / sqrt(2)))`, matches HuggingFace `"gelu"` / Whisper!).
 pub record GELUExact {}
 impl GpuModule for GELUExact {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let n = x.numel()
-        let out = ctx.arena.alloc_2d(DTYPE_F16, x.d0, x.d1)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, x.d0, x.d1)
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.gelu_exact_f16,
                 x.buf, x.off, out.buf, out.off, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
             )
         }
         out
@@ -412,8 +412,8 @@ impl GpuModule for GELUExact {
 
 /// Hardware-Accelerated 1D Convolution (`K=3, pad=1, stride=1|2`, FP16 IO, FP32 accum) — PyTorch `nn.Conv1d`!
 pub record Conv1d {
-    weight       GpuTensor
-    bias         GpuTensor
+    weight       tensor_nn.GpuTensor
+    bias         tensor_nn.GpuTensor
     in_channels  Int
     out_channels Int
     stride       Int
@@ -421,16 +421,16 @@ pub record Conv1d {
 
 impl Conv1d {
     pub pure fn load(
-        vb VarBuilder,
+        vb tensor_nn.VarBuilder,
         in_channels Int,
         out_channels Int,
         stride Int,
     ) Result[Conv1d, Text] {
-        let w = match vb.tensor_3d("weight", DTYPE_F16, out_channels, in_channels, 3) {
+        let w = match vb.tensor_3d("weight", tensor_nn.DTYPE_F16, out_channels, in_channels, 3) {
             Ok(t) => t
             Err(e) => { return Err(e) }
         }
-        let b = match vb.tensor_1d("bias", DTYPE_F16, out_channels) {
+        let b = match vb.tensor_1d("bias", tensor_nn.DTYPE_F16, out_channels) {
             Ok(t) => t
             Err(e) => { return Err(e) }
         }
@@ -445,17 +445,17 @@ impl Conv1d {
 }
 
 impl GpuModule for Conv1d {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let t_in = x.d0
-        let t_out = ceil_div(t_in, self.stride)
-        let out = ctx.arena.alloc_2d(DTYPE_F16, t_out, self.out_channels)
+        let t_out = gpu_rt.ceil_div(t_in, self.stride)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, t_out, self.out_channels)
         let total = t_out * self.out_channels
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.conv1d_f16,
                 x.buf, x.off, self.weight.buf, self.weight.off, self.bias.buf, self.bias.off, out.buf, out.off, 0, 0, 0, 0, 4,
                 t_in, self.in_channels, self.out_channels, t_out, self.stride, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(total, 4), 1, 1, 128, 1, 1,
+                gpu_rt.ceil_div(total, 4), 1, 1, 128, 1, 1,
             )
         }
         out
@@ -467,7 +467,7 @@ impl GpuModule for Conv1d {
 // =========================================================================
 
 pub record Q8Linear {
-    weight       GpuTensor
+    weight       tensor_nn.GpuTensor
     in_features  Int
     out_features Int
     k_splits     Int
@@ -475,13 +475,13 @@ pub record Q8Linear {
 
 impl Q8Linear {
     pub pure fn load(
-        vb VarBuilder,
+        vb tensor_nn.VarBuilder,
         name Text,
         in_features Int,
         out_features Int,
         k_splits Int,
     ) Result[Q8Linear, Text] {
-        match vb.tensor_2d(name, DTYPE_Q8_0, out_features, in_features) {
+        match vb.tensor_2d(name, tensor_nn.DTYPE_Q8_0, out_features, in_features) {
             Ok(w) => Ok(Q8Linear {
                 weight = w,
                 in_features = in_features,
@@ -492,18 +492,18 @@ impl Q8Linear {
         }
     }
 
-    fn dispatch_into(self, ctx GpuContext, x GpuTensor, out GpuTensor, add_out Int) {
+    fn dispatch_into(self, ctx GpuContext, x tensor_nn.GpuTensor, out tensor_nn.GpuTensor, add_out Int) {
         let m_dim = x.d0
         let n_dim = self.out_features
         let k_dim = self.in_features
         let p = ctx.pipes
-        if m_dim == 1 && x.dtype == DTYPE_F32 {
+        if m_dim == 1 && x.dtype == tensor_nn.DTYPE_F32 {
             let _ = unsafe {
                 tn_gpu_dispatch(
                     p.q8_0_gemv,
                     self.weight.buf, self.weight.off, x.buf, x.off, out.buf, out.off, 0, 0, 0, 0, 0, 0, 3,
                     n_dim, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
                 )
             }
             return
@@ -511,8 +511,8 @@ impl Q8Linear {
         let use_sk = if self.k_splits > 1 && (k_dim % (32 * self.k_splits)) == 0 { self.k_splits } else { 1 }
         let use_batch = m_dim <= 32
         let pipe = if use_batch { p.q8_0_gemm_batch_mma } else { p.q8_0_gemm_mma }
-        let gm = if use_batch { ceil_div(m_dim, 16) } else { ceil_div(m_dim, 64) }
-        let gn = if use_batch { ceil_div(n_dim, 64) } else { ceil_div(n_dim, 16) }
+        let gm = if use_batch { gpu_rt.ceil_div(m_dim, 16) } else { gpu_rt.ceil_div(m_dim, 64) }
+        let gn = if use_batch { gpu_rt.ceil_div(n_dim, 64) } else { gpu_rt.ceil_div(n_dim, 16) }
         if use_sk > 1 {
             let _ = unsafe {
                 tn_gpu_dispatch(
@@ -525,7 +525,7 @@ impl Q8Linear {
                     p.splitk_reduce,
                     ctx.b_split, 0, out.buf, out.off, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                     m_dim * n_dim, use_sk, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(m_dim * n_dim, 256), 1, 1, 256, 1, 1,
+                    gpu_rt.ceil_div(m_dim * n_dim, 256), 1, 1, 256, 1, 1,
                 )
             }
         } else {
@@ -541,21 +541,21 @@ impl Q8Linear {
     }
 
     /// Fused matmul + residual accumulate directly into `dst` (zero extra memory pass!).
-    pub fn forward_add(self, ctx GpuContext, x GpuTensor, dst GpuTensor) GpuTensor {
+    pub fn forward_add(self, ctx GpuContext, x tensor_nn.GpuTensor, dst tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         self.dispatch_into(ctx, x, dst, 1)
         dst
     }
 
     /// Write into caller-supplied pre-allocated buffer (e.g., persistent `b_logits`).
-    pub fn forward_into(self, ctx GpuContext, x GpuTensor, dst GpuTensor) GpuTensor {
+    pub fn forward_into(self, ctx GpuContext, x tensor_nn.GpuTensor, dst tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         self.dispatch_into(ctx, x, dst, 0)
         dst
     }
 }
 
 impl GpuModule for Q8Linear {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
-        let out = ctx.arena.alloc_2d(DTYPE_F32, x.d0, self.out_features)
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F32, x.d0, self.out_features)
         self.dispatch_into(ctx, x, out, 0)
         out
     }
@@ -563,31 +563,31 @@ impl GpuModule for Q8Linear {
 
 /// Zero-Barrier Hardware Tensor-Core FP16 Linear Layer (`Y = X @ W^T (+ bias)`).
 pub record Linear {
-    weight       GpuTensor
-    bias         Option[GpuTensor]
+    weight       tensor_nn.GpuTensor
+    bias         Option[tensor_nn.GpuTensor]
     in_features  Int
     out_features Int
 }
 
 impl Linear {
-    pub pure fn load(vb VarBuilder, in_features Int, out_features Int, with_bias Bool) Result[Linear, Text] {
-        let w = match vb.tensor_2d("weight", DTYPE_F16, out_features, in_features) {
+    pub pure fn load(vb tensor_nn.VarBuilder, in_features Int, out_features Int, with_bias Bool) Result[Linear, Text] {
+        let w = match vb.tensor_2d("weight", tensor_nn.DTYPE_F16, out_features, in_features) {
             Ok(t) => t
             Err(e) => { return Err(e) }
         }
         let b = if with_bias {
-            vb.tensor_opt_1d("bias", DTYPE_F16, out_features)
+            vb.tensor_opt_1d("bias", tensor_nn.DTYPE_F16, out_features)
         } else {
             None
         }
         Ok(Linear { weight = w, bias = b, in_features = in_features, out_features = out_features })
     }
 
-    pub pure fn from_weight(weight GpuTensor, bias Option[GpuTensor], in_features Int, out_features Int) Linear {
+    pub pure fn from_weight(weight tensor_nn.GpuTensor, bias Option[tensor_nn.GpuTensor], in_features Int, out_features Int) Linear {
         Linear { weight = weight, bias = bias, in_features = in_features, out_features = out_features }
     }
 
-    fn dispatch_into(self, ctx GpuContext, x GpuTensor, out GpuTensor, add_out Int) {
+    fn dispatch_into(self, ctx GpuContext, x tensor_nn.GpuTensor, out tensor_nn.GpuTensor, add_out Int) {
         let m_dim = x.d0
         let n_dim = self.out_features
         let k_dim = self.in_features
@@ -602,7 +602,7 @@ impl Linear {
                         ctx.pipes.gemv_f16_fast,
                         x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, out.buf, out.off, 0, 0, 0, 0, 4,
                         n_dim, k_dim, has_b, add_out, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                        ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
+                        gpu_rt.ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
                     )
                 }
             } else {
@@ -611,7 +611,7 @@ impl Linear {
                         ctx.pipes.gemv_f16,
                         x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, out.buf, out.off, 0, 0, 0, 0, 4,
                         n_dim, k_dim, has_b, add_out, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                        ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
+                        gpu_rt.ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
                     )
                 }
             }
@@ -624,7 +624,7 @@ impl Linear {
                     ctx.pipes.gemm_f16,
                     x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, out.buf, out.off, 0, 0, 0, 0, 4,
                     m_dim, n_dim, k_dim, has_b, add_out, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    n_dim / 64, ceil_div(m_dim, 64), 1, 128, 1, 1,
+                    n_dim / 64, gpu_rt.ceil_div(m_dim, 64), 1, 128, 1, 1,
                 )
             }
         } else {
@@ -633,26 +633,26 @@ impl Linear {
                     ctx.pipes.gemm_f16_small,
                     x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, out.buf, out.off, 0, 0, 0, 0, 4,
                     m_dim, n_dim, k_dim, has_b, add_out, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n_dim, 32), ceil_div(m_dim, 32), 1, 128, 1, 1,
+                    gpu_rt.ceil_div(n_dim, 32), gpu_rt.ceil_div(m_dim, 32), 1, 128, 1, 1,
                 )
             }
         }
     }
 
     /// Fused FP16 matmul + residual accumulate directly into `dst`.
-    pub fn forward_add(self, ctx GpuContext, x GpuTensor, dst GpuTensor) GpuTensor {
+    pub fn forward_add(self, ctx GpuContext, x tensor_nn.GpuTensor, dst tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         self.dispatch_into(ctx, x, dst, 1)
         dst
     }
 
     /// Write FP16 matmul result directly into caller-supplied pre-allocated buffer (e.g. KV cache).
-    pub fn forward_into(self, ctx GpuContext, x GpuTensor, dst GpuTensor) GpuTensor {
+    pub fn forward_into(self, ctx GpuContext, x tensor_nn.GpuTensor, dst tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         self.dispatch_into(ctx, x, dst, 0)
         dst
     }
 
     /// Single-row (`M == 1`) FP16 GEMV directly into `Float32` logits buffer (e.g. 51,865-vocab LM head).
-    pub fn forward_f32_into(self, ctx GpuContext, x GpuTensor, dst GpuTensor) GpuTensor {
+    pub fn forward_f32_into(self, ctx GpuContext, x tensor_nn.GpuTensor, dst tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let (has_b, b_buf, b_off) = match self.bias {
             Some(bt) => (1, bt.buf, bt.off)
             None => (0, self.weight.buf, 0)
@@ -663,7 +663,7 @@ impl Linear {
                     ctx.pipes.gemv_f16_f32_fast,
                     x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, dst.buf, dst.off, 0, 0, 0, 0, 4,
                     self.out_features, self.in_features, has_b, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(self.out_features, 8), 1, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(self.out_features, 8), 1, 1, 128, 1, 1,
                 )
             }
         } else {
@@ -672,7 +672,7 @@ impl Linear {
                     ctx.pipes.gemv_f16_f32,
                     x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, dst.buf, dst.off, 0, 0, 0, 0, 4,
                     self.out_features, self.in_features, has_b, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(self.out_features, 4), 1, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(self.out_features, 4), 1, 1, 128, 1, 1,
                 )
             }
         }
@@ -681,8 +681,8 @@ impl Linear {
 }
 
 impl GpuModule for Linear {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
-        let out = ctx.arena.alloc_2d(DTYPE_F16, x.d0, self.out_features)
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, x.d0, self.out_features)
         self.dispatch_into(ctx, x, out, 0)
         out
     }
@@ -698,7 +698,7 @@ pub record LoRALinear {
 }
 
 impl GpuModule for LoRALinear {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let y = self.base.forward(ctx, x)
         let mark = ctx.arena.mark()
         let mid = self.lora_a.forward(ctx, x)
@@ -709,7 +709,7 @@ impl GpuModule for LoRALinear {
                 ctx.pipes.add_vec_f16,
                 y.buf, y.off, delta.buf, delta.off, y.buf, y.off, 0, 0, 0, 0, 0, 0, 3,
                 n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
             )
         }
         ctx.arena.rewind(mark)
@@ -722,37 +722,37 @@ impl GpuModule for LoRALinear {
 // =========================================================================
 
 pub record EmbeddingQ8 {
-    weight  GpuTensor
+    weight  tensor_nn.GpuTensor
     d_model Int
 }
 
 impl EmbeddingQ8 {
-    pub pure fn load(vb VarBuilder, name Text, vocab_size Int, d_model Int) Result[EmbeddingQ8, Text] {
-        match vb.tensor_2d(name, DTYPE_Q8_0, vocab_size, d_model) {
+    pub pure fn load(vb tensor_nn.VarBuilder, name Text, vocab_size Int, d_model Int) Result[EmbeddingQ8, Text] {
+        match vb.tensor_2d(name, tensor_nn.DTYPE_Q8_0, vocab_size, d_model) {
             Ok(w) => Ok(EmbeddingQ8 { weight = w, d_model = d_model })
             Err(e) => Err(e)
         }
     }
 
-    pub fn forward_single(self, ctx GpuContext, tok_id Int, dst GpuTensor) GpuTensor {
+    pub fn forward_single(self, ctx GpuContext, tok_id Int, dst tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.embed_q8_0,
                 self.weight.buf, self.weight.off, dst.buf, dst.off, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 tok_id, self.d_model, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(self.d_model, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(self.d_model, 256), 1, 1, 256, 1, 1,
             )
         }
         dst
     }
 
-    pub fn forward_batch(self, ctx GpuContext, ids_buf Int, n_tok Int, dst GpuTensor) GpuTensor {
+    pub fn forward_batch(self, ctx GpuContext, ids_buf Int, n_tok Int, dst tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.embed_q8_0_batch,
                 self.weight.buf, self.weight.off, ids_buf, 0, dst.buf, dst.off, 0, 0, 0, 0, 0, 0, 3,
                 n_tok, self.d_model, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n_tok * self.d_model, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n_tok * self.d_model, 256), 1, 1, 256, 1, 1,
             )
         }
         dst
@@ -766,14 +766,14 @@ pub record SwiGLUMLP {
 }
 
 impl SwiGLUMLP {
-    pub pure fn load(vb VarBuilder, d_model Int, d_ff Int) Result[SwiGLUMLP, Text] {
+    pub pure fn load(vb tensor_nn.VarBuilder, d_model Int, d_ff Int) Result[SwiGLUMLP, Text] {
         let g = match Q8Linear.load(vb, "ffn_gate.weight", d_model, d_ff, 2) { Ok(x) => x Err(e) => { return Err(e) } }
         let u = match Q8Linear.load(vb, "ffn_up.weight", d_model, d_ff, 2) { Ok(x) => x Err(e) => { return Err(e) } }
         let d = match Q8Linear.load(vb, "ffn_down.weight", d_ff, d_model, 8) { Ok(x) => x Err(e) => { return Err(e) } }
         Ok(SwiGLUMLP { gate = g, up = u, down = d })
     }
 
-    pub fn forward_add(self, inout ctx GpuContext, x GpuTensor, residual GpuTensor) GpuTensor {
+    pub fn forward_add(self, inout ctx GpuContext, x tensor_nn.GpuTensor, residual tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let mark = ctx.arena.mark()
         let g = self.gate.forward(ctx, x)
         let u = self.up.forward(ctx, x)
@@ -784,18 +784,18 @@ impl SwiGLUMLP {
                     ctx.pipes.swiglu_mul,
                     g.buf, g.off, u.buf, u.off, g.buf, g.off, 0, 0, 0, 0, 0, 0, 3,
                     n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n, 256), 1, 1, 256, 1, 1,
+                    gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
                 )
             }
             let _ = self.down.forward_add(ctx, g, residual)
         } else {
-            let act = ctx.arena.alloc_2d(DTYPE_F16, g.d0, g.d1)
+            let act = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, g.d0, g.d1)
             let _ = unsafe {
                 tn_gpu_dispatch(
                     ctx.pipes.swiglu_mul_f16,
                     g.buf, g.off, u.buf, u.off, act.buf, act.off, 0, 0, 0, 0, 0, 0, 3,
                     n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n, 256), 1, 1, 256, 1, 1,
+                    gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
                 )
             }
             let _ = self.down.forward_add(ctx, act, residual)
@@ -806,19 +806,19 @@ impl SwiGLUMLP {
 }
 
 impl GpuModule for SwiGLUMLP {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
-        let out = ctx.arena.alloc_2d(DTYPE_F32, x.d0, self.down.out_features)
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F32, x.d0, self.down.out_features)
         let mark = ctx.arena.mark()
         let g = self.gate.forward(ctx, x)
         let u = self.up.forward(ctx, x)
         let n = g.numel()
-        let act = ctx.arena.alloc_2d(DTYPE_F16, g.d0, g.d1)
+        let act = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, g.d0, g.d1)
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.swiglu_mul_f16,
                 g.buf, g.off, u.buf, u.off, act.buf, act.off, 0, 0, 0, 0, 0, 0, 3,
                 n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
             )
         }
         let _ = self.down.forward_into(ctx, act, out)
@@ -840,7 +840,7 @@ pub record PagedGQAAttn {
 
 impl PagedGQAAttn {
     pub pure fn load(
-        vb VarBuilder,
+        vb tensor_nn.VarBuilder,
         layer_idx Int,
         d_model Int,
         n_heads Int,
@@ -858,7 +858,7 @@ impl PagedGQAAttn {
         })
     }
 
-    pub fn forward_add(self, inout ctx GpuContext, x GpuTensor, residual GpuTensor) GpuTensor {
+    pub fn forward_add(self, inout ctx GpuContext, x tensor_nn.GpuTensor, residual tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let mark = ctx.arena.mark()
         let n_tok = x.d0
         let kv_dim = self.n_kv * self.head_dim
@@ -880,40 +880,40 @@ impl PagedGQAAttn {
                 ctx.pipes.paged_kv_scatter,
                 k.buf, k.off, v.buf, v.off, ctx.b_slots, 0, ctx.b_kpool, kv_off, ctx.b_vpool, kv_off, 0, 0, 5,
                 n_tok, self.n_kv, self.head_dim, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n_tok * kv_dim, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n_tok * kv_dim, 256), 1, 1, 256, 1, 1,
             )
         }
 
         if ctx.exec_mode == EXEC_PREFILL {
-            let attn = ctx.arena.alloc_2d(DTYPE_F16, n_tok, self.n_heads * self.head_dim)
+            let attn = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, n_tok, self.n_heads * self.head_dim)
             let _ = unsafe {
                 tn_gpu_dispatch(
                     ctx.pipes.paged_gqa_prefill,
                     q.buf, q.off, ctx.b_kpool, kv_off, ctx.b_vpool, kv_off, ctx.b_bt, 0, attn.buf, attn.off, 0, 0, 5,
                     ctx.prefill_start, self.n_heads, self.n_kv, self.head_dim, n_tok, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
-                    ceil_div(n_tok, 4), self.n_heads, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(n_tok, 4), self.n_heads, 1, 128, 1, 1,
                 )
             }
             let _ = self.wo.forward_add(ctx, attn, residual)
         } else if ctx.exec_mode == EXEC_DECODE_B1 && n_tok == 1 {
-            let attn = ctx.arena.alloc_2d(DTYPE_F32, 1, self.n_heads * self.head_dim)
+            let attn = ctx.arena.alloc_2d(tensor_nn.DTYPE_F32, 1, self.n_heads * self.head_dim)
             let _ = unsafe {
                 tn_gpu_dispatch(
                     ctx.pipes.paged_gqa_decode_f32,
                     q.buf, q.off, ctx.b_kpool, kv_off, ctx.b_vpool, kv_off, ctx.b_bt, 0, ctx.b_slens, 0, attn.buf, attn.off, 6,
                     1, self.n_heads, self.n_kv, ctx.max_blks_per_seq, 0, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
-                    ceil_div(self.n_heads, 4), 1, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(self.n_heads, 4), 1, 1, 128, 1, 1,
                 )
             }
             let _ = self.wo.forward_add(ctx, attn, residual)
         } else {
-            let attn = ctx.arena.alloc_2d(DTYPE_F16, n_tok, self.n_heads * self.head_dim)
+            let attn = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, n_tok, self.n_heads * self.head_dim)
             let _ = unsafe {
                 tn_gpu_dispatch(
                     ctx.pipes.paged_gqa_decode,
                     q.buf, q.off, ctx.b_kpool, kv_off, ctx.b_vpool, kv_off, ctx.b_bt, 0, ctx.b_slens, 0, attn.buf, attn.off, 6,
                     n_tok, self.n_heads, self.n_kv, ctx.max_blks_per_seq, 0, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
-                    ceil_div(self.n_heads, 4), n_tok, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(self.n_heads, 4), n_tok, 1, 128, 1, 1,
                 )
             }
             let _ = self.wo.forward_add(ctx, attn, residual)
@@ -932,7 +932,7 @@ pub record LlamaBlock {
 }
 
 impl LlamaBlock {
-    pub pure fn load(vb VarBuilder, layer_idx Int, meta GgufModelMeta) Result[LlamaBlock, Text] {
+    pub pure fn load(vb tensor_nn.VarBuilder, layer_idx Int, meta pure_gguf.GgufModelMeta) Result[LlamaBlock, Text] {
         let d = meta.d_model
         let hd = if meta.n_heads > 0 { d / meta.n_heads } else { 64 }
         let an = match RMSNorm.load(vb, "attn_norm.weight", d, meta.rms_eps) { Ok(x) => x Err(e) => { return Err(e) } }
@@ -944,7 +944,7 @@ impl LlamaBlock {
 }
 
 impl GpuModule for LlamaBlock {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let mark = ctx.arena.mark()
         let h = self.attn_norm.forward(ctx, x)
         let _ = self.attn.forward_add(ctx, h, x)
@@ -967,7 +967,7 @@ pub record LlamaModel {
 }
 
 impl LlamaModel {
-    pub pure fn load(vb VarBuilder, meta GgufModelMeta) Result[LlamaModel, Text] {
+    pub pure fn load(vb tensor_nn.VarBuilder, meta pure_gguf.GgufModelMeta) Result[LlamaModel, Text] {
         let d = meta.d_model
         let emb = match EmbeddingQ8.load(vb, "token_embd.weight", meta.vocab_size, d) {
             Ok(x) => x
@@ -985,7 +985,7 @@ impl LlamaModel {
         var seq = Sequential.new()
         var l = 0
         while l < meta.n_layers {
-            let blk = match LlamaBlock.load(vb.pp("blk").pp(int_to_text(l)), l, meta) {
+            let blk = match LlamaBlock.load(vb.pp("blk").pp(text.int_to_text(l)), l, meta) {
                 Ok(b) => b
                 Err(e) => { return Err(e) }
             }
@@ -1007,8 +1007,8 @@ impl LlamaModel {
     pub fn forward_argmax(
         self,
         inout ctx GpuContext,
-        x_in GpuTensor,
-        logits_dst GpuTensor,
+        x_in tensor_nn.GpuTensor,
+        logits_dst tensor_nn.GpuTensor,
         only_last_row Bool,
     ) {
         let h = self.blocks.forward(ctx, x_in)
@@ -1045,31 +1045,31 @@ impl LlamaModel {
 // =========================================================================
 
 pub record LinearF32 {
-    weight       GpuTensor
-    bias         Option[GpuTensor]
+    weight       tensor_nn.GpuTensor
+    bias         Option[tensor_nn.GpuTensor]
     in_features  Int
     out_features Int
 }
 
 impl LinearF32 {
-    pub pure fn load(vb VarBuilder, in_features Int, out_features Int, with_bias Bool) Result[LinearF32, Text] {
-        let w = match vb.tensor_2d("weight", DTYPE_F32, out_features, in_features) {
+    pub pure fn load(vb tensor_nn.VarBuilder, in_features Int, out_features Int, with_bias Bool) Result[LinearF32, Text] {
+        let w = match vb.tensor_2d("weight", tensor_nn.DTYPE_F32, out_features, in_features) {
             Ok(t) => t
             Err(e) => { return Err(e) }
         }
         let b = if with_bias {
-            vb.tensor_opt_1d("bias", DTYPE_F32, out_features)
+            vb.tensor_opt_1d("bias", tensor_nn.DTYPE_F32, out_features)
         } else {
             None
         }
         Ok(LinearF32 { weight = w, bias = b, in_features = in_features, out_features = out_features })
     }
 
-    pub pure fn from_weight(weight GpuTensor, bias Option[GpuTensor], in_features Int, out_features Int) LinearF32 {
+    pub pure fn from_weight(weight tensor_nn.GpuTensor, bias Option[tensor_nn.GpuTensor], in_features Int, out_features Int) LinearF32 {
         LinearF32 { weight = weight, bias = bias, in_features = in_features, out_features = out_features }
     }
 
-    fn dispatch_into(self, ctx GpuContext, x GpuTensor, out GpuTensor, add_out Int) {
+    fn dispatch_into(self, ctx GpuContext, x tensor_nn.GpuTensor, out tensor_nn.GpuTensor, add_out Int) {
         let m_dim = x.d0
         let n_dim = self.out_features
         let k_dim = self.in_features
@@ -1083,7 +1083,7 @@ impl LinearF32 {
                     ctx.pipes.gemv_f32,
                     x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, out.buf, out.off, 0, 0, 0, 0, 4,
                     n_dim, k_dim, has_b, add_out, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
                 )
             }
         } else {
@@ -1092,52 +1092,52 @@ impl LinearF32 {
                     ctx.pipes.gemm_f32,
                     x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, out.buf, out.off, 0, 0, 0, 0, 4,
                     m_dim, n_dim, k_dim, has_b, add_out, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n_dim, 32), ceil_div(m_dim, 32), 1, 256, 1, 1,
+                    gpu_rt.ceil_div(n_dim, 32), gpu_rt.ceil_div(m_dim, 32), 1, 256, 1, 1,
                 )
             }
         }
     }
 
-    pub fn forward_into(self, ctx GpuContext, x GpuTensor, dst GpuTensor) GpuTensor {
+    pub fn forward_into(self, ctx GpuContext, x tensor_nn.GpuTensor, dst tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         self.dispatch_into(ctx, x, dst, 0)
         dst
     }
 
-    pub fn forward_add(self, ctx GpuContext, x GpuTensor, dst GpuTensor) GpuTensor {
+    pub fn forward_add(self, ctx GpuContext, x tensor_nn.GpuTensor, dst tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         self.dispatch_into(ctx, x, dst, 1)
         dst
     }
 }
 
 impl GpuModule for LinearF32 {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
-        let out = ctx.arena.alloc_2d(DTYPE_F32, x.d0, self.out_features)
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F32, x.d0, self.out_features)
         self.dispatch_into(ctx, x, out, 0)
         out
     }
 }
 
 pub record LayerNormF32 {
-    weight  GpuTensor
-    bias    GpuTensor
+    weight  tensor_nn.GpuTensor
+    bias    tensor_nn.GpuTensor
     d_model Int
     eps     Float
 }
 
 impl LayerNormF32 {
-    pub pure fn load(vb VarBuilder, d_model Int, eps Float) Result[LayerNormF32, Text] {
-        let w = match vb.tensor_1d("weight", DTYPE_F32, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
-        let b = match vb.tensor_1d("bias", DTYPE_F32, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
+    pub pure fn load(vb tensor_nn.VarBuilder, d_model Int, eps Float) Result[LayerNormF32, Text] {
+        let w = match vb.tensor_1d("weight", tensor_nn.DTYPE_F32, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
+        let b = match vb.tensor_1d("bias", tensor_nn.DTYPE_F32, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
         Ok(LayerNormF32 { weight = w, bias = b, d_model = d_model, eps = eps })
     }
 
-    pub pure fn load_gamma_beta(vb VarBuilder, d_model Int, eps Float) Result[LayerNormF32, Text] {
-        let w = match vb.tensor_1d("gamma", DTYPE_F32, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
-        let b = match vb.tensor_1d("beta", DTYPE_F32, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
+    pub pure fn load_gamma_beta(vb tensor_nn.VarBuilder, d_model Int, eps Float) Result[LayerNormF32, Text] {
+        let w = match vb.tensor_1d("gamma", tensor_nn.DTYPE_F32, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
+        let b = match vb.tensor_1d("beta", tensor_nn.DTYPE_F32, d_model) { Ok(t) => t Err(e) => { return Err(e) } }
         Ok(LayerNormF32 { weight = w, bias = b, d_model = d_model, eps = eps })
     }
 
-    pub fn forward_into(self, ctx GpuContext, x GpuTensor, out GpuTensor) GpuTensor {
+    pub fn forward_into(self, ctx GpuContext, x tensor_nn.GpuTensor, out tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let rows = x.d0
         let _ = unsafe {
             tn_gpu_dispatch(
@@ -1152,23 +1152,23 @@ impl LayerNormF32 {
 }
 
 impl GpuModule for LayerNormF32 {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
-        let out = ctx.arena.alloc_2d(DTYPE_F32, x.d0, self.d_model)
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F32, x.d0, self.d_model)
         self.forward_into(ctx, x, out)
     }
 }
 
 pub record GELUTanhF32 {}
 impl GpuModule for GELUTanhF32 {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let n = x.numel()
-        let out = ctx.arena.alloc_2d(DTYPE_F32, x.d0, x.d1)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F32, x.d0, x.d1)
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.gelu_tanh_f32,
                 x.buf, x.off, out.buf, out.off, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
             )
         }
         out
@@ -1180,15 +1180,15 @@ pub record LeakyReLUF32 {
 }
 
 impl GpuModule for LeakyReLUF32 {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let n = x.numel()
-        let out = ctx.arena.alloc_2d(DTYPE_F32, x.d0, x.d1)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F32, x.d0, x.d1)
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.leaky_relu_f32,
                 x.buf, x.off, out.buf, out.off, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 n, 0, 0, 0, 0, 0, 0, 0, self.slope, 0.0, 0.0, 0.0,
-                ceil_div(n, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
             )
         }
         out
@@ -1196,8 +1196,8 @@ impl GpuModule for LeakyReLUF32 {
 }
 
 pub record Conv1dF32 {
-    weight       GpuTensor
-    bias         GpuTensor
+    weight       tensor_nn.GpuTensor
+    bias         tensor_nn.GpuTensor
     in_channels  Int
     out_channels Int
     kernel_size  Int
@@ -1208,7 +1208,7 @@ pub record Conv1dF32 {
 
 impl Conv1dF32 {
     pub pure fn load(
-        vb VarBuilder,
+        vb tensor_nn.VarBuilder,
         in_channels Int,
         out_channels Int,
         kernel_size Int,
@@ -1216,11 +1216,11 @@ impl Conv1dF32 {
         padding Int,
         dilation Int,
     ) Result[Conv1dF32, Text] {
-        let w = match vb.tensor_3d("weight", DTYPE_F32, out_channels, in_channels, kernel_size) {
+        let w = match vb.tensor_3d("weight", tensor_nn.DTYPE_F32, out_channels, in_channels, kernel_size) {
             Ok(t) => t
             Err(e) => { return Err(e) }
         }
-        let b = match vb.tensor_1d("bias", DTYPE_F32, out_channels) {
+        let b = match vb.tensor_1d("bias", tensor_nn.DTYPE_F32, out_channels) {
             Ok(t) => t
             Err(e) => { return Err(e) }
         }
@@ -1236,7 +1236,7 @@ impl Conv1dF32 {
         })
     }
 
-    pub fn forward_into(self, ctx GpuContext, x GpuTensor, out GpuTensor) GpuTensor {
+    pub fn forward_into(self, ctx GpuContext, x tensor_nn.GpuTensor, out tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let t_in = x.d0
         let t_out = out.d0
         if self.stride == 1 && self.in_channels >= 64 && self.out_channels >= 64 && t_in == t_out {
@@ -1246,7 +1246,7 @@ impl Conv1dF32 {
                     x.buf, x.off, self.weight.buf, self.weight.off, self.bias.buf, self.bias.off, out.buf, out.off, 0, 0, 0, 0, 4,
                     t_in, self.in_channels, self.out_channels, self.kernel_size, self.padding, self.dilation, 0, 0,
                     0.0, 0.0, 0.0, 0.0,
-                    ceil_div(self.out_channels, 32), ceil_div(t_out, 32), 1, 256, 1, 1,
+                    gpu_rt.ceil_div(self.out_channels, 32), gpu_rt.ceil_div(t_out, 32), 1, 256, 1, 1,
                 )
             }
             return out
@@ -1258,7 +1258,7 @@ impl Conv1dF32 {
                 x.buf, x.off, self.weight.buf, self.weight.off, self.bias.buf, self.bias.off, out.buf, out.off, 0, 0, 0, 0, 4,
                 t_in, self.in_channels, self.out_channels, t_out, self.kernel_size, self.stride, self.padding, self.dilation,
                 0.0, 0.0, 0.0, 0.0,
-                ceil_div(total, 4), 1, 1, 128, 1, 1,
+                gpu_rt.ceil_div(total, 4), 1, 1, 128, 1, 1,
             )
         }
         out
@@ -1266,11 +1266,11 @@ impl Conv1dF32 {
 }
 
 impl GpuModule for Conv1dF32 {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+    fn forward(self, inout ctx GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let t_in = x.d0
         let st = if self.stride > 0 { self.stride } else { 1 }
         let t_out = (t_in + 2 * self.padding - self.dilation * (self.kernel_size - 1) - 1) / st + 1
-        let out = ctx.arena.alloc_2d(DTYPE_F32, t_out, self.out_channels)
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F32, t_out, self.out_channels)
         self.forward_into(ctx, x, out)
     }
 }

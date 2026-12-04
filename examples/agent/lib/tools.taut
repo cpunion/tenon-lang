@@ -4,24 +4,24 @@
 //   - `interface Tool` + `ToolRegistry` (`List[dyn Tool]` with OOP `tools.push(...)`)
 //   - `@derive(FromJson, JsonSchema)` + `SafeRelPath`: Single Source of Truth for Schema & decoding!
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/encoding/json.taut"
-import "std/os/io.taut"
-import "std/os/path.taut"
-import "std/os/fs.taut" as fs
-import "std/os/process.taut"
+import std.core.types
+import std.core.ops
+import std.text.text
+import std.text.builder
+import std.encoding.json
+import std.os.io
+import std.os.path
+import std.os.fs
+import std.os.process
 
 pub interface Tool {
     pure fn name(self) Text
     pure fn description(self) Text
-    pure fn params_schema(self) JsonValue
-    fn execute(self, workspace Text, args JsonValue) Result[Text, Text]
+    pure fn params_schema(self) json.JsonValue
+    fn execute(self, workspace Text, args json.JsonValue) Result[Text, Text]
 
-    pure fn openai_schema(self) JsonValue {
-        JsonValue.object()
+    pure fn openai_schema(self) json.JsonValue {
+        json.JsonValue.object()
             .set("type", JStr("function"))
             .set("name", JStr(self.name()))
             .set("description", JStr(self.description()))
@@ -43,13 +43,13 @@ pub record ShellArgs {
 @derive(FromJson, JsonSchema)
 pub record ReadFileArgs {
     @doc("Relative file path inside workspace")
-    path SafeRelPath
+    path path.SafeRelPath
 }
 
 @derive(FromJson, JsonSchema)
 pub record WriteFileArgs {
     @doc("Relative file path inside workspace")
-    path    SafeRelPath
+    path    path.SafeRelPath
     @doc("Full file content")
     content Text
 }
@@ -57,7 +57,7 @@ pub record WriteFileArgs {
 @derive(FromJson, JsonSchema)
 pub record EditFileArgs {
     @doc("Relative file path inside workspace")
-    path        SafeRelPath
+    path        path.SafeRelPath
     @doc("Exact substring to replace")
     target      Text
     @doc("Replacement text")
@@ -82,16 +82,16 @@ pub record GrepArgs {
 // 2. Concrete Tool Implementations (`impl Tool for ...`)
 // =========================================================================
 
-pub record ShellTool { max_bytes MaxBytes }
+pub record ShellTool { max_bytes types.MaxBytes }
 
 impl Tool for ShellTool {
     pub pure fn name(self) Text { "shell" }
     pub pure fn description(self) Text {
         "Execute a shell command in the workspace and return exit_code plus combined stdout/stderr."
     }
-    pub pure fn params_schema(self) JsonValue { ShellArgs.json_schema() }
+    pub pure fn params_schema(self) json.JsonValue { ShellArgs.json_schema() }
 
-    pub fn execute(self, workspace Text, args JsonValue) Result[Text, Text] {
+    pub fn execute(self, workspace Text, args json.JsonValue) Result[Text, Text] {
         let parsed = match ShellArgs.from_json(args) {
             Ok(a) => a
             Err(e) => { return Err(e.message) }
@@ -99,28 +99,28 @@ impl Tool for ShellTool {
         if parsed.command.trim().is_empty() {
             return Err("empty command")
         }
-        println("  [tool:shell] $ " ++ parsed.command)
-        let res = Process.exec("cd " ++ Path.shell_quote(workspace) ++ " && " ++ parsed.command)
+        io.println("  [tool:shell] $ " ++ parsed.command)
+        let res = process.Process.exec("cd " ++ path.Path.shell_quote(workspace) ++ " && " ++ parsed.command)
         Ok("exit_code=" ++ res.exit_code.to_text() ++ "\n" ++ res.output.truncate(self.max_bytes))
     }
 }
 
-pub record ReadFileTool { max_bytes MaxBytes }
+pub record ReadFileTool { max_bytes types.MaxBytes }
 
 impl Tool for ReadFileTool {
     pub pure fn name(self) Text { "read_file" }
     pub pure fn description(self) Text {
         "Read a file relative to the workspace with line numbers."
     }
-    pub pure fn params_schema(self) JsonValue { ReadFileArgs.json_schema() }
+    pub pure fn params_schema(self) json.JsonValue { ReadFileArgs.json_schema() }
 
-    pub fn execute(self, workspace Text, args JsonValue) Result[Text, Text] {
+    pub fn execute(self, workspace Text, args json.JsonValue) Result[Text, Text] {
         let parsed = match ReadFileArgs.from_json(args) {
             Ok(a) => a
             Err(e) => { return Err(e.message) }
         }
-        println("  [tool:read_file] " ++ parsed.path)
-        let full = Path.join(workspace, parsed.path)
+        io.println("  [tool:read_file] " ++ parsed.path)
+        let full = path.Path.join(workspace, parsed.path)
         match fs.read(full) {
             Err(err) => Err("cannot read `" ++ parsed.path ++ "`: " ++ err.message())
             Ok(raw) => {
@@ -128,12 +128,12 @@ impl Tool for ReadFileTool {
                 if n == 0 {
                     return Ok("(empty file)")
                 }
-                let b = TextBuilder.new()
+                let b = builder.TextBuilder.new()
                 var pos = 0
                 var line_no = 1
                 var written = 0
                 while pos < n {
-                    let p_ok = clamp_non_neg(pos)
+                    let p_ok = types.clamp_non_neg(pos)
                     let nl = raw.find_from("\n", p_ok).unwrap_or(n)
                     let line = str_slice(raw, p_ok, nl)
                     written = b.push_str(line_no.to_text() ++ ": " ++ line ++ "\n")
@@ -157,15 +157,15 @@ impl Tool for WriteFileTool {
     pub pure fn description(self) Text {
         "Create or overwrite a file relative to the workspace."
     }
-    pub pure fn params_schema(self) JsonValue { WriteFileArgs.json_schema() }
+    pub pure fn params_schema(self) json.JsonValue { WriteFileArgs.json_schema() }
 
-    pub fn execute(self, workspace Text, args JsonValue) Result[Text, Text] {
+    pub fn execute(self, workspace Text, args json.JsonValue) Result[Text, Text] {
         let parsed = match WriteFileArgs.from_json(args) {
             Ok(a) => a
             Err(e) => { return Err(e.message) }
         }
-        println("  [tool:write_file] " ++ parsed.path ++ " (" ++ parsed.content.len().to_text() ++ " bytes)")
-        let full = Path.join(workspace, parsed.path)
+        io.println("  [tool:write_file] " ++ parsed.path ++ " (" ++ parsed.content.len().to_text() ++ " bytes)")
+        let full = path.Path.join(workspace, parsed.path)
         match fs.write(full, parsed.content) {
             Ok(bytes) => Ok("wrote " ++ bytes.to_text() ++ " bytes to " ++ parsed.path)
             Err(err) => Err(err.message())
@@ -180,9 +180,9 @@ impl Tool for EditFileTool {
     pub pure fn description(self) Text {
         "Replace the first exact occurrence of target text with replacement in a workspace file."
     }
-    pub pure fn params_schema(self) JsonValue { EditFileArgs.json_schema() }
+    pub pure fn params_schema(self) json.JsonValue { EditFileArgs.json_schema() }
 
-    pub fn execute(self, workspace Text, args JsonValue) Result[Text, Text] {
+    pub fn execute(self, workspace Text, args json.JsonValue) Result[Text, Text] {
         let parsed = match EditFileArgs.from_json(args) {
             Ok(a) => a
             Err(e) => { return Err(e.message) }
@@ -190,8 +190,8 @@ impl Tool for EditFileTool {
         if parsed.target.is_empty() {
             return Err("target must be non-empty")
         }
-        println("  [tool:edit_file] " ++ parsed.path)
-        let full = Path.join(workspace, parsed.path)
+        io.println("  [tool:edit_file] " ++ parsed.path)
+        let full = path.Path.join(workspace, parsed.path)
         match fs.read(full) {
             Err(err) => Err("cannot read `" ++ parsed.path ++ "`: " ++ err.message())
             Ok(raw) => {
@@ -208,28 +208,28 @@ impl Tool for EditFileTool {
     }
 }
 
-pub record ListDirTool { max_bytes MaxBytes }
+pub record ListDirTool { max_bytes types.MaxBytes }
 
 impl Tool for ListDirTool {
     pub pure fn name(self) Text { "list_dir" }
     pub pure fn description(self) Text {
         "List files and subdirectories in the workspace."
     }
-    pub pure fn params_schema(self) JsonValue { ListDirArgs.json_schema() }
+    pub pure fn params_schema(self) json.JsonValue { ListDirArgs.json_schema() }
 
-    pub fn execute(self, workspace Text, args JsonValue) Result[Text, Text] {
+    pub fn execute(self, workspace Text, args json.JsonValue) Result[Text, Text] {
         let parsed = match ListDirArgs.from_json(args) {
             Ok(a) => a
             Err(e) => { return Err(e.message) }
         }
         let rel = parsed.path.unwrap_or(".")
-        if !rel.is_empty() && rel != "." && !SafeRelPath.is_valid(rel) {
+        if !rel.is_empty() && rel != "." && !path.SafeRelPath.is_valid(rel) {
             return Err("path `" ++ rel ++ "` escapes workspace")
         }
-        println("  [tool:list_dir] " ++ rel)
-        let full = Path.join(workspace, rel)
-        let cmd = "cd " ++ Path.shell_quote(full) ++ " && find . -maxdepth 3 -not -path '*/.git*' -not -path '*/target*' -not -path '*/node_modules*' | sort | head -n 200"
-        let res = Process.exec(cmd)
+        io.println("  [tool:list_dir] " ++ rel)
+        let full = path.Path.join(workspace, rel)
+        let cmd = "cd " ++ path.Path.shell_quote(full) ++ " && find . -maxdepth 3 -not -path '*/.git*' -not -path '*/target*' -not -path '*/node_modules*' | sort | head -n 200"
+        let res = process.Process.exec(cmd)
         if !res.is_ok() {
             return Err("exit " ++ res.exit_code.to_text() ++ ": " ++ res.output)
         }
@@ -240,16 +240,16 @@ impl Tool for ListDirTool {
     }
 }
 
-pub record GrepTool { max_bytes MaxBytes }
+pub record GrepTool { max_bytes types.MaxBytes }
 
 impl Tool for GrepTool {
     pub pure fn name(self) Text { "grep_search" }
     pub pure fn description(self) Text {
         "Recursively search for text in workspace files."
     }
-    pub pure fn params_schema(self) JsonValue { GrepArgs.json_schema() }
+    pub pure fn params_schema(self) json.JsonValue { GrepArgs.json_schema() }
 
-    pub fn execute(self, workspace Text, args JsonValue) Result[Text, Text] {
+    pub fn execute(self, workspace Text, args json.JsonValue) Result[Text, Text] {
         let parsed = match GrepArgs.from_json(args) {
             Ok(a) => a
             Err(e) => { return Err(e.message) }
@@ -258,13 +258,13 @@ impl Tool for GrepTool {
             return Err("empty grep query")
         }
         let rel = parsed.path.unwrap_or(".")
-        if !rel.is_empty() && rel != "." && !SafeRelPath.is_valid(rel) {
+        if !rel.is_empty() && rel != "." && !path.SafeRelPath.is_valid(rel) {
             return Err("path `" ++ rel ++ "` escapes workspace")
         }
-        println("  [tool:grep_search] " ++ parsed.query)
-        let full = Path.join(workspace, rel)
-        let cmd = "cd " ++ Path.shell_quote(full) ++ " && grep -rn --exclude-dir=.git --exclude-dir=target --exclude-dir=node_modules -- " ++ Path.shell_quote(parsed.query) ++ " . | head -n 80"
-        let res = Process.exec(cmd)
+        io.println("  [tool:grep_search] " ++ parsed.query)
+        let full = path.Path.join(workspace, rel)
+        let cmd = "cd " ++ path.Path.shell_quote(full) ++ " && grep -rn --exclude-dir=.git --exclude-dir=target --exclude-dir=node_modules -- " ++ path.Path.shell_quote(parsed.query) ++ " . | head -n 80"
+        let res = process.Process.exec(cmd)
         if res.output.trim().is_empty() {
             return Ok("(no matches)")
         }
@@ -301,12 +301,12 @@ impl ToolRegistry {
         self.tools.push(tool)
     }
 
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         self.tools.len()
     }
 
-    pub pure fn schemas(self) JsonValue {
-        var arr List[JsonValue] = []
+    pub pure fn schemas(self) json.JsonValue {
+        var arr List[json.JsonValue] = []
         var i = 0
         while i < self.tools.len() {
             arr.push(self.tools[i].openai_schema())
@@ -315,7 +315,7 @@ impl ToolRegistry {
         JArr(arr)
     }
 
-    pub fn dispatch(self, workspace Text, name Text, args JsonValue) Text {
+    pub fn dispatch(self, workspace Text, name Text, args json.JsonValue) Text {
         var i = 0
         while i < self.tools.len() {
             let t dyn Tool = self.tools[i]

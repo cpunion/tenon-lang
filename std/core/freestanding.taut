@@ -6,7 +6,8 @@
 // checker (`E0701`) to perform ZERO heap allocations, ZERO RC traffic, and ZERO OS syscalls,
 // and EVERY numeric/index contract is formally proved by L0/L1 (Z3) with Fail-Closed soundness.
 
-import "std/core/types.taut"
+import std.core.types
+import std.math.math
 
 // =========================================================================
 // 1. Bounded Fixed-Capacity Power-of-2 Ring Buffer Index & Raw-Memory Ops
@@ -18,14 +19,14 @@ pub pure fn ring_is_pow2(cap Int) Bool {
 }
 
 @no_heap_alloc
-pub pure fn ring_mask(cap Positive) NonNegative
+pub pure fn ring_mask(cap types.Positive) types.NonNegative
     ensures result == cap - 1
 {
     cap - 1
 }
 
 @no_heap_alloc
-pub pure fn ring_advance(idx NonNegative, cap Positive) NonNegative
+pub pure fn ring_advance(idx types.NonNegative, cap types.Positive) types.NonNegative
     requires idx < cap
     ensures result < cap
 {
@@ -37,7 +38,7 @@ pub pure fn ring_advance(idx NonNegative, cap Positive) NonNegative
 }
 
 @no_heap_alloc
-pub pure fn ring_len(head NonNegative, tail NonNegative, cap Positive) NonNegative
+pub pure fn ring_len(head types.NonNegative, tail types.NonNegative, cap types.Positive) types.NonNegative
     requires head < cap && tail < cap
     ensures result < cap
 {
@@ -48,19 +49,19 @@ pub pure fn ring_len(head NonNegative, tail NonNegative, cap Positive) NonNegati
 }
 
 @no_heap_alloc
-pub pure fn ring_is_empty(head NonNegative, tail NonNegative) Bool {
+pub pure fn ring_is_empty(head types.NonNegative, tail types.NonNegative) Bool {
     head == tail
 }
 
 @no_heap_alloc
-pub pure fn ring_is_full(head NonNegative, tail NonNegative, cap Positive) Bool
+pub pure fn ring_is_full(head types.NonNegative, tail types.NonNegative, cap types.Positive) Bool
     requires head < cap && tail < cap
 {
     ring_advance(tail, cap) == head
 }
 
 @no_heap_alloc
-pub pure fn ring_space(head NonNegative, tail NonNegative, cap Positive) NonNegative
+pub pure fn ring_space(head types.NonNegative, tail types.NonNegative, cap types.Positive) types.NonNegative
     requires head < cap && tail < cap
     ensures result < cap
 {
@@ -71,7 +72,7 @@ pub pure fn ring_space(head NonNegative, tail NonNegative, cap Positive) NonNega
 /// Zero-alloc push of one byte into a caller-owned static/stack ring buffer `buf[0..cap)`.
 /// Returns `true` and advances `tail` if space was available, or `false` if full.
 @no_heap_alloc
-pub fn ring_push_u8(buf MutPtr[UInt8], cap Positive, head NonNegative, inout tail NonNegative, val ByteVal) Bool
+pub fn ring_push_u8(buf MutPtr[UInt8], cap types.Positive, head types.NonNegative, inout tail types.NonNegative, val types.ByteVal) Bool
     requires head < cap && tail < cap
     ensures tail < cap
 {
@@ -89,7 +90,7 @@ pub fn ring_push_u8(buf MutPtr[UInt8], cap Positive, head NonNegative, inout tai
 /// Zero-alloc pop of one byte from a caller-owned static/stack ring buffer `buf[0..cap)`.
 /// Returns the popped byte (`0..=255`), or `-1` if the ring is empty.
 @no_heap_alloc
-pub fn ring_pop_u8(buf Ptr[UInt8], cap Positive, inout head NonNegative, tail NonNegative) Int
+pub fn ring_pop_u8(buf Ptr[UInt8], cap types.Positive, inout head types.NonNegative, tail types.NonNegative) Int
     requires head < cap && tail < cap
     ensures head < cap && -1 <= result && result <= 255
 {
@@ -98,7 +99,7 @@ pub fn ring_pop_u8(buf Ptr[UInt8], cap Positive, inout head NonNegative, tail No
     }
     let raw_b = unsafe { ptr_read(ptr_add(buf, head)) as Int }
     head = ring_advance(head, cap)
-    clamp(raw_b & 255, 0, 255)
+    math.clamp(raw_b & 255, 0, 255)
 }
 
 // =========================================================================
@@ -106,7 +107,7 @@ pub fn ring_pop_u8(buf Ptr[UInt8], cap Positive, inout head NonNegative, tail No
 // =========================================================================
 
 @no_heap_alloc
-pub pure fn arena_align_up(offset NonNegative, align Positive) NonNegative
+pub pure fn arena_align_up(offset types.NonNegative, align types.Positive) types.NonNegative
     ensures result >= offset
 {
     let rem = offset % align
@@ -119,7 +120,7 @@ pub pure fn arena_align_up(offset NonNegative, align Positive) NonNegative
 /// Attempts to carve `size` bytes aligned to `align` from a fixed arena of `capacity` bytes.
 /// On success, advances `cursor` and returns the aligned starting byte offset; returns `-1` on OOM.
 @no_heap_alloc
-pub pure fn arena_alloc_offset(inout cursor NonNegative, capacity NonNegative, size NonNegative, align Positive) Int
+pub pure fn arena_alloc_offset(inout cursor types.NonNegative, capacity types.NonNegative, size types.NonNegative, align types.Positive) Int
     requires cursor <= capacity
     ensures cursor <= capacity && (result == -1 || (result >= 0 && result + size <= capacity))
 {
@@ -132,7 +133,7 @@ pub pure fn arena_alloc_offset(inout cursor NonNegative, capacity NonNegative, s
 }
 
 @no_heap_alloc
-pub pure fn arena_remaining(cursor NonNegative, capacity NonNegative) NonNegative
+pub pure fn arena_remaining(cursor types.NonNegative, capacity types.NonNegative) types.NonNegative
     requires cursor <= capacity
     ensures result == capacity - cursor
 {
@@ -144,7 +145,7 @@ pub pure fn arena_remaining(cursor NonNegative, capacity NonNegative) NonNegativ
 // =========================================================================
 
 @no_heap_alloc
-pub pure fn crc16_ccitt_byte(crc Int, byte_val ByteVal) Int
+pub pure fn crc16_ccitt_byte(crc Int, byte_val types.ByteVal) Int
     ensures 0 <= result && result <= 65535
 {
     var c = (crc ^ (byte_val << 8)) & 65535
@@ -157,11 +158,11 @@ pub pure fn crc16_ccitt_byte(crc Int, byte_val ByteVal) Int
         }
         bit += 1
     }
-    clamp(c, 0, 65535)
+    math.clamp(c, 0, 65535)
 }
 
 @no_heap_alloc
-pub pure fn crc32_ieee_byte(crc Int, byte_val ByteVal) Int
+pub pure fn crc32_ieee_byte(crc Int, byte_val types.ByteVal) Int
     ensures 0 <= result && result <= 4294967295
 {
     var c = (crc ^ byte_val) & 4294967295
@@ -174,22 +175,22 @@ pub pure fn crc32_ieee_byte(crc Int, byte_val ByteVal) Int
         }
         bit += 1
     }
-    clamp(c, 0, 4294967295)
+    math.clamp(c, 0, 4294967295)
 }
 
 @no_heap_alloc
-pub fn crc32_ieee_ptr(buf Ptr[UInt8], count NonNegative) Int
+pub fn crc32_ieee_ptr(buf Ptr[UInt8], count types.NonNegative) Int
     ensures 0 <= result && result <= 4294967295
 {
     var c = 4294967295
     var i = 0
     while i < count {
         let raw_b = unsafe { (ptr_read(ptr_add(buf, i)) as Int) & 255 }
-        let b = clamp(raw_b, 0, 255)
+        let b = math.clamp(raw_b, 0, 255)
         c = crc32_ieee_byte(c, b)
         i += 1
     }
-    clamp((c ^ 4294967295) & 4294967295, 0, 4294967295)
+    math.clamp((c ^ 4294967295) & 4294967295, 0, 4294967295)
 }
 
 // =========================================================================
@@ -215,7 +216,7 @@ pub pure fn q16_mul(a Int, b Int) Int {
 }
 
 @no_heap_alloc
-pub pure fn q16_div(a Int, b NonZero) Int {
+pub pure fn q16_div(a Int, b types.NonZero) Int {
     (a << 16) / b
 }
 
@@ -224,5 +225,5 @@ pub pure fn q16_clamp(x Int, lo Int, hi Int) Int
     requires lo <= hi
     ensures result >= lo && result <= hi
 {
-    clamp(x, lo, hi)
+    math.clamp(x, lo, hi)
 }

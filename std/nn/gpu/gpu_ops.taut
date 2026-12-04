@@ -6,8 +6,8 @@
 //     `nn_bias_add__fused__nn_relu_act` (eliminating transient VRAM traffic!)
 //   - `@linear GpuBuffer` & `GpuComputePipeline`: statically verified zero VRAM leaks!
 
-import "std/core/types.taut"
-import "std/gpu/metal/gpu.taut"
+import std.core.types
+import std.gpu.metal.gpu
 
 @gpu_struct("std430")
 pub record NnLinearDims {
@@ -139,17 +139,17 @@ pub fn metal_linear_forward(
     let wf = to_f32_list(w)
     let bf = expand_bias_f32(bias, batch, out_dim)
 
-    var pipe_mm = GpuComputePipeline.compile_msl(msl, "nn_matmul_kernel")
+    var pipe_mm = gpu.GpuComputePipeline.compile_msl(msl, "nn_matmul_kernel")
     let second_name = if apply_relu { "nn_bias_add__fused__nn_relu_act" } else { "nn_bias_add" }
-    var pipe_post = GpuComputePipeline.compile_msl(msl, second_name)
+    var pipe_post = gpu.GpuComputePipeline.compile_msl(msl, second_name)
 
-    var buf_x = GpuBuffer.from_f32_list(xf)
-    var buf_w = GpuBuffer.from_f32_list(wf)
-    var buf_mm = GpuBuffer.uninit(nbytes)
-    var buf_dims = GpuBuffer.from_bytes(nn_pack_u32_le(batch, in_dim, out_dim, 0))
-    var buf_b = GpuBuffer.from_f32_list(bf)
-    var buf_out = GpuBuffer.uninit(nbytes)
-    var buf_tot = GpuBuffer.from_bytes(nn_pack_u32_le(total, 0, 0, 0))
+    var buf_x = gpu.GpuBuffer.from_f32_list(xf)
+    var buf_w = gpu.GpuBuffer.from_f32_list(wf)
+    var buf_mm = gpu.GpuBuffer.uninit(nbytes)
+    var buf_dims = gpu.GpuBuffer.from_bytes(nn_pack_u32_le(batch, in_dim, out_dim, 0))
+    var buf_b = gpu.GpuBuffer.from_f32_list(bf)
+    var buf_out = gpu.GpuBuffer.uninit(nbytes)
+    var buf_tot = gpu.GpuBuffer.from_bytes(nn_pack_u32_le(total, 0, 0, 0))
 
     let ok1 = pipe_mm.dispatch4(buf_x, buf_w, buf_mm, buf_dims, total, 1, 1)
     let ok2 = pipe_post.dispatch4(buf_mm, buf_b, buf_out, buf_tot, total, 1, 1)
@@ -194,25 +194,25 @@ pub fn metal_mlp2_forward_timed(
     if len(msl) < 64 { return Err("embedded MSL unavailable") }
     let tot1 = batch * hid_dim
     let tot2 = batch * out_dim
-    var pipe_mm = GpuComputePipeline.compile_msl(msl, "nn_matmul_kernel")
-    var pipe_fused = GpuComputePipeline.compile_msl(msl, "nn_bias_add__fused__nn_relu_act")
-    var pipe_bias = GpuComputePipeline.compile_msl(msl, "nn_bias_add")
+    var pipe_mm = gpu.GpuComputePipeline.compile_msl(msl, "nn_matmul_kernel")
+    var pipe_fused = gpu.GpuComputePipeline.compile_msl(msl, "nn_bias_add__fused__nn_relu_act")
+    var pipe_bias = gpu.GpuComputePipeline.compile_msl(msl, "nn_bias_add")
 
     let t0 = time_now_ns()
-    var buf_x = GpuBuffer.from_f32_list(to_f32_list(x))
-    var buf_w1 = GpuBuffer.from_f32_list(to_f32_list(w1))
-    var buf_b1 = GpuBuffer.from_f32_list(expand_bias_f32(b1, batch, hid_dim))
-    var buf_mm1 = GpuBuffer.uninit(tot1 * 4)
-    var buf_h1 = GpuBuffer.uninit(tot1 * 4)
-    var buf_d1 = GpuBuffer.from_bytes(nn_pack_u32_le(batch, in_dim, hid_dim, 0))
-    var buf_t1 = GpuBuffer.from_bytes(nn_pack_u32_le(tot1, 0, 0, 0))
+    var buf_x = gpu.GpuBuffer.from_f32_list(to_f32_list(x))
+    var buf_w1 = gpu.GpuBuffer.from_f32_list(to_f32_list(w1))
+    var buf_b1 = gpu.GpuBuffer.from_f32_list(expand_bias_f32(b1, batch, hid_dim))
+    var buf_mm1 = gpu.GpuBuffer.uninit(tot1 * 4)
+    var buf_h1 = gpu.GpuBuffer.uninit(tot1 * 4)
+    var buf_d1 = gpu.GpuBuffer.from_bytes(nn_pack_u32_le(batch, in_dim, hid_dim, 0))
+    var buf_t1 = gpu.GpuBuffer.from_bytes(nn_pack_u32_le(tot1, 0, 0, 0))
 
-    var buf_w2 = GpuBuffer.from_f32_list(to_f32_list(w2))
-    var buf_b2 = GpuBuffer.from_f32_list(expand_bias_f32(b2, batch, out_dim))
-    var buf_mm2 = GpuBuffer.uninit(tot2 * 4)
-    var buf_out = GpuBuffer.uninit(tot2 * 4)
-    var buf_d2 = GpuBuffer.from_bytes(nn_pack_u32_le(batch, hid_dim, out_dim, 0))
-    var buf_t2 = GpuBuffer.from_bytes(nn_pack_u32_le(tot2, 0, 0, 0))
+    var buf_w2 = gpu.GpuBuffer.from_f32_list(to_f32_list(w2))
+    var buf_b2 = gpu.GpuBuffer.from_f32_list(expand_bias_f32(b2, batch, out_dim))
+    var buf_mm2 = gpu.GpuBuffer.uninit(tot2 * 4)
+    var buf_out = gpu.GpuBuffer.uninit(tot2 * 4)
+    var buf_d2 = gpu.GpuBuffer.from_bytes(nn_pack_u32_le(batch, hid_dim, out_dim, 0))
+    var buf_t2 = gpu.GpuBuffer.from_bytes(nn_pack_u32_le(tot2, 0, 0, 0))
 
     let ok1 = pipe_mm.dispatch4(buf_x, buf_w1, buf_mm1, buf_d1, tot1, 1, 1)
     let ok2 = pipe_fused.dispatch4(buf_mm1, buf_b1, buf_h1, buf_t1, tot1, 1, 1)

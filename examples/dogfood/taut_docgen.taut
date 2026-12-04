@@ -1,8 +1,8 @@
 // examples/dogfood/taut_docgen.taut — Real Self-Hosting Dogfooding App #2:
 // Pure Taut API Documentation Extractor & Markdown Generator (zero Perceus leaks!).
 
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.text.text
+import std.text.builder
 
 pub record DocEntry {
     kind Text
@@ -36,7 +36,7 @@ pub pure fn extract_doc_entries(src Text) List[DocEntry] {
 }
 
 pub pure fn render_markdown_docs(module_name Text, entries List[DocEntry]) Text {
-    var b = TextBuilder.new()
+    var b = builder.TextBuilder.new()
     b.push("# Module `")
     b.push(module_name)
     b.push("`\n\n")

@@ -18,15 +18,15 @@
 //     PURE_VLM_IMAGE=/tmp/models/smolvlm2-500m/samples/scene_bee.ppm \
 //     PURE_VLM_PROMPT="Describe what you see in this image in detail." /tmp/pure_taut_ai
 
-import "std/core/types.taut"
-import "std/os/io.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "gpu_rt.taut"
-import "../formats/pure_safetensors.taut"
-import "../formats/tensor_nn.taut"
-import "../formats/vlm_io.taut"
-import "gpu_nn.taut"
+import std.core.types
+import std.os.io
+import std.text.text as txt
+import std.text.builder
+import gpu_rt
+import formats.pure_safetensors
+import formats.tensor_nn
+import formats.vlm_io
+import gpu_nn
 
 pub const VLM_VIS_D_MODEL    Int   = 768
 pub const VLM_VIS_N_HEADS    Int   = 12
@@ -58,31 +58,31 @@ pub const VLM_MAX_CTX        Int   = 512
 
 /// Patch linear projection `[1024, 768] @ [768, 768]^T + bias + position_embedding` (`impl GpuModule`!).
 pub record VlmPatchEmbed {
-    proj    Linear
-    pos_emb GpuTensor
+    proj    gpu_nn.Linear
+    pos_emb tensor_nn.GpuTensor
 }
 
 impl VlmPatchEmbed {
-    pub pure fn load(vb VarBuilder) Result[VlmPatchEmbed, Text] {
+    pub pure fn load(vb tensor_nn.VarBuilder) Result[VlmPatchEmbed, Text] {
         let pe = vb.pp("patch_embedding")
-        let w = match pe.tensor_2d("weight", DTYPE_F16, VLM_VIS_D_MODEL, VLM_VIS_D_MODEL) {
+        let w = match pe.tensor_2d("weight", tensor_nn.DTYPE_F16, VLM_VIS_D_MODEL, VLM_VIS_D_MODEL) {
             Ok(t) => t
             Err(e) => { return Err(e) }
         }
-        let b = pe.tensor_opt_1d("bias", DTYPE_F16, VLM_VIS_D_MODEL)
-        let pos = match vb.pp("position_embedding").tensor_2d("weight", DTYPE_F16, VLM_VIS_N_PATCHES, VLM_VIS_D_MODEL) {
+        let b = pe.tensor_opt_1d("bias", tensor_nn.DTYPE_F16, VLM_VIS_D_MODEL)
+        let pos = match vb.pp("position_embedding").tensor_2d("weight", tensor_nn.DTYPE_F16, VLM_VIS_N_PATCHES, VLM_VIS_D_MODEL) {
             Ok(t) => t
             Err(e) => { return Err(e) }
         }
         Ok(VlmPatchEmbed {
-            proj = Linear.from_weight(w, b, VLM_VIS_D_MODEL, VLM_VIS_D_MODEL),
+            proj = gpu_nn.Linear.from_weight(w, b, VLM_VIS_D_MODEL, VLM_VIS_D_MODEL),
             pos_emb = pos,
         })
     }
 }
 
-impl GpuModule for VlmPatchEmbed {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+impl gpu_nn.GpuModule for VlmPatchEmbed {
+    fn forward(self, inout ctx gpu_nn.GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let y = self.proj.forward(ctx, x)
         let n = y.numel()
         let _ = unsafe {
@@ -90,7 +90,7 @@ impl GpuModule for VlmPatchEmbed {
                 ctx.pipes.add_vec_f16,
                 y.buf, y.off, self.pos_emb.buf, self.pos_emb.off, y.buf, y.off, 0, 0, 0, 0, 0, 0, 3,
                 n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
             )
         }
         y
@@ -99,30 +99,30 @@ impl GpuModule for VlmPatchEmbed {
 
 /// Complete SigLIP Vision Encoder Transformer Block (`impl GpuModule` for `Sequential`!).
 pub record SiglipEncoderBlock {
-    ln1         LayerNorm
-    q_proj      Linear
-    k_proj      Linear
-    v_proj      Linear
-    out_proj    Linear
-    ln2         LayerNorm
-    fc1         Linear
-    gelu        GELU
-    fc2         Linear
+    ln1         gpu_nn.LayerNorm
+    q_proj      gpu_nn.Linear
+    k_proj      gpu_nn.Linear
+    v_proj      gpu_nn.Linear
+    out_proj    gpu_nn.Linear
+    ln2         gpu_nn.LayerNorm
+    fc1         gpu_nn.Linear
+    gelu        gpu_nn.GELU
+    fc2         gpu_nn.Linear
     use_mha     Bool
 }
 
 impl SiglipEncoderBlock {
-    pub pure fn load(vb VarBuilder, use_mha Bool) Result[SiglipEncoderBlock, Text] {
-        let ln1 = match LayerNorm.load(vb.pp("layer_norm1"), VLM_VIS_D_MODEL, VLM_VIS_LN_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
+    pub pure fn load(vb tensor_nn.VarBuilder, use_mha Bool) Result[SiglipEncoderBlock, Text] {
+        let ln1 = match gpu_nn.LayerNorm.load(vb.pp("layer_norm1"), VLM_VIS_D_MODEL, VLM_VIS_LN_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
         let sa = vb.pp("self_attn")
-        let q = match Linear.load(sa.pp("q_proj"), VLM_VIS_D_MODEL, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
-        let k = match Linear.load(sa.pp("k_proj"), VLM_VIS_D_MODEL, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
-        let v = match Linear.load(sa.pp("v_proj"), VLM_VIS_D_MODEL, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
-        let o = match Linear.load(sa.pp("out_proj"), VLM_VIS_D_MODEL, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
-        let ln2 = match LayerNorm.load(vb.pp("layer_norm2"), VLM_VIS_D_MODEL, VLM_VIS_LN_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
+        let q = match gpu_nn.Linear.load(sa.pp("q_proj"), VLM_VIS_D_MODEL, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let k = match gpu_nn.Linear.load(sa.pp("k_proj"), VLM_VIS_D_MODEL, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let v = match gpu_nn.Linear.load(sa.pp("v_proj"), VLM_VIS_D_MODEL, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let o = match gpu_nn.Linear.load(sa.pp("out_proj"), VLM_VIS_D_MODEL, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let ln2 = match gpu_nn.LayerNorm.load(vb.pp("layer_norm2"), VLM_VIS_D_MODEL, VLM_VIS_LN_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
         let mlp = vb.pp("mlp")
-        let fc1 = match Linear.load(mlp.pp("fc1"), VLM_VIS_D_MODEL, VLM_VIS_D_FF, true) { Ok(x) => x Err(e) => { return Err(e) } }
-        let fc2 = match Linear.load(mlp.pp("fc2"), VLM_VIS_D_FF, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let fc1 = match gpu_nn.Linear.load(mlp.pp("fc1"), VLM_VIS_D_MODEL, VLM_VIS_D_FF, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let fc2 = match gpu_nn.Linear.load(mlp.pp("fc2"), VLM_VIS_D_FF, VLM_VIS_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
         Ok(SiglipEncoderBlock {
             ln1 = ln1,
             q_proj = q,
@@ -131,22 +131,22 @@ impl SiglipEncoderBlock {
             out_proj = o,
             ln2 = ln2,
             fc1 = fc1,
-            gelu = GELU {},
+            gelu = gpu_nn.GELU {},
             fc2 = fc2,
             use_mha = use_mha,
         })
     }
 }
 
-impl GpuModule for SiglipEncoderBlock {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+impl gpu_nn.GpuModule for SiglipEncoderBlock {
+    fn forward(self, inout ctx gpu_nn.GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let seq = x.d0
         let mark = ctx.arena.mark()
         let xn = self.ln1.forward(ctx, x)
         let q = self.q_proj.forward(ctx, xn)
         let k = self.k_proj.forward(ctx, xn)
         let v = self.v_proj.forward(ctx, xn)
-        let attn = ctx.arena.alloc_2d(DTYPE_F16, seq, VLM_VIS_D_MODEL)
+        let attn = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, seq, VLM_VIS_D_MODEL)
         if !self.use_mha && (seq % 32) == 0 {
             // Hardware `simdgroup_half8x8` FlashAttention-2 (1024 is an exact multiple of 32!)
             let _ = unsafe {
@@ -163,7 +163,7 @@ impl GpuModule for SiglipEncoderBlock {
                     ctx.pipes.mha_d64,
                     q.buf, q.off, k.buf, k.off, v.buf, v.off, attn.buf, attn.off, 0, 0, 0, 0, 4,
                     seq, seq, VLM_VIS_N_HEADS, 0, 0, 0, 0, 0, VLM_ATTN_SCALE, 0.0, 0.0, 0.0,
-                    ceil_div(seq, 4), VLM_VIS_N_HEADS, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(seq, 4), VLM_VIS_N_HEADS, 1, 128, 1, 1,
                 )
             }
         }
@@ -182,16 +182,16 @@ impl GpuModule for SiglipEncoderBlock {
 /// 4x4 PixelShuffle spatial compression (`[1024, 768] -> [64, 12288]`) (`impl GpuModule`!).
 pub record VlmPixelShuffle {}
 
-impl GpuModule for VlmPixelShuffle {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
-        let out = ctx.arena.alloc_2d(DTYPE_F16, VLM_IMAGE_SEQ_LEN, VLM_CONN_IN)
-        let total = VLM_IMAGE_SEQ_LEN * VLM_CONN_IN
+impl gpu_nn.GpuModule for VlmPixelShuffle {
+    fn forward(self, inout ctx gpu_nn.GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
+        let out = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, vlm_io.VLM_IMAGE_SEQ_LEN, VLM_CONN_IN)
+        let total = vlm_io.VLM_IMAGE_SEQ_LEN * VLM_CONN_IN
         let _ = unsafe {
             tn_gpu_dispatch(
                 ctx.pipes.vlm_pixel_shuffle_f16,
                 x.buf, x.off, out.buf, out.off, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 VLM_VIS_GRID, VLM_SCALE_FACTOR, VLM_VIS_D_MODEL, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(total, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(total, 256), 1, 1, 256, 1, 1,
             )
         }
         out
@@ -200,36 +200,36 @@ impl GpuModule for VlmPixelShuffle {
 
 /// Complete SmolLM2-360M Llama-Architecture FP16 GQA Decoder Block (`impl GpuModule` for `Sequential`!).
 pub record SmolLm2Block {
-    in_norm   RMSNormF16
-    q_proj    Linear
-    k_proj    Linear
-    v_proj    Linear
-    o_proj    Linear
-    post_norm RMSNormF16
-    gate_proj Linear
-    up_proj   Linear
-    down_proj Linear
-    k_cache   GpuTensor // [VLM_MAX_CTX, 320] FP16
-    v_cache   GpuTensor // [VLM_MAX_CTX, 320] FP16
+    in_norm   gpu_nn.RMSNormF16
+    q_proj    gpu_nn.Linear
+    k_proj    gpu_nn.Linear
+    v_proj    gpu_nn.Linear
+    o_proj    gpu_nn.Linear
+    post_norm gpu_nn.RMSNormF16
+    gate_proj gpu_nn.Linear
+    up_proj   gpu_nn.Linear
+    down_proj gpu_nn.Linear
+    k_cache   tensor_nn.GpuTensor // [VLM_MAX_CTX, 320] FP16
+    v_cache   tensor_nn.GpuTensor // [VLM_MAX_CTX, 320] FP16
 }
 
 impl SmolLm2Block {
     pub pure fn load(
-        vb VarBuilder,
-        k_cache GpuTensor,
-        v_cache GpuTensor,
+        vb tensor_nn.VarBuilder,
+        k_cache tensor_nn.GpuTensor,
+        v_cache tensor_nn.GpuTensor,
     ) Result[SmolLm2Block, Text] {
-        let in_n = match RMSNormF16.load(vb.pp("input_layernorm"), VLM_TXT_D_MODEL, VLM_TXT_RMS_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
+        let in_n = match gpu_nn.RMSNormF16.load(vb.pp("input_layernorm"), VLM_TXT_D_MODEL, VLM_TXT_RMS_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
         let sa = vb.pp("self_attn")
-        let q = match Linear.load(sa.pp("q_proj"), VLM_TXT_D_MODEL, VLM_TXT_D_MODEL, false) { Ok(x) => x Err(e) => { return Err(e) } }
-        let k = match Linear.load(sa.pp("k_proj"), VLM_TXT_D_MODEL, VLM_TXT_KV_DIM, false) { Ok(x) => x Err(e) => { return Err(e) } }
-        let v = match Linear.load(sa.pp("v_proj"), VLM_TXT_D_MODEL, VLM_TXT_KV_DIM, false) { Ok(x) => x Err(e) => { return Err(e) } }
-        let o = match Linear.load(sa.pp("o_proj"), VLM_TXT_D_MODEL, VLM_TXT_D_MODEL, false) { Ok(x) => x Err(e) => { return Err(e) } }
-        let pn = match RMSNormF16.load(vb.pp("post_attention_layernorm"), VLM_TXT_D_MODEL, VLM_TXT_RMS_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
+        let q = match gpu_nn.Linear.load(sa.pp("q_proj"), VLM_TXT_D_MODEL, VLM_TXT_D_MODEL, false) { Ok(x) => x Err(e) => { return Err(e) } }
+        let k = match gpu_nn.Linear.load(sa.pp("k_proj"), VLM_TXT_D_MODEL, VLM_TXT_KV_DIM, false) { Ok(x) => x Err(e) => { return Err(e) } }
+        let v = match gpu_nn.Linear.load(sa.pp("v_proj"), VLM_TXT_D_MODEL, VLM_TXT_KV_DIM, false) { Ok(x) => x Err(e) => { return Err(e) } }
+        let o = match gpu_nn.Linear.load(sa.pp("o_proj"), VLM_TXT_D_MODEL, VLM_TXT_D_MODEL, false) { Ok(x) => x Err(e) => { return Err(e) } }
+        let pn = match gpu_nn.RMSNormF16.load(vb.pp("post_attention_layernorm"), VLM_TXT_D_MODEL, VLM_TXT_RMS_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
         let mlp = vb.pp("mlp")
-        let g = match Linear.load(mlp.pp("gate_proj"), VLM_TXT_D_MODEL, VLM_TXT_D_FF, false) { Ok(x) => x Err(e) => { return Err(e) } }
-        let u = match Linear.load(mlp.pp("up_proj"), VLM_TXT_D_MODEL, VLM_TXT_D_FF, false) { Ok(x) => x Err(e) => { return Err(e) } }
-        let d = match Linear.load(mlp.pp("down_proj"), VLM_TXT_D_FF, VLM_TXT_D_MODEL, false) { Ok(x) => x Err(e) => { return Err(e) } }
+        let g = match gpu_nn.Linear.load(mlp.pp("gate_proj"), VLM_TXT_D_MODEL, VLM_TXT_D_FF, false) { Ok(x) => x Err(e) => { return Err(e) } }
+        let u = match gpu_nn.Linear.load(mlp.pp("up_proj"), VLM_TXT_D_MODEL, VLM_TXT_D_FF, false) { Ok(x) => x Err(e) => { return Err(e) } }
+        let d = match gpu_nn.Linear.load(mlp.pp("down_proj"), VLM_TXT_D_FF, VLM_TXT_D_MODEL, false) { Ok(x) => x Err(e) => { return Err(e) } }
         Ok(SmolLm2Block {
             in_norm = in_n,
             q_proj = q,
@@ -246,19 +246,19 @@ impl SmolLm2Block {
     }
 }
 
-impl GpuModule for SmolLm2Block {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+impl gpu_nn.GpuModule for SmolLm2Block {
+    fn forward(self, inout ctx gpu_nn.GpuContext, x tensor_nn.GpuTensor) tensor_nn.GpuTensor {
         let n_tok = x.d0
         let start_pos = ctx.prefill_start
         let mark = ctx.arena.mark()
 
         // 1. Attention: RMSNorm -> Q/K/V -> Split-Half RoPE + GQA -> O Proj + Residual
         let xn = self.in_norm.forward(ctx, x)
-        let attn = ctx.arena.alloc_2d(DTYPE_F16, n_tok, VLM_TXT_D_MODEL)
+        let attn = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, n_tok, VLM_TXT_D_MODEL)
         if n_tok == 1 {
             // Zero-barrier fused Q+K+V decode GEMV in ONE dispatch (eliminates 64 serial GPU barriers/tok!)
             let qkv_tot = VLM_TXT_D_MODEL + 2 * VLM_TXT_KV_DIM
-            let qkv = ctx.arena.alloc_1d(DTYPE_F16, qkv_tot)
+            let qkv = ctx.arena.alloc_1d(tensor_nn.DTYPE_F16, qkv_tot)
             let k_off = qkv.off + VLM_TXT_D_MODEL * 2
             let v_off = k_off + VLM_TXT_KV_DIM * 2
             let _ = unsafe {
@@ -268,7 +268,7 @@ impl GpuModule for SmolLm2Block {
                     self.k_proj.weight.buf, self.k_proj.weight.off, self.v_proj.weight.buf, self.v_proj.weight.off,
                     qkv.buf, qkv.off, 0, 0, 5,
                     VLM_TXT_D_MODEL, VLM_TXT_KV_DIM, VLM_TXT_D_MODEL, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(qkv_tot, 4), 1, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(qkv_tot, 4), 1, 1, 128, 1, 1,
                 )
                 tn_gpu_dispatch(
                     ctx.pipes.rope_split_kv_f16,
@@ -280,7 +280,7 @@ impl GpuModule for SmolLm2Block {
                     ctx.pipes.gqa_decode_f16,
                     qkv.buf, qkv.off, self.k_cache.buf, self.k_cache.off, self.v_cache.buf, self.v_cache.off, attn.buf, attn.off, 0, 0, 0, 0, 4,
                     start_pos + 1, VLM_TXT_N_HEADS, VLM_TXT_N_KV, VLM_TXT_HEAD_DIM, 0, 0, 0, 0, VLM_ATTN_SCALE, 0.0, 0.0, 0.0,
-                    ceil_div(VLM_TXT_N_HEADS, 4), 1, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(VLM_TXT_N_HEADS, 4), 1, 1, 128, 1, 1,
                 )
             }
         } else {
@@ -298,7 +298,7 @@ impl GpuModule for SmolLm2Block {
                     ctx.pipes.gqa_prefill_f16,
                     q.buf, q.off, self.k_cache.buf, self.k_cache.off, self.v_cache.buf, self.v_cache.off, attn.buf, attn.off, 0, 0, 0, 0, 4,
                     start_pos, VLM_TXT_N_HEADS, VLM_TXT_N_KV, VLM_TXT_HEAD_DIM, n_tok, 0, 0, 0, VLM_ATTN_SCALE, 0.0, 0.0, 0.0,
-                    ceil_div(n_tok, 4), VLM_TXT_N_HEADS, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(n_tok, 4), VLM_TXT_N_HEADS, 1, 128, 1, 1,
                 )
             }
         }
@@ -309,14 +309,14 @@ impl GpuModule for SmolLm2Block {
         let fn_ = self.post_norm.forward(ctx, x)
         if n_tok == 1 {
             // Zero-barrier fused Gate + Up + SwiGLU decode GEMV in ONE dispatch (eliminates 64 more GPU barriers/tok!)
-            let act = ctx.arena.alloc_2d(DTYPE_F16, 1, VLM_TXT_D_FF)
+            let act = ctx.arena.alloc_2d(tensor_nn.DTYPE_F16, 1, VLM_TXT_D_FF)
             let _ = unsafe {
                 tn_gpu_dispatch(
                     ctx.pipes.gemv_swiglu_f16,
                     fn_.buf, fn_.off, self.gate_proj.weight.buf, self.gate_proj.weight.off,
                     self.up_proj.weight.buf, self.up_proj.weight.off, act.buf, act.off, 0, 0, 0, 0, 4,
                     VLM_TXT_D_FF, VLM_TXT_D_MODEL, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(VLM_TXT_D_FF, 4), 1, 1, 128, 1, 1,
+                    gpu_rt.ceil_div(VLM_TXT_D_FF, 4), 1, 1, 128, 1, 1,
                 )
             }
             let _ = self.down_proj.forward_add(ctx, act, x)
@@ -329,7 +329,7 @@ impl GpuModule for SmolLm2Block {
                     ctx.pipes.swiglu_f16_io,
                     g.buf, g.off, u.buf, u.off, g.buf, g.off, 0, 0, 0, 0, 0, 0, 3,
                     n_ff, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n_ff, 256), 1, 1, 256, 1, 1,
+                    gpu_rt.ceil_div(n_ff, 256), 1, 1, 256, 1, 1,
                 )
             }
             let _ = self.down_proj.forward_add(ctx, g, x)
@@ -345,17 +345,17 @@ impl GpuModule for SmolLm2Block {
 
 pub record PureVlmModel {
     weights_buf Int
-    ctx         GpuContext
-    tok         VlmTokenizer
+    ctx         gpu_nn.GpuContext
+    tok         vlm_io.VlmTokenizer
     // Composed Vision Encoder (`patch_embed` + `12x SiglipEncoderBlock` + `post_ln`), Connector, Text Decoder
     vis_embed   VlmPatchEmbed
-    vis_blocks  Sequential
-    vis_post_ln LayerNorm
-    conn_seq    Sequential
-    txt_emb     GpuTensor
-    dec_seq     Sequential
-    txt_norm    RMSNormF16
-    lm_head     Linear
+    vis_blocks  gpu_nn.Sequential
+    vis_post_ln gpu_nn.LayerNorm
+    conn_seq    gpu_nn.Sequential
+    txt_emb     tensor_nn.GpuTensor
+    dec_seq     gpu_nn.Sequential
+    txt_norm    gpu_nn.RMSNormF16
+    lm_head     gpu_nn.Linear
     // Persistent GPU buffers
     b_rgb       Int // [512*512*3] UInt8 (768 KiB)
     b_chw_f32   Int // [3*512*512] Float32 (3 MiB, Stage A exact pixel_values.f32 path)
@@ -390,18 +390,18 @@ pub record VlmResult {
 }
 
 fn vlm_read_file(path Text) Result[Bytes, Text] {
-    let h = gpu_mmap_file(path)
+    let h = gpu_rt.gpu_mmap_file(path)
     if h == 0 {
         return Err("Failed to open file: " ++ path)
     }
-    let sz = gpu_mmap_size(h)
-    let data = gpu_mmap_read_bytes(h, 0, sz)
-    gpu_buf_free(h)
+    let sz = gpu_rt.gpu_mmap_size(h)
+    let data = gpu_rt.gpu_mmap_read_bytes(h, 0, sz)
+    gpu_rt.gpu_buf_free(h)
     Ok(data)
 }
 
 pub fn pure_vlm_load(model_dir Text, use_mha Bool) Result[PureVlmModel, Text] {
-    let pipes = match ai_compile_pipelines() {
+    let pipes = match gpu_rt.ai_compile_pipelines() {
         Ok(p) => p
         Err(e) => { return Err(e) }
     }
@@ -411,29 +411,29 @@ pub fn pure_vlm_load(model_dir Text, use_mha Bool) Result[PureVlmModel, Text] {
         Ok(b) => b
         Err(e) => { return Err(e) }
     }
-    let tok = match parse_vlm_tokenizer(tok_bytes) {
+    let tok = match vlm_io.parse_vlm_tokenizer(tok_bytes) {
         Ok(t) => t
         Err(e) => { return Err(e) }
     }
 
     // 2. Zero-copy mmap `smolvlm2_500m_f16.safetensors` directly into Metal unified memory!
     let st_path = model_dir ++ "/smolvlm2_500m_f16.safetensors"
-    let mmap_buf = gpu_mmap_file(st_path)
+    let mmap_buf = gpu_rt.gpu_mmap_file(st_path)
     if mmap_buf == 0 {
         return Err("Failed to mmap FP16 safetensors: " ++ st_path)
     }
-    let hdr_prefix = gpu_mmap_read_bytes(mmap_buf, 0, 8)
+    let hdr_prefix = gpu_rt.gpu_mmap_read_bytes(mmap_buf, 0, 8)
     let hlen = bytes_read_u64_le(hdr_prefix, 0) as Int
-    let hdr_all = gpu_mmap_read_bytes(mmap_buf, 0, 8 + hlen)
-    let st_idx = match parse_safetensors_header(hdr_all) {
+    let hdr_all = gpu_rt.gpu_mmap_read_bytes(mmap_buf, 0, 8 + hlen)
+    let st_idx = match pure_safetensors.parse_safetensors_header(hdr_all) {
         Ok(s) => s
         Err(e) => {
-            gpu_buf_free(mmap_buf)
+            gpu_rt.gpu_buf_free(mmap_buf)
             return Err(e)
         }
     }
 
-    let vb = VarBuilder.from_safetensors(mmap_buf, st_idx)
+    let vb = tensor_nn.VarBuilder.from_safetensors(mmap_buf, st_idx)
     let vis_vb = vb.pp("model").pp("vision_model")
     let conn_vb = vb.pp("model").pp("connector").pp("modality_projection")
     let txt_vb = vb.pp("model").pp("text_model")
@@ -441,65 +441,65 @@ pub fn pure_vlm_load(model_dir Text, use_mha Bool) Result[PureVlmModel, Text] {
     // 3. Build Composable SigLIP Vision Encoder (`VlmPatchEmbed` + `12x SiglipEncoderBlock` + `post_layernorm`)
     let vis_embed = match VlmPatchEmbed.load(vis_vb.pp("embeddings")) {
         Ok(x) => x
-        Err(e) => { gpu_buf_free(mmap_buf); return Err(e) }
+        Err(e) => { gpu_rt.gpu_buf_free(mmap_buf); return Err(e) }
     }
-    var vis_blocks = Sequential.new()
+    var vis_blocks = gpu_nn.Sequential.new()
     var vl = 0
     while vl < VLM_VIS_LAYERS {
-        let blk = match SiglipEncoderBlock.load(vis_vb.pp("encoder").pp("layers").pp(int_to_text(vl)), use_mha) {
+        let blk = match SiglipEncoderBlock.load(vis_vb.pp("encoder").pp("layers").pp(txt.int_to_text(vl)), use_mha) {
             Ok(b) => b
-            Err(e) => { gpu_buf_free(mmap_buf); return Err(e) }
+            Err(e) => { gpu_rt.gpu_buf_free(mmap_buf); return Err(e) }
         }
         vis_blocks = vis_blocks.add(blk)
         vl += 1
     }
-    let vis_post_ln = match LayerNorm.load(vis_vb.pp("post_layernorm"), VLM_VIS_D_MODEL, VLM_VIS_LN_EPS) {
+    let vis_post_ln = match gpu_nn.LayerNorm.load(vis_vb.pp("post_layernorm"), VLM_VIS_D_MODEL, VLM_VIS_LN_EPS) {
         Ok(x) => x
-        Err(e) => { gpu_buf_free(mmap_buf); return Err(e) }
+        Err(e) => { gpu_rt.gpu_buf_free(mmap_buf); return Err(e) }
     }
 
     // 4. Build Composable Multimodal Connector (`4x4 PixelShuffle -> Linear(12288 -> 960)`)
-    let conn_proj = match Linear.load(conn_vb.pp("proj"), VLM_CONN_IN, VLM_TXT_D_MODEL, false) {
+    let conn_proj = match gpu_nn.Linear.load(conn_vb.pp("proj"), VLM_CONN_IN, VLM_TXT_D_MODEL, false) {
         Ok(x) => x
-        Err(e) => { gpu_buf_free(mmap_buf); return Err(e) }
+        Err(e) => { gpu_rt.gpu_buf_free(mmap_buf); return Err(e) }
     }
-    let conn_seq = Sequential.new()
+    let conn_seq = gpu_nn.Sequential.new()
         .add(VlmPixelShuffle {})
         .add(conn_proj)
 
     // 5. Build Composable SmolLM2-360M Text Decoder (`32x SmolLm2Block` + `norm` + untied `lm_head`)
     let kv_layer_bytes = VLM_MAX_CTX * VLM_TXT_KV_DIM * 2
-    let b_kcache = gpu_buf_alloc(VLM_TXT_LAYERS * kv_layer_bytes + 4096)
-    let b_vcache = gpu_buf_alloc(VLM_TXT_LAYERS * kv_layer_bytes + 4096)
+    let b_kcache = gpu_rt.gpu_buf_alloc(VLM_TXT_LAYERS * kv_layer_bytes + 4096)
+    let b_vcache = gpu_rt.gpu_buf_alloc(VLM_TXT_LAYERS * kv_layer_bytes + 4096)
 
-    let txt_emb = match txt_vb.pp("embed_tokens").tensor_2d("weight", DTYPE_F16, VLM_VOCAB_SIZE, VLM_TXT_D_MODEL) {
+    let txt_emb = match txt_vb.pp("embed_tokens").tensor_2d("weight", tensor_nn.DTYPE_F16, vlm_io.VLM_VOCAB_SIZE, VLM_TXT_D_MODEL) {
         Ok(x) => x
-        Err(e) => { gpu_buf_free(mmap_buf); gpu_buf_free(b_kcache); gpu_buf_free(b_vcache); return Err(e) }
+        Err(e) => { gpu_rt.gpu_buf_free(mmap_buf); gpu_rt.gpu_buf_free(b_kcache); gpu_rt.gpu_buf_free(b_vcache); return Err(e) }
     }
-    let txt_norm = match RMSNormF16.load(txt_vb.pp("norm"), VLM_TXT_D_MODEL, VLM_TXT_RMS_EPS) {
+    let txt_norm = match gpu_nn.RMSNormF16.load(txt_vb.pp("norm"), VLM_TXT_D_MODEL, VLM_TXT_RMS_EPS) {
         Ok(x) => x
-        Err(e) => { gpu_buf_free(mmap_buf); gpu_buf_free(b_kcache); gpu_buf_free(b_vcache); return Err(e) }
+        Err(e) => { gpu_rt.gpu_buf_free(mmap_buf); gpu_rt.gpu_buf_free(b_kcache); gpu_rt.gpu_buf_free(b_vcache); return Err(e) }
     }
-    let lm_head = match Linear.load(vb.pp("lm_head"), VLM_TXT_D_MODEL, VLM_VOCAB_SIZE, false) {
+    let lm_head = match gpu_nn.Linear.load(vb.pp("lm_head"), VLM_TXT_D_MODEL, vlm_io.VLM_VOCAB_SIZE, false) {
         Ok(x) => x
-        Err(e) => { gpu_buf_free(mmap_buf); gpu_buf_free(b_kcache); gpu_buf_free(b_vcache); return Err(e) }
+        Err(e) => { gpu_rt.gpu_buf_free(mmap_buf); gpu_rt.gpu_buf_free(b_kcache); gpu_rt.gpu_buf_free(b_vcache); return Err(e) }
     }
 
-    var dec_seq = Sequential.new()
+    var dec_seq = gpu_nn.Sequential.new()
     var dl = 0
     while dl < VLM_TXT_LAYERS {
-        let kc_v = GpuTensor.view_2d(b_kcache, dl * kv_layer_bytes, DTYPE_F16, VLM_MAX_CTX, VLM_TXT_KV_DIM)
-        let vc_v = GpuTensor.view_2d(b_vcache, dl * kv_layer_bytes, DTYPE_F16, VLM_MAX_CTX, VLM_TXT_KV_DIM)
-        let blk = match SmolLm2Block.load(txt_vb.pp("layers").pp(int_to_text(dl)), kc_v, vc_v) {
+        let kc_v = tensor_nn.GpuTensor.view_2d(b_kcache, dl * kv_layer_bytes, tensor_nn.DTYPE_F16, VLM_MAX_CTX, VLM_TXT_KV_DIM)
+        let vc_v = tensor_nn.GpuTensor.view_2d(b_vcache, dl * kv_layer_bytes, tensor_nn.DTYPE_F16, VLM_MAX_CTX, VLM_TXT_KV_DIM)
+        let blk = match SmolLm2Block.load(txt_vb.pp("layers").pp(txt.int_to_text(dl)), kc_v, vc_v) {
             Ok(b) => b
-            Err(e) => { gpu_buf_free(mmap_buf); gpu_buf_free(b_kcache); gpu_buf_free(b_vcache); return Err(e) }
+            Err(e) => { gpu_rt.gpu_buf_free(mmap_buf); gpu_rt.gpu_buf_free(b_kcache); gpu_rt.gpu_buf_free(b_vcache); return Err(e) }
         }
         dec_seq = dec_seq.add(blk)
         dl += 1
     }
 
     // 4-slab x 8 MiB scratch arena (32 MiB total) eliminates false per-MTLBuffer hazard barriers!
-    let ctx = GpuContext.new_multi_slab(pipes, 4, 8 * 1024 * 1024, 256, 1)
+    let ctx = gpu_nn.GpuContext.new_multi_slab(pipes, 4, 8 * 1024 * 1024, 256, 1)
 
     Ok(PureVlmModel {
         weights_buf = mmap_buf,
@@ -513,42 +513,42 @@ pub fn pure_vlm_load(model_dir Text, use_mha Bool) Result[PureVlmModel, Text] {
         dec_seq = dec_seq,
         txt_norm = txt_norm,
         lm_head = lm_head,
-        b_rgb = gpu_buf_alloc(VLM_IMG_SIZE * VLM_IMG_SIZE * 3 + 4096),
-        b_chw_f32 = gpu_buf_alloc(3 * VLM_IMG_SIZE * VLM_IMG_SIZE * 4 + 4096),
-        b_patches = gpu_buf_alloc(VLM_VIS_N_PATCHES * VLM_VIS_D_MODEL * 2 + 4096),
-        b_vis_out = gpu_buf_alloc(VLM_VIS_N_PATCHES * VLM_VIS_D_MODEL * 2 + 4096),
-        b_img_emb = gpu_buf_alloc(VLM_IMAGE_SEQ_LEN * VLM_TXT_D_MODEL * 2 + 4096),
+        b_rgb = gpu_rt.gpu_buf_alloc(vlm_io.VLM_IMG_SIZE * vlm_io.VLM_IMG_SIZE * 3 + 4096),
+        b_chw_f32 = gpu_rt.gpu_buf_alloc(3 * vlm_io.VLM_IMG_SIZE * vlm_io.VLM_IMG_SIZE * 4 + 4096),
+        b_patches = gpu_rt.gpu_buf_alloc(VLM_VIS_N_PATCHES * VLM_VIS_D_MODEL * 2 + 4096),
+        b_vis_out = gpu_rt.gpu_buf_alloc(VLM_VIS_N_PATCHES * VLM_VIS_D_MODEL * 2 + 4096),
+        b_img_emb = gpu_rt.gpu_buf_alloc(vlm_io.VLM_IMAGE_SEQ_LEN * VLM_TXT_D_MODEL * 2 + 4096),
         b_kcache = b_kcache,
         b_vcache = b_vcache,
-        b_tok_ids = gpu_buf_alloc(VLM_MAX_CTX * 4),
-        b_dec_x = gpu_buf_alloc((VLM_MAX_CTX + 64) * VLM_TXT_D_MODEL * 2),
-        b_logits = gpu_buf_alloc(VLM_VOCAB_SIZE * 4),
-        b_dump_f32 = gpu_buf_alloc(VLM_VIS_N_PATCHES * VLM_VIS_D_MODEL * 4),
+        b_tok_ids = gpu_rt.gpu_buf_alloc(VLM_MAX_CTX * 4),
+        b_dec_x = gpu_rt.gpu_buf_alloc((VLM_MAX_CTX + 64) * VLM_TXT_D_MODEL * 2),
+        b_logits = gpu_rt.gpu_buf_alloc(vlm_io.VLM_VOCAB_SIZE * 4),
+        b_dump_f32 = gpu_rt.gpu_buf_alloc(VLM_VIS_N_PATCHES * VLM_VIS_D_MODEL * 4),
     })
 }
 
 pub fn pure_vlm_free(m PureVlmModel) {
     m.ctx.free()
-    gpu_buf_free(m.weights_buf)
-    gpu_buf_free(m.b_rgb)
-    gpu_buf_free(m.b_chw_f32)
-    gpu_buf_free(m.b_patches)
-    gpu_buf_free(m.b_vis_out)
-    gpu_buf_free(m.b_img_emb)
-    gpu_buf_free(m.b_kcache)
-    gpu_buf_free(m.b_vcache)
-    gpu_buf_free(m.b_tok_ids)
-    gpu_buf_free(m.b_dec_x)
-    gpu_buf_free(m.b_logits)
-    gpu_buf_free(m.b_dump_f32)
+    gpu_rt.gpu_buf_free(m.weights_buf)
+    gpu_rt.gpu_buf_free(m.b_rgb)
+    gpu_rt.gpu_buf_free(m.b_chw_f32)
+    gpu_rt.gpu_buf_free(m.b_patches)
+    gpu_rt.gpu_buf_free(m.b_vis_out)
+    gpu_rt.gpu_buf_free(m.b_img_emb)
+    gpu_rt.gpu_buf_free(m.b_kcache)
+    gpu_rt.gpu_buf_free(m.b_vcache)
+    gpu_rt.gpu_buf_free(m.b_tok_ids)
+    gpu_rt.gpu_buf_free(m.b_dec_x)
+    gpu_rt.gpu_buf_free(m.b_logits)
+    gpu_rt.gpu_buf_free(m.b_dump_f32)
 }
 
-fn vlm_dispatch_argmax(ctx GpuContext, logits_buf Int) {
+fn vlm_dispatch_argmax(ctx gpu_nn.GpuContext, logits_buf Int) {
     let _ = unsafe {
         tn_gpu_dispatch(
             ctx.pipes.argmax_s1,
             logits_buf, 0, ctx.b_pv, 0, ctx.b_pi, 0, 0, 0, 0, 0, 0, 0, 3,
-            VLM_VOCAB_SIZE, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            vlm_io.VLM_VOCAB_SIZE, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
             256, 1, 1, 256, 1, 1,
         )
         tn_gpu_dispatch(
@@ -560,20 +560,20 @@ fn vlm_dispatch_argmax(ctx GpuContext, logits_buf Int) {
     }
 }
 
-fn vlm_dump_f16_as_f32(m PureVlmModel, src GpuTensor, out_path Text) {
+fn vlm_dump_f16_as_f32(m PureVlmModel, src tensor_nn.GpuTensor, out_path Text) {
     let n = src.numel()
-    let _ = gpu_cmd_begin()
+    let _ = gpu_rt.gpu_cmd_begin()
     let _ = unsafe {
         tn_gpu_dispatch(
             m.ctx.pipes.f16_to_f32,
             src.buf, src.off, m.b_dump_f32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
             n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-            ceil_div(n, 256), 1, 1, 256, 1, 1,
+            gpu_rt.ceil_div(n, 256), 1, 1, 256, 1, 1,
         )
     }
-    let _ = gpu_cmd_commit_wait()
-    let raw = gpu_buf_read_bytes(m.b_dump_f32, 0, n * 4)
-    let _ = gpu_write_file_bytes(out_path, raw)
+    let _ = gpu_rt.gpu_cmd_commit_wait()
+    let raw = gpu_rt.gpu_buf_read_bytes(m.b_dump_f32, 0, n * 4)
+    let _ = gpu_rt.gpu_write_file_bytes(out_path, raw)
 }
 
 /// Runs end-to-end SmolVLM2-500M inference (PPM/BMP or F32 pixel_values -> SigLIP ViT -> 4x4 PixelShuffle -> SmolLM2-360M Greedy Decode).
@@ -586,7 +586,7 @@ pub fn pure_vlm_generate(
     dump_dir Text,
     do_profile Bool,
 ) Result[VlmResult, Text] {
-    let t0 = gpu_now_ms()
+    let t0 = gpu_rt.gpu_now_ms()
 
     // 1. Load image (either controlled Stage A `pixel_values.f32` or 100% Pure-Taut PPM/BMP decode + resize)
     let use_f32_input = len(pixel_f32_path) > 0
@@ -595,22 +595,22 @@ pub fn pure_vlm_generate(
             Ok(b) => b
             Err(e) => { return Err(e) }
         }
-        gpu_buf_write_bytes(m.b_chw_f32, 0, raw_f32)
+        gpu_rt.gpu_buf_write_bytes(m.b_chw_f32, 0, raw_f32)
     } else {
         let raw_img = match vlm_read_file(img_path) {
             Ok(b) => b
             Err(e) => { return Err(e) }
         }
-        let dec_img = match decode_image_rgb(raw_img) {
+        let dec_img = match vlm_io.decode_image_rgb(raw_img) {
             Ok(im) => im
             Err(e) => { return Err(e) }
         }
-        let img512 = resize_rgb_bilinear(dec_img, VLM_IMG_SIZE, VLM_IMG_SIZE)
-        gpu_buf_write_bytes(m.b_rgb, 0, img512.rgb)
+        let img512 = vlm_io.resize_rgb_bilinear(dec_img, vlm_io.VLM_IMG_SIZE, vlm_io.VLM_IMG_SIZE)
+        gpu_rt.gpu_buf_write_bytes(m.b_rgb, 0, img512.rgb)
     }
 
     // 2. Encode multimodal prompt via Pure-Taut HuggingFace BPE tokenizer
-    let prompt_tokens = vlm_encode_chat_single_image(m.tok, user_prompt)
+    let prompt_tokens = vlm_io.vlm_encode_chat_single_image(m.tok, user_prompt)
     let n_prompt = len(prompt_tokens)
     if n_prompt <= 0 || n_prompt + max_new_tokens > VLM_MAX_CTX {
         return Err("Prompt + max_new_tokens exceeds VLM_MAX_CTX")
@@ -621,24 +621,24 @@ pub fn pure_vlm_generate(
     while pi < n_prompt {
         let tid = prompt_tokens[pi]
         pids_i32[pi] = tid as Int32
-        if tid == VLM_IMAGE_TOK_ID && img_start < 0 {
+        if tid == vlm_io.VLM_IMAGE_TOK_ID && img_start < 0 {
             img_start = pi
         }
         pi += 1
     }
-    gpu_buf_write_i32(m.b_tok_ids, 0, pids_i32)
-    let t_img = gpu_now_ms()
+    gpu_rt.gpu_buf_write_i32(m.b_tok_ids, 0, pids_i32)
+    let t_img = gpu_rt.gpu_now_ms()
 
     // 3. Stage 1: SigLIP Vision Encoder + 4x4 PixelShuffle Connector (ONE CommandBuffer unless dumping/profiling!)
-    let patches_t = GpuTensor.view_2d(m.b_patches, 0, DTYPE_F16, VLM_VIS_N_PATCHES, VLM_VIS_D_MODEL)
-    let vis_out_t = GpuTensor.view_2d(m.b_vis_out, 0, DTYPE_F16, VLM_VIS_N_PATCHES, VLM_VIS_D_MODEL)
-    let img_emb_t = GpuTensor.view_2d(m.b_img_emb, 0, DTYPE_F16, VLM_IMAGE_SEQ_LEN, VLM_TXT_D_MODEL)
+    let patches_t = tensor_nn.GpuTensor.view_2d(m.b_patches, 0, tensor_nn.DTYPE_F16, VLM_VIS_N_PATCHES, VLM_VIS_D_MODEL)
+    let vis_out_t = tensor_nn.GpuTensor.view_2d(m.b_vis_out, 0, tensor_nn.DTYPE_F16, VLM_VIS_N_PATCHES, VLM_VIS_D_MODEL)
+    let img_emb_t = tensor_nn.GpuTensor.view_2d(m.b_img_emb, 0, tensor_nn.DTYPE_F16, vlm_io.VLM_IMAGE_SEQ_LEN, VLM_TXT_D_MODEL)
 
     var prof_v_embed = 0.0
     var prof_v_blks = 0.0
     var prof_conn = 0.0
 
-    let _ = gpu_cmd_begin()
+    let _ = gpu_rt.gpu_cmd_begin()
     m.ctx.reset_arena()
     let patch_total = VLM_VIS_N_PATCHES * VLM_VIS_D_MODEL
     if use_f32_input {
@@ -647,7 +647,7 @@ pub fn pure_vlm_generate(
                 m.ctx.pipes.vlm_chw_to_patches_f16,
                 m.b_chw_f32, 0, m.b_patches, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 VLM_VIS_GRID, VLM_VIS_PATCH, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(patch_total, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(patch_total, 256), 1, 1, 256, 1, 1,
             )
         }
     } else {
@@ -656,47 +656,47 @@ pub fn pure_vlm_generate(
                 m.ctx.pipes.vlm_rgb_to_patches_f16,
                 m.b_rgb, 0, m.b_patches, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 VLM_VIS_GRID, VLM_VIS_PATCH, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(patch_total, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(patch_total, 256), 1, 1, 256, 1, 1,
             )
         }
     }
 
     let vis_e = m.vis_embed.forward(m.ctx, patches_t)
     if do_profile || len(dump_dir) > 0 {
-        let _ = gpu_cmd_commit_wait()
-        let t_pe = gpu_now_ms()
+        let _ = gpu_rt.gpu_cmd_commit_wait()
+        let t_pe = gpu_rt.gpu_now_ms()
         prof_v_embed = t_pe - t_img
         if len(dump_dir) > 0 {
             vlm_dump_f16_as_f32(m, vis_e, dump_dir ++ "/taut_vision_embeds.f32")
         }
-        let _ = gpu_cmd_begin()
+        let _ = gpu_rt.gpu_cmd_begin()
     }
 
-    let t_vb0 = gpu_now_ms()
+    let t_vb0 = gpu_rt.gpu_now_ms()
     let vis_h = m.vis_blocks.forward(m.ctx, vis_e)
     let _ = m.vis_post_ln.forward_into(m.ctx, vis_h, vis_out_t)
     if do_profile || len(dump_dir) > 0 {
-        let _ = gpu_cmd_commit_wait()
-        let t_vb1 = gpu_now_ms()
+        let _ = gpu_rt.gpu_cmd_commit_wait()
+        let t_vb1 = gpu_rt.gpu_now_ms()
         prof_v_blks = t_vb1 - t_vb0
         if len(dump_dir) > 0 {
             vlm_dump_f16_as_f32(m, vis_out_t, dump_dir ++ "/taut_vision_hidden.f32")
         }
-        let _ = gpu_cmd_begin()
+        let _ = gpu_rt.gpu_cmd_begin()
     }
 
-    let t_cn0 = gpu_now_ms()
+    let t_cn0 = gpu_rt.gpu_now_ms()
     let conn_h = m.conn_seq.forward(m.ctx, vis_out_t)
     let _ = unsafe {
         tn_gpu_dispatch(
             m.ctx.pipes.copy_f16,
             conn_h.buf, conn_h.off, img_emb_t.buf, img_emb_t.off, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-            VLM_IMAGE_SEQ_LEN * VLM_TXT_D_MODEL, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-            ceil_div(VLM_IMAGE_SEQ_LEN * VLM_TXT_D_MODEL, 256), 1, 1, 256, 1, 1,
+            vlm_io.VLM_IMAGE_SEQ_LEN * VLM_TXT_D_MODEL, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gpu_rt.ceil_div(vlm_io.VLM_IMAGE_SEQ_LEN * VLM_TXT_D_MODEL, 256), 1, 1, 256, 1, 1,
         )
     }
-    let _ = gpu_cmd_commit_wait()
-    let t_vis = gpu_now_ms()
+    let _ = gpu_rt.gpu_cmd_commit_wait()
+    let t_vis = gpu_rt.gpu_now_ms()
     if do_profile || len(dump_dir) > 0 {
         prof_conn = t_vis - t_cn0
         if len(dump_dir) > 0 {
@@ -705,33 +705,33 @@ pub fn pure_vlm_generate(
     }
 
     // 4. Stage 2: Multimodal Prefill (Embed + Visual Token Scatter -> 32x SmolLm2Block -> Norm -> LM Head -> Argmax)
-    let logits_t = GpuTensor.view_1d(m.b_logits, 0, DTYPE_F32, VLM_VOCAB_SIZE)
-    let t_pre0 = gpu_now_ms()
-    let _ = gpu_cmd_begin()
+    let logits_t = tensor_nn.GpuTensor.view_1d(m.b_logits, 0, tensor_nn.DTYPE_F32, vlm_io.VLM_VOCAB_SIZE)
+    let t_pre0 = gpu_rt.gpu_now_ms()
+    let _ = gpu_rt.gpu_cmd_begin()
     m.ctx.reset_arena()
     m.ctx.prefill_start = 0
     let _ = unsafe {
         tn_gpu_dispatch(
             m.ctx.pipes.vlm_embed_scatter_f16,
             m.txt_emb.buf, m.txt_emb.off, img_emb_t.buf, img_emb_t.off, m.b_tok_ids, 0, m.b_dec_x, 0, 0, 0, 0, 0, 4,
-            n_prompt, VLM_TXT_D_MODEL, VLM_IMAGE_TOK_ID, img_start, VLM_IMAGE_SEQ_LEN, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-            ceil_div(n_prompt * VLM_TXT_D_MODEL, 256), 1, 1, 256, 1, 1,
+            n_prompt, VLM_TXT_D_MODEL, vlm_io.VLM_IMAGE_TOK_ID, img_start, vlm_io.VLM_IMAGE_SEQ_LEN, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gpu_rt.ceil_div(n_prompt * VLM_TXT_D_MODEL, 256), 1, 1, 256, 1, 1,
         )
     }
-    let h_pre = m.dec_seq.forward(m.ctx, GpuTensor.view_2d(m.b_dec_x, 0, DTYPE_F16, n_prompt, VLM_TXT_D_MODEL))
+    let h_pre = m.dec_seq.forward(m.ctx, tensor_nn.GpuTensor.view_2d(m.b_dec_x, 0, tensor_nn.DTYPE_F16, n_prompt, VLM_TXT_D_MODEL))
     let h_last = h_pre.row_slice(n_prompt - 1)
     let xn_last = m.txt_norm.forward(m.ctx, h_last)
     let _ = m.lm_head.forward_f32_into(m.ctx, xn_last, logits_t)
     vlm_dispatch_argmax(m.ctx, m.b_logits)
-    let _ = gpu_cmd_commit_wait()
-    let t_pre1 = gpu_now_ms()
+    let _ = gpu_rt.gpu_cmd_commit_wait()
+    let t_pre1 = gpu_rt.gpu_now_ms()
 
     if len(dump_dir) > 0 {
-        let lbytes = gpu_buf_read_bytes(m.b_logits, 0, VLM_VOCAB_SIZE * 4)
-        let _ = gpu_write_file_bytes(dump_dir ++ "/taut_prefill_logits.f32", lbytes)
+        let lbytes = gpu_rt.gpu_buf_read_bytes(m.b_logits, 0, vlm_io.VLM_VOCAB_SIZE * 4)
+        let _ = gpu_rt.gpu_write_file_bytes(dump_dir ++ "/taut_prefill_logits.f32", lbytes)
     }
 
-    let tok0_v = gpu_buf_read_i32(m.ctx.b_tok, 0, 1)
+    let tok0_v = gpu_rt.gpu_buf_read_i32(m.ctx.b_tok, 0, 1)
     var next_tok = tok0_v[0] as Int
     var gen_tokens List[Int] = [next_tok]
 
@@ -740,14 +740,14 @@ pub fn pure_vlm_generate(
     //    (zero CPU<->GPU sync between tokens within each mini-batch; checks EOS cleanly after each batch!).
     var pos = n_prompt
     var gen = 1
-    var stopped = next_tok == VLM_EOS_ID || next_tok == VLM_IM_END_ID || next_tok == 0
+    var stopped = next_tok == vlm_io.VLM_EOS_ID || next_tok == vlm_io.VLM_IM_END_ID || next_tok == 0
     while !stopped && gen < max_new_tokens && pos < VLM_MAX_CTX {
         let rem_gen = max_new_tokens - gen
         let rem_ctx = VLM_MAX_CTX - pos
         var chunk = if rem_gen < rem_ctx { rem_gen } else { rem_ctx }
         if chunk > 8 { chunk = 8 }
 
-        let _ = gpu_cmd_begin()
+        let _ = gpu_rt.gpu_cmd_begin()
         var s = 0
         while s < chunk {
             m.ctx.reset_arena()
@@ -757,22 +757,22 @@ pub fn pure_vlm_generate(
                     m.ctx.pipes.vlm_embed_step_f16,
                     m.txt_emb.buf, m.txt_emb.off, m.ctx.b_tok, 0, m.b_tok_ids, 0, m.b_dec_x, 0, 0, 0, 0, 0, 4,
                     VLM_TXT_D_MODEL, s, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(VLM_TXT_D_MODEL, 256), 1, 1, 256, 1, 1,
+                    gpu_rt.ceil_div(VLM_TXT_D_MODEL, 256), 1, 1, 256, 1, 1,
                 )
             }
-            let h_step = m.dec_seq.forward(m.ctx, GpuTensor.view_2d(m.b_dec_x, 0, DTYPE_F16, 1, VLM_TXT_D_MODEL))
+            let h_step = m.dec_seq.forward(m.ctx, tensor_nn.GpuTensor.view_2d(m.b_dec_x, 0, tensor_nn.DTYPE_F16, 1, VLM_TXT_D_MODEL))
             let xn_step = m.txt_norm.forward(m.ctx, h_step)
             let _ = m.lm_head.forward_f32_into(m.ctx, xn_step, logits_t)
             vlm_dispatch_argmax(m.ctx, m.b_logits)
             s += 1
         }
-        let _ = gpu_cmd_commit_wait()
+        let _ = gpu_rt.gpu_cmd_commit_wait()
 
         // Read back the `chunk` newly produced token IDs:
         //   - steps 0..chunk-2 were recorded into `b_tok_ids[1..chunk-1]` by `k_vlm_embed_step_f16` on the next step
         //   - step chunk-1 is in `m.ctx.b_tok[0]`!
-        let hist_v = if chunk > 1 { gpu_buf_read_i32(m.b_tok_ids, 0, chunk) } else { [] }
-        let last_v = gpu_buf_read_i32(m.ctx.b_tok, 0, 1)
+        let hist_v = if chunk > 1 { gpu_rt.gpu_buf_read_i32(m.b_tok_ids, 0, chunk) } else { [] }
+        let last_v = gpu_rt.gpu_buf_read_i32(m.ctx.b_tok, 0, 1)
         var ci = 0
         while ci < chunk {
             let tid = if ci + 1 < chunk { hist_v[ci + 1] as Int } else { last_v[0] as Int }
@@ -780,14 +780,14 @@ pub fn pure_vlm_generate(
             next_tok = tid
             pos += 1
             gen += 1
-            if tid == VLM_EOS_ID || tid == VLM_IM_END_ID || tid == 0 {
+            if tid == vlm_io.VLM_EOS_ID || tid == vlm_io.VLM_IM_END_ID || tid == 0 {
                 stopped = true
                 break
             }
             ci += 1
         }
     }
-    let t_end = gpu_now_ms()
+    let t_end = gpu_rt.gpu_now_ms()
 
     let img_ms = t_img - t0
     let vision_ms = t_vis - t_img
@@ -800,7 +800,7 @@ pub fn pure_vlm_generate(
     } else {
         0.0
     }
-    let text = vlm_decode_tokens(m.tok, gen_tokens, true)
+    let text = vlm_io.vlm_decode_tokens(m.tok, gen_tokens, true)
 
     Ok(VlmResult {
         text = text,
@@ -831,17 +831,17 @@ pure fn vlm_fmt2(v Float) Text {
     let s = float_to_int(av * 100.0 + 0.5)
     let whole = s / 100
     let frac = s % 100
-    let fstr = if frac < 10 { "0" ++ int_to_text(frac) } else { int_to_text(frac) }
-    if neg { "-" ++ int_to_text(whole) ++ "." ++ fstr } else { int_to_text(whole) ++ "." ++ fstr }
+    let fstr = if frac < 10 { "0" ++ txt.int_to_text(frac) } else { txt.int_to_text(frac) }
+    if neg { "-" ++ txt.int_to_text(whole) ++ "." ++ fstr } else { txt.int_to_text(whole) ++ "." ++ fstr }
 }
 
 pure fn vlm_ints_json(xs List[Int]) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     tb.push("[")
     var i = 0
     while i < len(xs) {
         if i > 0 { tb.push(",") }
-        tb.push(int_to_text(xs[i]))
+        tb.push(txt.int_to_text(xs[i]))
         i += 1
     }
     tb.push("]")
@@ -913,15 +913,15 @@ pub fn run_pure_vlm_bench() Int {
     let do_profile = sys_env("PURE_VLM_PROFILE") == "1"
     let use_mha = sys_env("PURE_VLM_USE_MHA") == "1"
 
-    let t_load0 = gpu_now_ms()
+    let t_load0 = gpu_rt.gpu_now_ms()
     var model = match pure_vlm_load(model_dir, use_mha) {
         Ok(m) => m
         Err(e) => {
-            println("VLM LOAD ERROR: " ++ e)
+            io.println("VLM LOAD ERROR: " ++ e)
             return 1
         }
     }
-    let load_ms = gpu_now_ms() - t_load0
+    let load_ms = gpu_rt.gpu_now_ms() - t_load0
 
     var img_list List[Float] = []
     var vis_list List[Float] = []
@@ -954,7 +954,7 @@ pub fn run_pure_vlm_bench() Int {
         let res = match pure_vlm_generate(model, img_path, pf32_path, user_prompt, max_toks, cur_dump, false) {
             Ok(x) => x
             Err(e) => {
-                println("VLM INFER ERROR: " ++ e)
+                io.println("VLM INFER ERROR: " ++ e)
                 pure_vlm_free(model)
                 return 1
             }
@@ -990,7 +990,7 @@ pub fn run_pure_vlm_bench() Int {
         }
     }
 
-    let phys_mb = gpu_rss_mb()
+    let phys_mb = gpu_rt.gpu_rss_mb()
     let warm_img = vlm_median(img_list)
     let warm_vis = vlm_median(vis_list)
     let warm_pre = vlm_median(pre_list)
@@ -999,19 +999,19 @@ pub fn run_pure_vlm_bench() Int {
     let warm_tps = vlm_median(tps_list)
     let warm_tot = vlm_median(tot_list)
 
-    println("=== 100% PURE-TAUT SMOLVLM2-500M-VIDEO-INSTRUCT (FP16 METAL + TAUT @kernel MSL) ===")
-    println("GPU: " ++ gpu_device_name() ++ " | Vision: SigLIP 12L (512x512 -> 64 toks) | Decoder: SmolLM2-360M 32L GQA (15:5)")
-    println("Load (mmap + tokenizer.json + MSL compile): " ++ vlm_fmt2(load_ms) ++ " ms | Phys: " ++ int_to_text(phys_mb) ++ " MiB")
-    println("Warm (median): img=" ++ vlm_fmt2(warm_img) ++ " ms | vision=" ++ vlm_fmt2(warm_vis) ++
+    io.println("=== 100% PURE-TAUT SMOLVLM2-500M-VIDEO-INSTRUCT (FP16 METAL + TAUT @kernel MSL) ===")
+    io.println("GPU: " ++ gpu_rt.gpu_device_name() ++ " | Vision: SigLIP 12L (512x512 -> 64 toks) | Decoder: SmolLM2-360M 32L GQA (15:5)")
+    io.println("Load (mmap + tokenizer.json + MSL compile): " ++ vlm_fmt2(load_ms) ++ " ms | Phys: " ++ txt.int_to_text(phys_mb) ++ " MiB")
+    io.println("Warm (median): img=" ++ vlm_fmt2(warm_img) ++ " ms | vision=" ++ vlm_fmt2(warm_vis) ++
         " ms | prefill=" ++ vlm_fmt2(warm_pre) ++ " ms | TTFT=" ++ vlm_fmt2(warm_ttft) ++
         " ms | decode=" ++ vlm_fmt2(warm_dec) ++ " ms (" ++ vlm_fmt2(warm_tps) ++ " tok/s) | total=" ++ vlm_fmt2(warm_tot) ++ " ms")
     if do_profile {
-        println("Stage Profile: vision_embed=" ++ vlm_fmt2(prof_ve) ++ " ms | vision_blocks=" ++ vlm_fmt2(prof_vb) ++
+        io.println("Stage Profile: vision_embed=" ++ vlm_fmt2(prof_ve) ++ " ms | vision_blocks=" ++ vlm_fmt2(prof_vb) ++
             " ms | connector=" ++ vlm_fmt2(prof_cn) ++ " ms | prefill=" ++ vlm_fmt2(prof_pr) ++
             " ms | decode=" ++ vlm_fmt2(prof_dc) ++ " ms")
     }
-    println("OUTPUT: " ++ last_res.text)
-    println("JSON_VLM={\"engine\":\"Pure-Taut Metal\",\"load_ms\":" ++ vlm_fmt2(load_ms) ++
+    io.println("OUTPUT: " ++ last_res.text)
+    io.println("JSON_VLM={\"engine\":\"Pure-Taut Metal\",\"load_ms\":" ++ vlm_fmt2(load_ms) ++
         ",\"warm_img_ms\":" ++ vlm_fmt2(warm_img) ++
         ",\"warm_vision_ms\":" ++ vlm_fmt2(warm_vis) ++
         ",\"warm_prefill_ms\":" ++ vlm_fmt2(warm_pre) ++
@@ -1019,9 +1019,9 @@ pub fn run_pure_vlm_bench() Int {
         ",\"warm_decode_ms\":" ++ vlm_fmt2(warm_dec) ++
         ",\"warm_decode_tps\":" ++ vlm_fmt2(warm_tps) ++
         ",\"warm_total_ms\":" ++ vlm_fmt2(warm_tot) ++
-        ",\"phys_mb\":" ++ int_to_text(phys_mb) ++
-        ",\"prompt_len\":" ++ int_to_text(len(last_res.prompt_tokens)) ++
-        ",\"gen_len\":" ++ int_to_text(len(last_res.gen_tokens)) ++
+        ",\"phys_mb\":" ++ txt.int_to_text(phys_mb) ++
+        ",\"prompt_len\":" ++ txt.int_to_text(len(last_res.prompt_tokens)) ++
+        ",\"gen_len\":" ++ txt.int_to_text(len(last_res.gen_tokens)) ++
         ",\"prompt_tokens\":" ++ vlm_ints_json(last_res.prompt_tokens) ++
         ",\"gen_tokens\":" ++ vlm_ints_json(last_res.gen_tokens) ++
         ",\"text\":\"" ++ vlm_json_escape(last_res.text) ++ "\"" ++

@@ -17,10 +17,10 @@
 //   - Auto LLM System Prompt generator from component schema registry (`openui_generate_system_prompt`)
 //   - Direct lowering into unified `VNode` (`openui_to_vdom`) -> renders to Web, TUI, and Native Metal GPU!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/ui/vdom.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import std.ui.vdom
 
 pub enum OpenUiExpr {
     OString(Text)
@@ -47,7 +47,7 @@ pub record OpenUiDoc {
     statements     List[OpenUiStatement]
     root_id        Text
     is_complete    Bool
-    skipped_lines  NonNegative
+    skipped_lines  types.NonNegative
 }
 
 pub record OpenUiComponentSchema {
@@ -99,7 +99,7 @@ pure fn parse_openui_string(s Text, pos Int, end Int) ParseExprRes {
         return parse_err_expr(pos)
     }
     var i = pos + 1
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     while i < end {
         let b = byte_at(s, i) & 255
         if b == 34 { // closing '"'
@@ -275,7 +275,7 @@ pure fn parse_openui_expr(s Text, pos Int, end Int, depth Int) ParseExprRes {
 pub pure fn openui_parse_stream(src Text, is_complete Bool) OpenUiDoc {
     var stmts List[OpenUiStatement] = []
     var root_id = ""
-    var skipped NonNegative = 0
+    var skipped types.NonNegative = 0
     let n = len(src)
     var line_start = 0
 
@@ -377,7 +377,7 @@ pure fn doc_lookup(doc OpenUiDoc, id Text) Option[OpenUiExpr] {
     None
 }
 
-pure fn eval_to_text(doc OpenUiDoc, expr OpenUiExpr, store UiStore, depth Int) Text {
+pure fn eval_to_text(doc OpenUiDoc, expr OpenUiExpr, store vdom.UiStore, depth Int) Text {
     if depth <= 0 {
         return ""
     }
@@ -385,7 +385,7 @@ pure fn eval_to_text(doc OpenUiDoc, expr OpenUiExpr, store UiStore, depth Int) T
         OString(s) => s
         ONumber(n) => n
         OBool(b) => if b { "true" } else { "false" }
-        OStateVar(k) => ui_store_get_or(store, k, "$" ++ k)
+        OStateVar(k) => vdom.ui_store_get_or(store, k, "$" ++ k)
         OAction(a) => "@" ++ a
         ORef(id) => {
             match doc_lookup(doc, id) {
@@ -394,7 +394,7 @@ pure fn eval_to_text(doc OpenUiDoc, expr OpenUiExpr, store UiStore, depth Int) T
             }
         }
         OList(items) => {
-            var tb = TextBuilder.new()
+            var tb = builder.TextBuilder.new()
             var i = 0
             while i < len(items) {
                 if i > 0 { tb.push_str(",") }
@@ -407,8 +407,8 @@ pure fn eval_to_text(doc OpenUiDoc, expr OpenUiExpr, store UiStore, depth Int) T
     }
 }
 
-pure fn eval_to_vnodes(doc OpenUiDoc, expr OpenUiExpr, store UiStore, depth Int) List[VNode] {
-    var out List[VNode] = []
+pure fn eval_to_vnodes(doc OpenUiDoc, expr OpenUiExpr, store vdom.UiStore, depth Int) List[vdom.VNode] {
+    var out List[vdom.VNode] = []
     if depth <= 0 {
         return out
     }
@@ -434,30 +434,30 @@ pure fn eval_to_vnodes(doc OpenUiDoc, expr OpenUiExpr, store UiStore, depth Int)
     }
 }
 
-pure fn eval_expr_to_vnode(doc OpenUiDoc, expr OpenUiExpr, key Text, store UiStore, depth Int) VNode {
+pure fn eval_expr_to_vnode(doc OpenUiDoc, expr OpenUiExpr, key Text, store vdom.UiStore, depth Int) vdom.VNode {
     if depth <= 0 {
-        return vel_keyed("span", key, [vprop("data-cycle", "true")], [vtext("[cycle-guarded]")])
+        return vdom.vel_keyed("span", key, [vdom.vprop("data-cycle", "true")], [vdom.vtext("[cycle-guarded]")])
     }
     match expr {
-        OString(s) => vtext(s)
-        ONumber(n) => vtext(n)
-        OBool(b) => vtext(if b { "true" } else { "false" })
-        OStateVar(k) => vtext(ui_store_get_or(store, k, "$" ++ k))
-        OAction(a) => vel_keyed("span", key, [vprop("data-action", a)], [vtext("@" ++ a)])
+        OString(s) => vdom.vtext(s)
+        ONumber(n) => vdom.vtext(n)
+        OBool(b) => vdom.vtext(if b { "true" } else { "false" })
+        OStateVar(k) => vdom.vtext(vdom.ui_store_get_or(store, k, "$" ++ k))
+        OAction(a) => vdom.vel_keyed("span", key, [vdom.vprop("data-action", a)], [vdom.vtext("@" ++ a)])
         ORef(id) => {
             match doc_lookup(doc, id) {
                 Some(target) => eval_expr_to_vnode(doc, target, id, store, depth - 1)
-                None => vel_keyed("span", id, [vprop("data-pending", id)], [vtext("...")])
+                None => vdom.vel_keyed("span", id, [vdom.vprop("data-pending", id)], [vdom.vtext("...")])
             }
         }
         OList(items) => {
-            var children List[VNode] = []
+            var children List[vdom.VNode] = []
             var i = 0
             while i < len(items) {
                 children = push(children, eval_expr_to_vnode(doc, items[i], "", store, depth - 1))
                 i += 1
             }
-            vel_keyed("div", key, [vprop("data-ui", "List"), vprop("direction", "column")], children)
+            vdom.vel_keyed("div", key, [vdom.vprop("data-ui", "List"), vdom.vprop("direction", "column")], children)
         }
         OCall(call) => {
             let cname = call.name
@@ -465,89 +465,89 @@ pure fn eval_expr_to_vnode(doc OpenUiDoc, expr OpenUiExpr, key Text, store UiSto
                 let kids = if len(call.args) >= 1 {
                     eval_to_vnodes(doc, call.args[0], store, depth - 1)
                 } else {
-                    let e List[VNode] = []
+                    let e List[vdom.VNode] = []
                     e
                 }
-                vel_keyed("section", key, [vprop("data-ui", "Card"), vprop("direction", "column")], kids)
+                vdom.vel_keyed("section", key, [vdom.vprop("data-ui", "Card"), vdom.vprop("direction", "column")], kids)
             } else if cname == "Row" || cname == "Column" || cname == "Stack" {
                 let dir = if cname == "Row" { "row" } else { "column" }
                 let kids = if len(call.args) >= 1 {
                     eval_to_vnodes(doc, call.args[0], store, depth - 1)
                 } else {
-                    let e List[VNode] = []
+                    let e List[vdom.VNode] = []
                     e
                 }
-                vel_keyed("div", key, [vprop("data-ui", cname), vprop("direction", dir)], kids)
+                vdom.vel_keyed("div", key, [vdom.vprop("data-ui", cname), vdom.vprop("direction", dir)], kids)
             } else if cname == "Header" {
                 let title = if len(call.args) >= 1 { eval_to_text(doc, call.args[0], store, depth - 1) } else { "" }
                 let subtitle = if len(call.args) >= 2 { eval_to_text(doc, call.args[1], store, depth - 1) } else { "" }
-                var kids List[VNode] = [vel("h2", [vprop("data-ui", "Title")], [vtext(title)])]
+                var kids List[vdom.VNode] = [vdom.vel("h2", [vdom.vprop("data-ui", "Title")], [vdom.vtext(title)])]
                 if len(subtitle) > 0 {
-                    kids = push(kids, vel("p", [vprop("data-ui", "Subtitle")], [vtext(subtitle)]))
+                    kids = push(kids, vdom.vel("p", [vdom.vprop("data-ui", "Subtitle")], [vdom.vtext(subtitle)]))
                 }
-                vel_keyed("header", key, [vprop("data-ui", "Header"), vprop("title", title), vprop("subtitle", subtitle)], kids)
+                vdom.vel_keyed("header", key, [vdom.vprop("data-ui", "Header"), vdom.vprop("title", title), vdom.vprop("subtitle", subtitle)], kids)
             } else if cname == "Metric" {
                 let label = if len(call.args) >= 1 { eval_to_text(doc, call.args[0], store, depth - 1) } else { "" }
                 let val = if len(call.args) >= 2 { eval_to_text(doc, call.args[1], store, depth - 1) } else { "" }
                 let delta = if len(call.args) >= 3 { eval_to_text(doc, call.args[2], store, depth - 1) } else { "" }
                 let props = [
-                    vprop("data-ui", "Metric"),
-                    vprop("label", label),
-                    vprop("value", val),
-                    vprop("delta", delta),
+                    vdom.vprop("data-ui", "Metric"),
+                    vdom.vprop("label", label),
+                    vdom.vprop("value", val),
+                    vdom.vprop("delta", delta),
                 ]
                 let kids = [
-                    vel("span", [vprop("data-role", "label")], [vtext(label)]),
-                    vel("strong", [vprop("data-role", "value")], [vtext(val)]),
-                    vel("em", [vprop("data-role", "delta")], [vtext(delta)]),
+                    vdom.vel("span", [vdom.vprop("data-role", "label")], [vdom.vtext(label)]),
+                    vdom.vel("strong", [vdom.vprop("data-role", "value")], [vdom.vtext(val)]),
+                    vdom.vel("em", [vdom.vprop("data-role", "delta")], [vdom.vtext(delta)]),
                 ]
-                vel_keyed("div", key, props, kids)
+                vdom.vel_keyed("div", key, props, kids)
             } else if cname == "BarChart" {
                 let labels = if len(call.args) >= 1 { eval_to_text(doc, call.args[0], store, depth - 1) } else { "" }
                 let values = if len(call.args) >= 2 { eval_to_text(doc, call.args[1], store, depth - 1) } else { "" }
-                vel_keyed(
+                vdom.vel_keyed(
                     "div",
                     key,
-                    [vprop("data-ui", "BarChart"), vprop("labels", labels), vprop("values", values)],
-                    [vtext("BarChart(" ++ labels ++ " | " ++ values ++ ")")],
+                    [vdom.vprop("data-ui", "BarChart"), vdom.vprop("labels", labels), vdom.vprop("values", values)],
+                    [vdom.vtext("BarChart(" ++ labels ++ " | " ++ values ++ ")")],
                 )
             } else if cname == "Button" {
                 let label = if len(call.args) >= 1 { eval_to_text(doc, call.args[0], store, depth - 1) } else { "Button" }
                 let action = if len(call.args) >= 2 { eval_to_text(doc, call.args[1], store, depth - 1) } else { "" }
-                vel_keyed(
+                vdom.vel_keyed(
                     "button",
                     key,
-                    [vprop("data-ui", "Button"), vprop("data-action", action)],
-                    [vtext(label)],
+                    [vdom.vprop("data-ui", "Button"), vdom.vprop("data-action", action)],
+                    [vdom.vtext(label)],
                 )
             } else if cname == "Text" || cname == "Badge" {
                 let txt = if len(call.args) >= 1 { eval_to_text(doc, call.args[0], store, depth - 1) } else { "" }
                 let tag = if cname == "Badge" { "span" } else { "p" }
-                vel_keyed(tag, key, [vprop("data-ui", cname)], [vtext(txt)])
+                vdom.vel_keyed(tag, key, [vdom.vprop("data-ui", cname)], [vdom.vtext(txt)])
             } else {
                 // Generic custom component fallback
-                var kids List[VNode] = []
+                var kids List[vdom.VNode] = []
                 var ai = 0
                 while ai < len(call.args) {
                     kids = push(kids, eval_expr_to_vnode(doc, call.args[ai], "", store, depth - 1))
                     ai += 1
                 }
-                vel_keyed("div", key, [vprop("data-ui", cname)], kids)
+                vdom.vel_keyed("div", key, [vdom.vprop("data-ui", cname)], kids)
             }
         }
     }
 }
 
 /// Evaluates an `OpenUiDoc` (with forward-reference hoisting & cycle guard) into a unified `VNode`.
-pub pure fn openui_to_vdom(doc OpenUiDoc, store UiStore) VNode {
+pub pure fn openui_to_vdom(doc OpenUiDoc, store vdom.UiStore) vdom.VNode {
     if len(doc.root_id) == 0 {
-        let empty_p List[VProp] = [vprop("data-ui", "Empty")]
-        let empty_c List[VNode] = []
-        return vel("div", empty_p, empty_c)
+        let empty_p List[vdom.VProp] = [vdom.vprop("data-ui", "Empty")]
+        let empty_c List[vdom.VNode] = []
+        return vdom.vel("div", empty_p, empty_c)
     }
     match doc_lookup(doc, doc.root_id) {
         Some(root_expr) => eval_expr_to_vnode(doc, root_expr, doc.root_id, store, 32)
-        None => vel("div", [vprop("data-ui", "Empty")], [vtext("...")])
+        None => vdom.vel("div", [vdom.vprop("data-ui", "Empty")], [vdom.vtext("...")])
     }
 }
 
@@ -571,7 +571,7 @@ pub pure fn openui_default_schemas() List[OpenUiComponentSchema] {
 
 /// Generates an OpenUI Lang LLM System Prompt describing syntax rules and registered components.
 pub pure fn openui_generate_system_prompt(schemas List[OpenUiComponentSchema]) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     tb.push_str("Respond ONLY in OpenUI Lang (one `id = Component(...)` assignment per line, starting with `root = ...`).\n")
     tb.push_str("Forward references are hoisted; use `$var` for reactive state and `@action` for click events.\n")
     tb.push_str("Available components:\n")

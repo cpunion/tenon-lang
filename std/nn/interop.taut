@@ -3,28 +3,28 @@
 // Stream Synchronization & Consumer Refcount Lifecycle) + ONNX Opset / Quantization
 // Contract Verification (docs/numerics-and-ml-portability.md §7 Stage 3).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/math/numerics.taut"
-import "std/nn/dlpack.taut"
-import "std/nn/safetensors.taut"
+import std.core.types
+import std.text.text
+import std.math.numerics
+import std.nn.dlpack
+import std.nn.safetensors
 
 // =========================================================================
 // 1. DLPack Zero-Copy Interop Contract & Lifecycle Validation
 // =========================================================================
 
 pub record DLViewDesc {
-    dtype                DTypeKind
+    dtype                numerics.DTypeKind
     device_type          Int
     shape                List[Int]
     strides              List[Int]
     byte_offset          Int
-    buffer_bytes         NonNegative
+    buffer_bytes         types.NonNegative
     writable             Bool
     producer_stream_id   Int
     consumer_stream_id   Int
     stream_synced        Bool
-    active_consumers     NonNegative
+    active_consumers     types.NonNegative
 }
 
 /// Checks whether any dimension with `shape[d] > 1` has `strides[d] == 0` (broadcast-aliased storage).
@@ -46,13 +46,13 @@ pub pure fn dlpack_validate_zero_copy(
     v DLViewDesc,
     require_writable Bool,
     allow_implicit_copy Bool,
-) Result[NonNegative, Text] {
+) Result[types.NonNegative, Text] {
     if v.byte_offset < 0 {
         return Err("dlpack: negative byte_offset")
     }
-    let elem_bytes = dtype_byte_width(v.dtype)
+    let elem_bytes = numerics.dtype_byte_width(v.dtype)
     if (v.byte_offset % elem_bytes) != 0 {
-        return Err("dlpack: byte_offset is misaligned for dtype " ++ dtype_name(v.dtype))
+        return Err("dlpack: byte_offset is misaligned for dtype " ++ numerics.dtype_name(v.dtype))
     }
     if len(v.strides) > 0 && len(v.strides) != len(v.shape) {
         return Err("dlpack: strides rank does not match shape rank")
@@ -68,12 +68,12 @@ pub pure fn dlpack_validate_zero_copy(
             return Err("dlpack: unsynchronized cross-stream zero-copy handoff forbidden")
         }
     }
-    let numel = checked_numel(v.shape)?
+    let numel = numerics.checked_numel(v.shape)?
     if numel == 0 {
         if v.byte_offset > v.buffer_bytes {
             return Err("dlpack: byte_offset exceeds buffer_bytes")
         }
-        return Ok(clamp_non_neg(v.byte_offset))
+        return Ok(types.clamp_non_neg(v.byte_offset))
     }
     // Compute max element index covered by `(shape, strides)`
     var max_elem_idx = 0
@@ -94,13 +94,13 @@ pub pure fn dlpack_validate_zero_copy(
     if req_bytes > v.buffer_bytes {
         return Err("dlpack: view span exceeds backing buffer_bytes")
     }
-    Ok(clamp_non_neg(req_bytes))
+    Ok(types.clamp_non_neg(req_bytes))
 }
 
 /// Releases one consumer handle on a DLPack managed buffer.
 /// Returns `(remaining_consumers, safe_to_free)` — deleter callback MUST NOT fire until `safe_to_free == true`!
-pub pure fn dlpack_release_consumer(active_consumers Positive) (NonNegative, Bool) {
-    let rem = clamp_non_neg(active_consumers - 1)
+pub pure fn dlpack_release_consumer(active_consumers types.Positive) (types.NonNegative, Bool) {
+    let rem = types.clamp_non_neg(active_consumers - 1)
     (rem, rem == 0)
 }
 
@@ -109,9 +109,9 @@ pub pure fn dlpack_release_consumer(active_consumers Positive) (NonNegative, Boo
 // =========================================================================
 
 pub record OnnxNodeDesc {
-    node_id        NonNegative
+    node_id        types.NonNegative
     op_type        Text
-    opset          Positive
+    opset          types.Positive
     is_quantized   Bool
     has_scale      Bool
     has_zero_point Bool
@@ -135,24 +135,24 @@ pure fn onnx_op_supported(op Text) Bool {
 /// Unknown operators or missing quantization scale/zero-point report the exact failing node_id.
 pub pure fn onnx_validate_graph(
     nodes List[OnnxNodeDesc],
-    min_opset Positive,
-    max_opset Positive,
-) Result[NonNegative, Text] {
+    min_opset types.Positive,
+    max_opset types.Positive,
+) Result[types.NonNegative, Text] {
     var i = 0
     while i < len(nodes) {
         let nd = nodes[i]
         if nd.opset < min_opset || nd.opset > max_opset {
-            return Err("onnx node " ++ int_to_text(nd.node_id) ++ " (" ++ nd.op_type ++ "): opset " ++ int_to_text(nd.opset) ++ " outside supported range")
+            return Err("onnx node " ++ text.int_to_text(nd.node_id) ++ " (" ++ nd.op_type ++ "): opset " ++ text.int_to_text(nd.opset) ++ " outside supported range")
         }
         if !onnx_op_supported(nd.op_type) {
-            return Err("onnx node " ++ int_to_text(nd.node_id) ++ ": unsupported operator " ++ nd.op_type)
+            return Err("onnx node " ++ text.int_to_text(nd.node_id) ++ ": unsupported operator " ++ nd.op_type)
         }
         if nd.is_quantized || nd.op_type == "QuantizeLinear" || nd.op_type == "DequantizeLinear" {
             if !nd.has_scale || !nd.has_zero_point {
-                return Err("onnx node " ++ int_to_text(nd.node_id) ++ " (" ++ nd.op_type ++ "): missing quantization scale or zero_point metadata")
+                return Err("onnx node " ++ text.int_to_text(nd.node_id) ++ " (" ++ nd.op_type ++ "): missing quantization scale or zero_point metadata")
             }
         }
         i += 1
     }
-    Ok(clamp_non_neg(len(nodes)))
+    Ok(types.clamp_non_neg(len(nodes)))
 }

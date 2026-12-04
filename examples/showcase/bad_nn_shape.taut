@@ -6,9 +6,10 @@
 // In Taut, running `./target/release/taut check examples/showcase/bad_nn_shape.taut` catches BOTH
 // dimension mismatches AT COMPILE TIME (`E0440`) before running a single instruction!
 
+import std.gpu.tensor
 import std.nn as nn
 
-pub pure fn broken_matmul(x Matrix[4, 8], w Matrix[6, 2]) Matrix[4, 2] {
+pub pure fn broken_matmul(x tensor.Matrix[4, 8], w tensor.Matrix[6, 2]) tensor.Matrix[4, 2] {
     // Compile-time FAIL-CLOSED error (E0440): requires `self.cols == rhs.rows` (8 != 6)!
     x @ w
 }

@@ -4,10 +4,10 @@
 // (rounded rectangles, borders, KPI cards, proportional bar charts, action pills)
 // ready for ONE single instanced Apple Silicon Metal GPU draw call via `std/gpu/gpu.taut`!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/ui/vdom.taut"
-import "std/ui/layout.taut"
+import std.core.types
+import std.text.text
+import std.ui.vdom
+import std.ui.layout
 
 pub record SceneQuad {
     x        Float32
@@ -81,7 +81,7 @@ pure fn make_quad(
 
 /// Converts Flexbox `List[LayoutBox]` into a batched `SceneGraph` of GPU SDF quads.
 pub pure fn layout_to_scene(
-    boxes List[LayoutBox],
+    boxes List[layout.LayoutBox],
     width Int where 1 <= self && self <= 4096,
     height Int where 1 <= self && self <= 4096,
 ) SceneGraph {
@@ -137,15 +137,15 @@ pub pure fn layout_to_scene(
 
 /// One-shot pure pipeline: `VNode` -> Flexbox `LayoutBox`es -> GPU `SceneGraph`.
 pub pure fn vdom_to_scene(
-    node VNode,
+    node vdom.VNode,
     width Int where 1 <= self && self <= 4096,
     height Int where 1 <= self && self <= 4096,
 ) SceneGraph {
     let wf = int_to_float(width)
     let hf = int_to_float(height)
-    let vw NonNegFloat = if wf < 0.0 { 0.0 } else { wf }
-    let vh NonNegFloat = if hf < 0.0 { 0.0 } else { hf }
-    let boxes = layout_vdom(node, vw, vh)
+    let vw types.NonNegFloat = if wf < 0.0 { 0.0 } else { wf }
+    let vh types.NonNegFloat = if hf < 0.0 { 0.0 } else { hf }
+    let boxes = layout.layout_vdom(node, vw, vh)
     layout_to_scene(boxes, width, height)
 }
 
@@ -199,24 +199,24 @@ pub pure fn scene_clip_quads(scene SceneGraph, clip ClipRect) SceneGraph {
 
 pub record GlyphAtlasRect {
     codepoint Int
-    x         NonNegative
-    y         NonNegative
-    w         Positive
-    h         Positive
+    x         types.NonNegative
+    y         types.NonNegative
+    w         types.Positive
+    h         types.Positive
 }
 
 /// Verified shelf bin-packer for GPU glyph texture atlases (`0 <= cursor_x <= atlas_w`, `0 <= cursor_y <= atlas_h`).
 pub record GlyphAtlasPacker {
-    atlas_w  Positive
-    atlas_h  Positive
-    cursor_x NonNegative
-    cursor_y NonNegative
-    shelf_h  NonNegative
+    atlas_w  types.Positive
+    atlas_h  types.Positive
+    cursor_x types.NonNegative
+    cursor_y types.NonNegative
+    shelf_h  types.NonNegative
     glyphs   List[GlyphAtlasRect]
 }
 
 impl GlyphAtlasPacker {
-    pub pure fn new(atlas_w Positive, atlas_h Positive) GlyphAtlasPacker {
+    pub pure fn new(atlas_w types.Positive, atlas_h types.Positive) GlyphAtlasPacker {
         GlyphAtlasPacker {
             atlas_w = atlas_w,
             atlas_h = atlas_h,
@@ -230,8 +230,8 @@ impl GlyphAtlasPacker {
     pub pure fn alloc_glyph(
         self,
         codepoint Int,
-        gw Positive,
-        gh Positive,
+        gw types.Positive,
+        gh types.Positive,
     ) Result[(GlyphAtlasPacker, GlyphAtlasRect), Text] {
         var cx = self.cursor_x
         var cy = self.cursor_y
@@ -246,8 +246,8 @@ impl GlyphAtlasPacker {
         }
         let rect = GlyphAtlasRect {
             codepoint = codepoint,
-            x = clamp_non_neg(cx),
-            y = clamp_non_neg(cy),
+            x = types.clamp_non_neg(cx),
+            y = types.clamp_non_neg(cy),
             w = gw,
             h = gh,
         }
@@ -256,9 +256,9 @@ impl GlyphAtlasPacker {
         let next = GlyphAtlasPacker {
             atlas_w = self.atlas_w,
             atlas_h = self.atlas_h,
-            cursor_x = clamp_non_neg(cx + gw),
-            cursor_y = clamp_non_neg(cy),
-            shelf_h = clamp_non_neg(next_sh),
+            cursor_x = types.clamp_non_neg(cx + gw),
+            cursor_y = types.clamp_non_neg(cy),
+            shelf_h = types.clamp_non_neg(next_sh),
             glyphs = next_glyphs,
         }
         Ok((next, rect))
@@ -283,7 +283,7 @@ pub record A11yNode {
 }
 
 /// Lowers `LayoutBox`es into a semantic accessibility (a11y) tree for screen readers & keyboard navigation.
-pub pure fn layout_to_a11y_tree(boxes List[LayoutBox]) List[A11yNode] {
+pub pure fn layout_to_a11y_tree(boxes List[layout.LayoutBox]) List[A11yNode] {
     var out List[A11yNode] = []
     var i = 0
     while i < len(boxes) {

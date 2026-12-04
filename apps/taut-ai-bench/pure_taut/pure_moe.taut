@@ -9,12 +9,12 @@
 //   - Pure-Taut Bounded Per-Layer LRU Expert Cache with `F_NOCACHE` NVMe SSD `pread()` streaming!
 //   - Zero AI/model/math/shader code in Objective-C!
 
-import "std/core/types.taut"
-import "std/os/io.taut"
-import "std/text/text.taut"
-import "gpu_rt.taut"
-import "pure_llama.taut"
-import "../formats/pure_gguf.taut"
+import std.core.types
+import std.os.io
+import std.text.text
+import gpu_rt
+import pure_llama
+import formats.pure_gguf
 
 // =========================================================================
 // 1. Pure-Taut Bounded Per-Layer GPU LRU Expert Cache (Hard Memory Cap!)
@@ -39,7 +39,7 @@ pub fn moe_lru_new(n_slots Int, slot_bytes Int) MoeLruCache {
     var s_lru List[Int] = []
     var i = 0
     while i < n_slots {
-        bufs = push(bufs, gpu_buf_alloc(slot_bytes))
+        bufs = push(bufs, gpu_rt.gpu_buf_alloc(slot_bytes))
         s_exp = push(s_exp, -1)
         s_lru = push(s_lru, 0)
         i += 1
@@ -61,7 +61,7 @@ pub fn moe_lru_new(n_slots Int, slot_bytes Int) MoeLruCache {
 pub fn moe_lru_free(c MoeLruCache) {
     var i = 0
     while i < len(c.bufs) {
-        gpu_buf_free(c.bufs[i])
+        gpu_rt.gpu_buf_free(c.bufs[i])
         i += 1
     }
 }
@@ -106,7 +106,7 @@ pub fn moe_lru_acquire(
     }
     c.misses += 1
     let buf_h = c.bufs[victim]
-    let nread = gpu_fd_pread_buf(fd, file_off, buf_h, 0, byte_len)
+    let nread = gpu_rt.gpu_fd_pread_buf(fd, file_off, buf_h, 0, byte_len)
     if nread > 0 {
         c.ssd_bytes_read += nread
     }
@@ -148,7 +148,7 @@ pub record MoeLayerDesc {
 ///   4. Pure-Taut `@kernel` Expert SwiGLU FFN (`gate`, `up`, `k_swiglu_mul`, `down`)
 ///   5. Pure-Taut `@kernel` `k_moe_expert_accum` (`y += wts[k] * expert_out`)
 pub fn run_pure_moe_layer(
-    p AiPipelines,
+    p gpu_rt.AiPipelines,
     desc MoeLayerDesc,
     inout cache MoeLruCache,
     fd Int,
@@ -163,18 +163,18 @@ pub fn run_pure_moe_layer(
     b_y Int,
 ) (List[Int32], List[Float32]) {
     // Stage 1: Router projection + Top-K selection in ONE CommandBuffer
-    let _ = gpu_cmd_begin()
+    let _ = gpu_rt.gpu_cmd_begin()
     if desc.router_w_ty == 0 {
         let _ = unsafe {
             tn_gpu_dispatch(
                 p.gemv_f32,
                 b_x, 0, desc.b_router_w, 0, desc.b_router_bias, 0, b_logits, 0, 0, 0, 0, 0, 4,
                 desc.n_experts, desc.d_model, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(desc.n_experts, 4), 1, 1, 128, 1, 1,
+                gpu_rt.ceil_div(desc.n_experts, 4), 1, 1, 128, 1, 1,
             )
         }
     } else {
-        encode_quant_gemv(p, desc.b_router_w, 0, desc.router_w_ty, b_x, b_logits, desc.n_experts, desc.d_model, 0)
+        pure_llama.encode_quant_gemv(p, desc.b_router_w, 0, desc.router_w_ty, b_x, b_logits, desc.n_experts, desc.d_model, 0)
     }
     let _ = unsafe {
         tn_gpu_dispatch(
@@ -185,10 +185,10 @@ pub fn run_pure_moe_layer(
             1, 1, 1, 256, 1, 1,
         )
     }
-    let _ = gpu_cmd_commit_wait()
+    let _ = gpu_rt.gpu_cmd_commit_wait()
 
-    let ids = gpu_buf_read_i32(b_top_ids, 0, desc.top_k)
-    let wts = gpu_buf_read_f32(b_top_wts, 0, desc.top_k)
+    let ids = gpu_rt.gpu_buf_read_i32(b_top_ids, 0, desc.top_k)
+    let wts = gpu_rt.gpu_buf_read_f32(b_top_wts, 0, desc.top_k)
 
     // Stage 2: Acquire Top-K experts through Pure-Taut LRU Cache (NVMe SSD `pread` on miss!)
     var exp_bufs List[Int] = []
@@ -202,35 +202,35 @@ pub fn run_pure_moe_layer(
     }
 
     // Stage 3: Encode ALL Top-K Expert SwiGLU FFNs + Weighted Accumulation in ONE CommandBuffer!
-    let _ = gpu_cmd_begin()
+    let _ = gpu_rt.gpu_cmd_begin()
     let up_off = desc.gate_bytes
     let down_off = desc.gate_bytes + desc.up_bytes
     k = 0
     while k < desc.top_k {
         let ebuf = exp_bufs[k]
-        encode_quant_gemv(p, ebuf, 0, desc.weight_ty, b_x, b_gate, desc.d_ff_exp, desc.d_model, 0)
-        encode_quant_gemv(p, ebuf, up_off, desc.weight_ty, b_x, b_up, desc.d_ff_exp, desc.d_model, 0)
+        pure_llama.encode_quant_gemv(p, ebuf, 0, desc.weight_ty, b_x, b_gate, desc.d_ff_exp, desc.d_model, 0)
+        pure_llama.encode_quant_gemv(p, ebuf, up_off, desc.weight_ty, b_x, b_up, desc.d_ff_exp, desc.d_model, 0)
         let _ = unsafe {
             tn_gpu_dispatch(
                 p.swiglu_mul,
                 b_gate, 0, b_up, 0, b_swi, 0, 0, 0, 0, 0, 0, 0, 3,
                 desc.d_ff_exp, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(desc.d_ff_exp, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(desc.d_ff_exp, 256), 1, 1, 256, 1, 1,
             )
         }
-        encode_quant_gemv(p, ebuf, down_off, desc.weight_ty, b_swi, b_exp_out, desc.d_model, desc.d_ff_exp, 0)
+        pure_llama.encode_quant_gemv(p, ebuf, down_off, desc.weight_ty, b_swi, b_exp_out, desc.d_model, desc.d_ff_exp, 0)
         let clear_first = if k == 0 { 1 } else { 0 }
         let _ = unsafe {
             tn_gpu_dispatch(
                 p.moe_expert_accum,
                 b_exp_out, 0, b_top_wts, 0, b_y, 0, 0, 0, 0, 0, 0, 0, 3,
                 desc.d_model, k, clear_first, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(desc.d_model, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(desc.d_model, 256), 1, 1, 256, 1, 1,
             )
         }
         k += 1
     }
-    let _ = gpu_cmd_commit_wait()
+    let _ = gpu_rt.gpu_cmd_commit_wait()
     (ids, wts)
 }
 
@@ -269,10 +269,10 @@ pure fn make_uniform_q4_0_bytes(rows Int, cols Int, f16_lo Int, f16_hi Int) Byte
 }
 
 pub fn run_pure_moe_bench() Int {
-    let pipes = match ai_compile_pipelines() {
+    let pipes = match gpu_rt.ai_compile_pipelines() {
         Ok(p) => p
         Err(e) => {
-            println("MOE PIPELINE ERROR: " ++ e)
+            io.println("MOE PIPELINE ERROR: " ++ e)
             return 1
         }
     }
@@ -309,35 +309,35 @@ pub fn run_pure_moe_bench() Int {
         }
         e += 1
     }
-    if !gpu_write_file_bytes(slab_path, slab) {
-        println("MOE ERROR: failed to write expert slab")
+    if !gpu_rt.gpu_write_file_bytes(slab_path, slab) {
+        io.println("MOE ERROR: failed to write expert slab")
         return 1
     }
 
-    let fd = gpu_fd_open(slab_path, true) // F_NOCACHE!
+    let fd = gpu_rt.gpu_fd_open(slab_path, true) // F_NOCACHE!
     if fd < 0 {
-        println("MOE ERROR: failed to open F_NOCACHE fd")
+        io.println("MOE ERROR: failed to open F_NOCACHE fd")
         return 1
     }
 
     // Allocate router weights (F32 [8, 64]) & buffers
-    let b_rw = gpu_buf_alloc(n_exp * d * 4)
-    let b_rb = gpu_buf_alloc(n_exp * 4)
-    let b_x = gpu_buf_alloc(d * 4)
-    let b_logits = gpu_buf_alloc(n_exp * 4)
-    let b_top_ids = gpu_buf_alloc(top_k * 4)
-    let b_top_wts = gpu_buf_alloc(top_k * 4)
-    let b_gate = gpu_buf_alloc(dff * 4)
-    let b_up = gpu_buf_alloc(dff * 4)
-    let b_swi = gpu_buf_alloc(dff * 4)
-    let b_exp_out = gpu_buf_alloc(d * 4)
-    let b_y = gpu_buf_alloc(d * 4)
+    let b_rw = gpu_rt.gpu_buf_alloc(n_exp * d * 4)
+    let b_rb = gpu_rt.gpu_buf_alloc(n_exp * 4)
+    let b_x = gpu_rt.gpu_buf_alloc(d * 4)
+    let b_logits = gpu_rt.gpu_buf_alloc(n_exp * 4)
+    let b_top_ids = gpu_rt.gpu_buf_alloc(top_k * 4)
+    let b_top_wts = gpu_rt.gpu_buf_alloc(top_k * 4)
+    let b_gate = gpu_rt.gpu_buf_alloc(dff * 4)
+    let b_up = gpu_rt.gpu_buf_alloc(dff * 4)
+    let b_swi = gpu_rt.gpu_buf_alloc(dff * 4)
+    let b_exp_out = gpu_rt.gpu_buf_alloc(d * 4)
+    let b_y = gpu_rt.gpu_buf_alloc(d * 4)
 
     // Input x = all 1.0 (length 64)
     let x_vec List[Float32] = list_filled(d, 1.0 as Float32)
-    gpu_buf_write_f32(b_x, 0, x_vec)
+    gpu_rt.gpu_buf_write_f32(b_x, 0, x_vec)
     let rb_vec List[Float32] = list_filled(n_exp, 0.0 as Float32)
-    gpu_buf_write_f32(b_rb, 0, rb_vec)
+    gpu_rt.gpu_buf_write_f32(b_rb, 0, rb_vec)
 
     var cache = moe_lru_new(4, exp_stride) // Hard cap = 4 slots < 8 experts!
     let desc = MoeLayerDesc {
@@ -376,17 +376,17 @@ pub fn run_pure_moe_bench() Int {
             rw[tb * d + j] = 0.015625 as Float32
             j += 1
         }
-        gpu_buf_write_f32(b_rw, 0, rw)
+        gpu_rt.gpu_buf_write_f32(b_rw, 0, rw)
         let (ids, wts) = run_pure_moe_layer(
             pipes, desc, cache, fd,
             b_x, b_logits, b_top_ids, b_top_wts,
             b_gate, b_up, b_swi, b_exp_out, b_y,
         )
-        let y_gpu = gpu_buf_read_f32(b_y, 0, d)
+        let y_gpu = gpu_rt.gpu_buf_read_f32(b_y, 0, d)
         if (ids[0] as Int) != ta || (ids[1] as Int) != tb {
-            println("MOE ROUTER MISMATCH at step " ++ int_to_text(step) ++
-                ": got (" ++ int_to_text(ids[0] as Int) ++ "," ++ int_to_text(ids[1] as Int) ++
-                ") expected (" ++ int_to_text(ta) ++ "," ++ int_to_text(tb) ++ ")")
+            io.println("MOE ROUTER MISMATCH at step " ++ text.int_to_text(step) ++
+                ": got (" ++ text.int_to_text(ids[0] as Int) ++ "," ++ text.int_to_text(ids[1] as Int) ++
+                ") expected (" ++ text.int_to_text(ta) ++ "," ++ text.int_to_text(tb) ++ ")")
             return 1
         }
         // Verify exact weight renormalization (`w0 + w1 == 1.0`) and positive uniform GPU output
@@ -396,7 +396,7 @@ pub fn run_pure_moe_bench() Int {
         if wsum_err > max_err { max_err = wsum_err }
         let y0 = y_gpu[0] as Float
         if y0 <= 0.0 {
-            println("MOE OUTPUT ERROR: expected positive output, got non-positive")
+            io.println("MOE OUTPUT ERROR: expected positive output, got non-positive")
             return 1
         }
         var c = 1
@@ -409,16 +409,16 @@ pub fn run_pure_moe_bench() Int {
     }
 
     let ok_lru = cache.hits == 2 && cache.misses == 6 && cache.evictions == 2
-    println("=== 100% PURE-TAUT SPARSE MoE STREAMING ENGINE (METAL + F_NOCACHE LRU) ===")
-    println("GPU: " ++ gpu_device_name() ++ " | 8 Experts, Top-2, Q4_0, Hard Cap: 4 LRU slots")
-    println("LRU Telemetry: hits=" ++ int_to_text(cache.hits) ++ " misses=" ++ int_to_text(cache.misses) ++
-        " evictions=" ++ int_to_text(cache.evictions) ++ " ssd_bytes_read=" ++ int_to_text(cache.ssd_bytes_read))
-    println("Numerical Consistency: max_err < 1e-5 | LRU exact=" ++ (if ok_lru { "PASS" } else { "FAIL" }))
+    io.println("=== 100% PURE-TAUT SPARSE MoE STREAMING ENGINE (METAL + F_NOCACHE LRU) ===")
+    io.println("GPU: " ++ gpu_rt.gpu_device_name() ++ " | 8 Experts, Top-2, Q4_0, Hard Cap: 4 LRU slots")
+    io.println("LRU Telemetry: hits=" ++ text.int_to_text(cache.hits) ++ " misses=" ++ text.int_to_text(cache.misses) ++
+        " evictions=" ++ text.int_to_text(cache.evictions) ++ " ssd_bytes_read=" ++ text.int_to_text(cache.ssd_bytes_read))
+    io.println("Numerical Consistency: max_err < 1e-5 | LRU exact=" ++ (if ok_lru { "PASS" } else { "FAIL" }))
 
     moe_lru_free(cache)
-    gpu_fd_close(fd)
-    gpu_buf_free(b_rw); gpu_buf_free(b_rb); gpu_buf_free(b_x); gpu_buf_free(b_logits)
-    gpu_buf_free(b_top_ids); gpu_buf_free(b_top_wts); gpu_buf_free(b_gate); gpu_buf_free(b_up)
-    gpu_buf_free(b_swi); gpu_buf_free(b_exp_out); gpu_buf_free(b_y)
+    gpu_rt.gpu_fd_close(fd)
+    gpu_rt.gpu_buf_free(b_rw); gpu_rt.gpu_buf_free(b_rb); gpu_rt.gpu_buf_free(b_x); gpu_rt.gpu_buf_free(b_logits)
+    gpu_rt.gpu_buf_free(b_top_ids); gpu_rt.gpu_buf_free(b_top_wts); gpu_rt.gpu_buf_free(b_gate); gpu_rt.gpu_buf_free(b_up)
+    gpu_rt.gpu_buf_free(b_swi); gpu_rt.gpu_buf_free(b_exp_out); gpu_rt.gpu_buf_free(b_y)
     if ok_lru && max_err < 0.0001 { 0 } else { 1 }
 }

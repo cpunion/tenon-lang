@@ -519,9 +519,74 @@ struct LowerCtx {
     comptime_ctx: ComptimeContext,
     /// Active mutable variables boxed into shared Perceus `Cell[T]` for mutable closure capture
     boxed_cells: BTreeMap<String, TypeExpr>,
+    /// Strict per-file visibility metadata (mirrors `taut-verify` for qualified vs unqualified overload resolution)
+    file_packages: Vec<u32>,
+    file_visibility: Vec<FileVisibility>,
+    cur_file_id: u32,
 }
 
 impl LowerCtx {
+    fn is_fn_visible(&self, orig_name: &str, def_file_id: u32, use_span: Span) -> bool {
+        if self.file_visibility.is_empty() {
+            return true;
+        }
+        let use_file_id = if use_span.file_id != 0 {
+            use_span.file_id
+        } else {
+            self.cur_file_id
+        };
+        if use_file_id == 0 || def_file_id == 0 {
+            return true;
+        }
+        let Some(vis) = self.file_visibility.get(use_file_id as usize) else {
+            return true;
+        };
+        let def_pkg = self
+            .file_packages
+            .get(def_file_id as usize)
+            .copied()
+            .unwrap_or(0);
+        if def_pkg == 0 {
+            return true;
+        }
+        if let Some(qpkgs) = vis.qualified_spans.get(&(use_span.start, use_span.end)) {
+            return qpkgs.contains(&def_pkg);
+        }
+        let use_pkg = self
+            .file_packages
+            .get(use_file_id as usize)
+            .copied()
+            .unwrap_or(0);
+        if use_file_id == def_file_id || (use_pkg != 0 && use_pkg == def_pkg) {
+            return true;
+        }
+        if vis.glob_pkgs.contains(&def_pkg) {
+            return true;
+        }
+        if vis
+            .direct_items
+            .get(orig_name)
+            .is_some_and(|pkgs| pkgs.contains(&def_pkg))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn has_visible_fn_overload(&self, orig_name: &str, callee_span: Span) -> bool {
+        let Some(cands) = self.fn_overloads.get(orig_name) else {
+            return false;
+        };
+        cands.iter().any(|cname| {
+            let def_fid = self
+                .fn_sigs
+                .get(cname)
+                .or_else(|| self.generic_templates.get(cname))
+                .map(|d| d.span.file_id)
+                .unwrap_or(0);
+            self.is_fn_visible(orig_name, def_fid, callee_span)
+        })
+    }
     fn is_ghost_record_field(&self, rec_name: &str, field_name: &str) -> bool {
         self.ghost_fields
             .get(rec_name)
@@ -1071,15 +1136,24 @@ impl LowerCtx {
                     }
                     if matches!(
                         fname.as_str(),
-                        "__print_int" | "__print_float" | "__print_bool" | "__print_text"
+                        "__print_int"
+                            | "__print_float"
+                            | "__print_bool"
+                            | "__print_text"
+                            | "__print_int_part"
+                            | "__print_float_part"
+                            | "__print_bool_part"
+                            | "__print_text_part"
                     ) || (fname == "print"
-                        && !self.fn_overloads.contains_key("print")
+                        && !self.has_visible_fn_overload("print", callee.span)
                         && !self.extern_fns.contains_key("print")
                         && !var_types.contains_key("print"))
                     {
                         return named_ty("Unit");
                     }
-                    if let Some(resolved) = self.resolve_fn_overload(fname, &[], args, var_types) {
+                    if let Some(resolved) =
+                        self.resolve_fn_overload(fname, &[], args, var_types, callee.span)
+                    {
                         if let Some(sig) = self.fn_sigs.get(&resolved) {
                             return sig.ret_ty.clone().unwrap_or_else(|| named_ty("Any"));
                         }
@@ -1331,7 +1405,7 @@ impl LowerCtx {
                             return generic_ty("Result", vec![dst_ty.clone(), named_ty("Text")]);
                         }
                         if let Some(resolved) =
-                            self.resolve_fn_overload(fname, type_args, args, var_types)
+                            self.resolve_fn_overload(fname, type_args, args, var_types, inner.span)
                         {
                             if let Some(tmpl) = self.generic_templates.get(&resolved) {
                                 if let Some(rt) = &tmpl.ret_ty {
@@ -1866,33 +1940,47 @@ impl LowerCtx {
         } else {
             &decl.params[..]
         };
-        if args.len() > params.len() {
+        let has_var = params.last().is_some_and(|p| p.is_variadic);
+        let fixed_n = if has_var { params.len() - 1 } else { params.len() };
+        if !has_var && args.len() > params.len() {
             return None;
         }
-        let mut bound: Vec<Option<usize>> = vec![None; params.len()];
+        let mut bound: Vec<Option<usize>> = vec![None; fixed_n];
+        let mut var_arg_indices: Vec<usize> = Vec::new();
         let mut seen_named = false;
+        let mut next_pos = 0usize;
         for (ai, arg) in args.iter().enumerate() {
             if let Some(aname) = &arg.name {
                 seen_named = true;
-                let pi = params.iter().position(|p| p.name == *aname)?;
+                let pi = params[..fixed_n].iter().position(|p| p.name == *aname)?;
                 if bound[pi].is_some() {
                     return None;
                 }
                 bound[pi] = Some(ai);
             } else {
-                if seen_named || ai >= params.len() || bound[ai].is_some() {
+                if seen_named {
                     return None;
                 }
-                bound[ai] = Some(ai);
+                if next_pos < fixed_n {
+                    if bound[next_pos].is_some() {
+                        return None;
+                    }
+                    bound[next_pos] = Some(ai);
+                    next_pos += 1;
+                } else if has_var {
+                    var_arg_indices.push(ai);
+                } else {
+                    return None;
+                }
             }
         }
-        for (pi, p) in params.iter().enumerate() {
+        for (pi, p) in params[..fixed_n].iter().enumerate() {
             if bound[pi].is_none() && p.default.is_none() {
                 return None;
             }
         }
         let tparam_set: BTreeSet<&str> = decl.type_params.iter().map(|s| s.as_str()).collect();
-        let mut scores = vec![0u8; args.len()];
+        let mut scores = vec![0u8; args.len() + 1];
         for (pi, opt_ai) in bound.iter().enumerate() {
             if let Some(ai) = *opt_ai {
                 let aty = self.infer_expr_ty(&args[ai].value, var_types);
@@ -1905,6 +1993,16 @@ impl LowerCtx {
                 scores[ai] = sc;
             }
         }
+        if has_var {
+            let var_elem_ty = &params[fixed_n].ty;
+            for ai in var_arg_indices {
+                let aty = self.infer_expr_ty(&args[ai].value, var_types);
+                let sc = self.score_overload_arg(var_elem_ty, &aty, &args[ai].value, &tparam_set)?;
+                scores[ai] = sc;
+            }
+        }
+        // Non-variadic exact match strictly dominates variadic match!
+        scores[args.len()] = if has_var { 0 } else { 1 };
         Some(scores)
     }
 
@@ -1969,9 +2067,26 @@ impl LowerCtx {
         explicit_type_args: &[TypeExpr],
         args: &[CallArg],
         var_types: &BTreeMap<String, TypeExpr>,
+        callee_span: Span,
     ) -> Option<String> {
         let cands = self.fn_overloads.get(fname)?;
-        self.pick_best_overload(cands, false, explicit_type_args, args, var_types)
+        let visible: Vec<String> = cands
+            .iter()
+            .filter(|cname| {
+                let def_fid = self
+                    .fn_sigs
+                    .get(*cname)
+                    .or_else(|| self.generic_templates.get(*cname))
+                    .map(|d| d.span.file_id)
+                    .unwrap_or(0);
+                self.is_fn_visible(fname, def_fid, callee_span)
+            })
+            .cloned()
+            .collect();
+        if visible.is_empty() {
+            return None;
+        }
+        self.pick_best_overload(&visible, false, explicit_type_args, args, var_types)
     }
 
     fn resolve_concrete_method(
@@ -2298,12 +2413,17 @@ impl LowerCtx {
     }
 
     fn lower_fn(&mut self, f: &FnDecl) -> FnDecl {
+        let prev_fid = self.cur_file_id;
+        if f.span.file_id != 0 {
+            self.cur_file_id = f.span.file_id;
+        }
         let mut var_types = BTreeMap::new();
         for p in &f.params {
-            var_types.insert(p.name.clone(), p.ty.clone());
+            var_types.insert(p.name.clone(), p.effective_type());
         }
         let mut out = f.clone();
         out.body = self.lower_block(&f.body, &mut var_types, f.ret_ty.as_ref());
+        self.cur_file_id = prev_fid;
         out
     }
 
@@ -3846,6 +3966,7 @@ impl LowerCtx {
                 ty: pty,
                 is_inout: false,
                 is_comptime: false,
+                is_variadic: false,
                 predicate: None,
                 default: None,
                 span: p.span,
@@ -3962,6 +4083,7 @@ impl LowerCtx {
             ty: named_ty("Int"),
             is_inout: false,
             is_comptime: false,
+            is_variadic: false,
             predicate: None,
             default: None,
             span: sp,
@@ -4054,13 +4176,14 @@ impl LowerCtx {
         // Pass 1: lower non-lambda arguments and unify generic type parameters
         for (i, (a, is_default)) in canonical.iter().enumerate() {
             if !matches!(a.value.kind, ExprKind::Lambda { .. }) {
-                let exp = params.get(i).map(|p| subst_type(&p.ty, subst));
+                let exp = params.get(i).map(|p| subst_type(&p.effective_type(), subst));
                 let scope_vars = if *is_default { &empty_vars } else { var_types };
                 let lv = self.lower_expr(&a.value, scope_vars, ret_ty, exp.as_ref());
                 if !type_params.is_empty() {
                     if let Some(p) = params.get(i) {
                         let aty = self.infer_expr_ty(&lv, scope_vars);
-                        self.unify_type_params(&p.ty, &aty, type_params, subst);
+                        let p_eff = p.effective_type();
+                        self.unify_type_params(&p_eff, &aty, type_params, subst);
                     }
                 }
                 out[i] = Some(CallArg {
@@ -4072,13 +4195,14 @@ impl LowerCtx {
         // Pass 2: lower lambda arguments with substituted expected `TypeExpr::Fn`
         for (i, (a, is_default)) in canonical.iter().enumerate() {
             if matches!(a.value.kind, ExprKind::Lambda { .. }) {
-                let exp = params.get(i).map(|p| subst_type(&p.ty, subst));
+                let exp = params.get(i).map(|p| subst_type(&p.effective_type(), subst));
                 let scope_vars = if *is_default { &empty_vars } else { var_types };
                 let lv = self.lower_expr(&a.value, scope_vars, ret_ty, exp.as_ref());
                 if !type_params.is_empty() {
                     if let Some(p) = params.get(i) {
                         let aty = self.infer_expr_ty(&lv, scope_vars);
-                        self.unify_type_params(&p.ty, &aty, type_params, subst);
+                        let p_eff = p.effective_type();
+                        self.unify_type_params(&p_eff, &aty, type_params, subst);
                     }
                 }
                 out[i] = Some(CallArg {
@@ -5048,7 +5172,7 @@ impl LowerCtx {
                                 };
                             }
                             let resolved_gen_fn = self
-                                .resolve_fn_overload(fname, type_args, args, var_types)
+                                .resolve_fn_overload(fname, type_args, args, var_types, inner.span)
                                 .unwrap_or_else(|| fname.clone());
                             if let Some(tmpl) = self.generic_templates.get(&resolved_gen_fn).cloned() {
                                 let mut subst = BTreeMap::new();
@@ -5442,64 +5566,85 @@ impl LowerCtx {
                                 return call_expr;
                             }
                         }
-                        // 2a2. Built-in polymorphic `print(x)` (only when user has NOT defined/imported `print`)
+                        // 2a2. Built-in variadic polymorphic `print(x, ...)` (only when no visible user/imported `print` exists)
                         if fname == "print"
-                            && args.len() == 1
-                            && !self.fn_overloads.contains_key("print")
+                            && !args.is_empty()
+                            && !self.has_visible_fn_overload("print", callee.span)
                             && !self.extern_fns.contains_key("print")
                             && !var_types.contains_key("print")
                         {
-                            let lowered_arg = self.lower_expr(&args[0].value, var_types, ret_ty, None);
-                            let mut raw_ty = self.infer_expr_ty(&lowered_arg, var_types);
-                            if raw_ty.display_name() == "Any" {
-                                raw_ty = self.infer_expr_ty(&args[0].value, var_types);
+                            let mut print_calls: Vec<Expr> = Vec::with_capacity(args.len());
+                            for (ai, arg) in args.iter().enumerate() {
+                                let is_last = ai + 1 == args.len();
+                                let lowered_arg = self.lower_expr(&arg.value, var_types, ret_ty, None);
+                                let mut raw_ty = self.infer_expr_ty(&lowered_arg, var_types);
+                                if raw_ty.display_name() == "Any" {
+                                    raw_ty = self.infer_expr_ty(&arg.value, var_types);
+                                }
+                                let base_ty = self.resolve_alias(&raw_ty);
+                                let (helper_name, final_arg) = match &base_ty {
+                                    TypeExpr::Named { name, .. } => match name.as_str() {
+                                        "Bool" => (if is_last { "__print_bool" } else { "__print_bool_part" }, lowered_arg),
+                                        "Text" => (if is_last { "__print_text" } else { "__print_text_part" }, lowered_arg),
+                                        "Float" | "Float64" => (if is_last { "__print_float" } else { "__print_float_part" }, lowered_arg),
+                                        "Float32" | "Float16" | "BFloat16" => (
+                                            if is_last { "__print_float" } else { "__print_float_part" },
+                                            Expr {
+                                                kind: ExprKind::Cast {
+                                                    expr: Box::new(lowered_arg),
+                                                    ty: named_ty("Float"),
+                                                },
+                                                span: sp,
+                                            },
+                                        ),
+                                        "Int" | "Int64" | "ISize" => (if is_last { "__print_int" } else { "__print_int_part" }, lowered_arg),
+                                        s if ScalarKind::from_name(s).is_some_and(|k| k.is_int()) => (
+                                            if is_last { "__print_int" } else { "__print_int_part" },
+                                            Expr {
+                                                kind: ExprKind::Cast {
+                                                    expr: Box::new(lowered_arg),
+                                                    ty: named_ty("Int"),
+                                                },
+                                                span: sp,
+                                            },
+                                        ),
+                                        _ => (if is_last { "__print_int" } else { "__print_int_part" }, lowered_arg),
+                                    },
+                                    _ => (if is_last { "__print_int" } else { "__print_int_part" }, lowered_arg),
+                                };
+                                print_calls.push(Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Ident(helper_name.into()),
+                                            span: callee.span,
+                                        }),
+                                        args: vec![CallArg {
+                                            name: None,
+                                            value: final_arg,
+                                        }],
+                                    },
+                                    span: sp,
+                                });
                             }
-                            let base_ty = self.resolve_alias(&raw_ty);
-                            let (helper_name, final_arg) = match &base_ty {
-                                TypeExpr::Named { name, .. } => match name.as_str() {
-                                    "Bool" => ("__print_bool", lowered_arg),
-                                    "Text" => ("__print_text", lowered_arg),
-                                    "Float" | "Float64" => ("__print_float", lowered_arg),
-                                    "Float32" | "Float16" | "BFloat16" => (
-                                        "__print_float",
-                                        Expr {
-                                            kind: ExprKind::Cast {
-                                                expr: Box::new(lowered_arg),
-                                                ty: named_ty("Float"),
-                                            },
-                                            span: sp,
-                                        },
-                                    ),
-                                    "Int" | "Int64" | "ISize" => ("__print_int", lowered_arg),
-                                    s if ScalarKind::from_name(s).is_some_and(|k| k.is_int()) => (
-                                        "__print_int",
-                                        Expr {
-                                            kind: ExprKind::Cast {
-                                                expr: Box::new(lowered_arg),
-                                                ty: named_ty("Int"),
-                                            },
-                                            span: sp,
-                                        },
-                                    ),
-                                    _ => ("__print_int", lowered_arg),
-                                },
-                                _ => ("__print_int", lowered_arg),
-                            };
+                            if print_calls.len() == 1 {
+                                return print_calls.pop().unwrap();
+                            }
+                            let tail = print_calls.pop().unwrap();
+                            let stmts = print_calls
+                                .into_iter()
+                                .map(|e| Stmt::Expr { expr: e, span: sp })
+                                .collect();
                             return Expr {
-                                kind: ExprKind::Call {
-                                    callee: Box::new(Expr {
-                                        kind: ExprKind::Ident(helper_name.into()),
-                                        span: callee.span,
-                                    }),
-                                    args: vec![CallArg {
-                                        name: None,
-                                        value: final_arg,
-                                    }],
-                                },
+                                kind: ExprKind::Block(Block {
+                                    stmts,
+                                    tail: Some(Box::new(tail)),
+                                    span: sp,
+                                }),
                                 span: sp,
                             };
                         }
-                        let resolved_fn_name = self.resolve_fn_overload(fname, &[], args, var_types);
+                        let resolved_fn_name =
+                            self.resolve_fn_overload(fname, &[], args, var_types, callee.span);
                         let target_fn_name = resolved_fn_name.as_deref().unwrap_or(fname.as_str());
                         // 2b. Generic function call `apply(x, |v| v + 1)`
                         if let Some(tmpl) = self.generic_templates.get(target_fn_name).cloned() {
@@ -7400,6 +7545,9 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         defer_stack: Vec::new(),
         comptime_ctx,
         boxed_cells: BTreeMap::new(),
+        file_packages: expanded.file_packages.clone(),
+        file_visibility: expanded.file_visibility.clone(),
+        cur_file_id: 0,
     };
 
     // Pre-pass: collect type aliases & non-ghost top-level fn counts so overload sig keys see all aliases
@@ -7892,12 +8040,26 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         }
     }
 
+    // Normalize variadic parameters (`...xs T` -> `xs List[T]`) on all lowered functions so
+    // Cranelift JIT, LLVM AOT, and Wasm treat variadics as standard Perceus `List[T]` params.
+    for item in &mut final_items {
+        if let Item::Fn(f) = item {
+            for p in &mut f.params {
+                if p.is_variadic {
+                    p.ty = p.effective_type();
+                    p.is_variadic = false;
+                }
+            }
+        }
+    }
+
     Ok(PreparedProgram {
         program: Program {
             items: final_items,
             source_files: expanded.source_files,
             file_packages: expanded.file_packages,
             test_file_ids: expanded.test_file_ids,
+            file_visibility: expanded.file_visibility,
             build_config: expanded.build_config,
             comptime_items: expanded.comptime_items,
         },

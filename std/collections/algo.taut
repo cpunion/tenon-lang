@@ -9,8 +9,8 @@
 //   - Binary search (`binary_search`, `lower_bound`, `upper_bound`), `is_sorted`, `dedup`,
 //     `contains_item`, `index_of_item`, `min_item`, `max_item`.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
+import std.core.types
+import std.core.ops
 
 @no_heap_alloc
 pure fn algo_max_depth(n Int) Int {
@@ -23,7 +23,7 @@ pure fn algo_max_depth(n Int) Int {
     d
 }
 
-pure fn insertion_sort_range[T Ord](inout xs List[T], lo Int, hi Int) {
+pure fn insertion_sort_range[T ops.Ord](inout xs List[T], lo Int, hi Int) {
     var i = lo + 1
     while i <= hi {
         let key = xs[i]
@@ -38,7 +38,7 @@ pure fn insertion_sort_range[T Ord](inout xs List[T], lo Int, hi Int) {
 }
 
 /// Attempts insertion sort with a strict budget of 8 element shifts; returns `true` iff sorted.
-pure fn partial_insertion_sort_range[T Ord](inout xs List[T], lo Int, hi Int) Bool {
+pure fn partial_insertion_sort_range[T ops.Ord](inout xs List[T], lo Int, hi Int) Bool {
     if hi <= lo {
         return true
     }
@@ -64,7 +64,7 @@ pure fn partial_insertion_sort_range[T Ord](inout xs List[T], lo Int, hi Int) Bo
     true
 }
 
-pure fn heapsort_sift_down[T Ord](inout xs List[T], base Int, start Int, count Int) {
+pure fn heapsort_sift_down[T ops.Ord](inout xs List[T], base Int, start Int, count Int) {
     var root = start
     let val = xs[base + root]
     let half = count / 2
@@ -83,7 +83,7 @@ pure fn heapsort_sift_down[T Ord](inout xs List[T], base Int, start Int, count I
     xs[base + root] = val
 }
 
-pure fn heapsort_range[T Ord](inout xs List[T], lo Int, hi Int) {
+pure fn heapsort_range[T ops.Ord](inout xs List[T], lo Int, hi Int) {
     let count = hi - lo + 1
     if count <= 1 {
         return
@@ -104,7 +104,7 @@ pure fn heapsort_range[T Ord](inout xs List[T], lo Int, hi Int) {
 }
 
 /// Partition putting all elements `<= pivot` (`xs[lo]`) on the left (used when many duplicates exist).
-pure fn pdq_partition_left[T Ord](inout xs List[T], lo Int, hi Int) Int {
+pure fn pdq_partition_left[T ops.Ord](inout xs List[T], lo Int, hi Int) Int {
     let pivot = xs[lo]
     var l = lo + 1
     var r = hi
@@ -131,7 +131,7 @@ pure fn pdq_partition_left[T Ord](inout xs List[T], lo Int, hi Int) Int {
 
 /// Branchless 64-element BlockQuicksort partition around `xs[lo]`.
 /// Returns `pivot_idx * 2 + already_partitioned_bit`.
-pure fn pdq_partition_block[T Ord](
+pure fn pdq_partition_block[T ops.Ord](
     inout xs List[T],
     lo Int,
     hi Int,
@@ -243,14 +243,14 @@ pure fn pdq_partition_block[T Ord](
 }
 
 @inline
-pure fn algo_sort3[T Ord](inout xs List[T], a Int, b Int, c Int) {
+pure fn algo_sort3[T ops.Ord](inout xs List[T], a Int, b Int, c Int) {
     if xs[b].cmp(xs[a]) < 0 { let t = xs[a]; xs[a] = xs[b]; xs[b] = t }
     if xs[c].cmp(xs[a]) < 0 { let t = xs[a]; xs[a] = xs[c]; xs[c] = t }
     if xs[c].cmp(xs[b]) < 0 { let t = xs[b]; xs[b] = xs[c]; xs[c] = t }
 }
 
 @inline
-pure fn algo_select_pivot[T Ord](inout xs List[T], lo Int, hi Int) {
+pure fn algo_select_pivot[T ops.Ord](inout xs List[T], lo Int, hi Int) {
     let len_s = hi - lo + 1
     let mid = lo + len_s / 2
     if len_s >= 128 {
@@ -269,7 +269,7 @@ pure fn algo_select_pivot[T Ord](inout xs List[T], lo Int, hi Int) {
 
 /// In-place Pattern-Defeating BlockQuicksort (`pdqsort`) for any `Ord` type:
 /// guaranteed O(n log n) worst-case, O(n) on sorted/equal inputs, branchless inner partition.
-pub pure fn sort[T Ord](inout xs List[T]) {
+pub pure fn sort[T ops.Ord](inout xs List[T]) {
     let n = len(xs)
     if n <= 1 {
         return
@@ -744,7 +744,7 @@ pub pure fn sort_by[T](inout xs List[T], cmp fn(T, T) Int) {
     }
 }
 
-pub pure fn is_sorted[T Ord](xs List[T]) Bool {
+pub pure fn is_sorted[T ops.Ord](xs List[T]) Bool {
     let n = len(xs)
     var i = 1
     while i < n {
@@ -769,7 +769,7 @@ pub pure fn is_sorted_by[T](xs List[T], cmp fn(T, T) Int) Bool {
 }
 
 /// First index `i` in sorted `xs` where `xs[i] >= target`, or `len(xs)` if all elements are `< target`.
-pub pure fn lower_bound[T Ord](xs List[T], target T) NonNegative {
+pub pure fn lower_bound[T ops.Ord](xs List[T], target T) types.NonNegative {
     var lo = 0
     var hi = len(xs)
     while lo < hi {
@@ -780,11 +780,11 @@ pub pure fn lower_bound[T Ord](xs List[T], target T) NonNegative {
             hi = mid
         }
     }
-    clamp_non_neg(lo)
+    types.clamp_non_neg(lo)
 }
 
 /// First index `i` in sorted `xs` where `xs[i] > target`, or `len(xs)` if all elements are `<= target`.
-pub pure fn upper_bound[T Ord](xs List[T], target T) NonNegative {
+pub pure fn upper_bound[T ops.Ord](xs List[T], target T) types.NonNegative {
     var lo = 0
     var hi = len(xs)
     while lo < hi {
@@ -795,18 +795,18 @@ pub pure fn upper_bound[T Ord](xs List[T], target T) NonNegative {
             hi = mid
         }
     }
-    clamp_non_neg(lo)
+    types.clamp_non_neg(lo)
 }
 
 /// Exact O(log n) binary search on ascending sorted `xs`.
-pub pure fn binary_search[T Ord](xs List[T], target T) Option[NonNegative] {
+pub pure fn binary_search[T ops.Ord](xs List[T], target T) Option[types.NonNegative] {
     var lo = 0
     var hi = len(xs)
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1)
         let c = xs[mid].cmp(target)
         if c == 0 {
-            return Some(clamp_non_neg(mid))
+            return Some(types.clamp_non_neg(mid))
         }
         if c < 0 {
             lo = mid + 1
@@ -818,7 +818,7 @@ pub pure fn binary_search[T Ord](xs List[T], target T) Option[NonNegative] {
 }
 
 /// Removes consecutive duplicate elements from `xs` (combine with `sort` for full deduplication).
-pub pure fn dedup[T Eq](xs List[T]) List[T] {
+pub pure fn dedup[T ops.Eq](xs List[T]) List[T] {
     let n = len(xs)
     var out List[T] = []
     if n == 0 {
@@ -838,7 +838,7 @@ pub pure fn dedup[T Eq](xs List[T]) List[T] {
     out
 }
 
-pub pure fn contains_item[T Eq](xs List[T], target T) Bool {
+pub pure fn contains_item[T ops.Eq](xs List[T], target T) Bool {
     for x in xs {
         if x == target {
             return true
@@ -847,19 +847,19 @@ pub pure fn contains_item[T Eq](xs List[T], target T) Bool {
     false
 }
 
-pub pure fn index_of_item[T Eq](xs List[T], target T) Option[NonNegative] {
+pub pure fn index_of_item[T ops.Eq](xs List[T], target T) Option[types.NonNegative] {
     let n = len(xs)
     var i = 0
     while i < n {
         if xs[i] == target {
-            return Some(clamp_non_neg(i))
+            return Some(types.clamp_non_neg(i))
         }
         i += 1
     }
     None
 }
 
-pub pure fn min_item[T Ord](xs List[T]) Option[T] {
+pub pure fn min_item[T ops.Ord](xs List[T]) Option[T] {
     let n = len(xs)
     if n == 0 {
         return None
@@ -875,7 +875,7 @@ pub pure fn min_item[T Ord](xs List[T]) Option[T] {
     Some(best)
 }
 
-pub pure fn max_item[T Ord](xs List[T]) Option[T] {
+pub pure fn max_item[T ops.Ord](xs List[T]) Option[T] {
     let n = len(xs)
     if n == 0 {
         return None

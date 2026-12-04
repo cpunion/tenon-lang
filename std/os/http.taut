@@ -1,8 +1,8 @@
 // Taut Standard Library — Layer 3: std/os/http.taut
 // Generic vendor-neutral HTTP/SSE streaming client (`HttpStream.open` / `next_line` / `close`).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.text.text
 
 pub record HttpStream {
     handle Int

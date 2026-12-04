@@ -7,14 +7,14 @@
 //      `@derive(FromJson, JsonSchema)` + `SafeRelPath`
 //   4. Formally verified `AgentLease` (Z3 `mutate`), `@no_heap_alloc`, `lock_lattice`, and `protocol state_machine`!
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/encoding/json.taut"
-import "std/os/io.taut"
-import "std/os/env.taut"
-import "examples/agent/lib/llm.taut"
-import "examples/agent/lib/tools.taut"
+import std.core.types
+import std.core.ops
+import std.text.text
+import std.encoding.json
+import std.os.io
+import std.os.env
+import lib.llm
+import lib.tools
 
 // =========================================================================
 // 1. Formally Verified Agent Lease, Lock Lattice & Protocol State Machine
@@ -26,7 +26,7 @@ pub type Epoch    = Int where self >= 0
 pub record AgentLease {
     branch_id  BranchId
     epoch      Epoch
-    turns_done NonNegative
+    turns_done types.NonNegative
 }
 
 @no_heap_alloc
@@ -103,10 +103,10 @@ pub pure fn agent_instructions(workspace Text) Text {
 
 pub fn run_agent_turn(
     inout lease AgentLease,
-    provider dyn LlmProvider,
-    registry ToolRegistry,
+    provider dyn llm.LlmProvider,
+    registry tools.ToolRegistry,
     workspace Text,
-    inout items List[JsonValue],
+    inout items List[json.JsonValue],
     user_prompt Text
 ) {
     lease.bump_turn_epoch()
@@ -117,7 +117,7 @@ pub fn run_agent_turn(
     let instructions = agent_instructions(workspace)
     let tools_schema = registry.schemas()
 
-    items.push(LlmRequest.user_item(user_prompt))
+    items.push(llm.LlmRequest.user_item(user_prompt))
     var rounds = 0
     var total_tools = 0
     var total_in = 0
@@ -126,7 +126,7 @@ pub fn run_agent_turn(
 
     while rounds < 12 {
         rounds += 1
-        let req = LlmRequest {
+        let req = llm.LlmRequest {
             session_id = session_id,
             instructions = instructions,
             input_items = items,
@@ -135,7 +135,7 @@ pub fn run_agent_turn(
         }
         match provider.stream_turn(req) {
             Err(err) => {
-                println("[agent error] " ++ err)
+                io.println("[agent error] " ++ err)
                 return
             }
             Ok(turn) => {
@@ -156,7 +156,7 @@ pub fn run_agent_turn(
                 while ci < turn.tool_calls.len() {
                     let call = turn.tool_calls[ci]
                     let tool_out = registry.dispatch(workspace, call.name, call.arguments)
-                    items.push(LlmRequest.tool_output_item(call.call_id, tool_out))
+                    items.push(llm.LlmRequest.tool_output_item(call.call_id, tool_out))
                     total_tools += 1
                     ci += 1
                 }
@@ -164,7 +164,7 @@ pub fn run_agent_turn(
         }
     }
 
-    println(
+    io.println(
         "[taut-agent branch=#" ++ lease.branch_id.to_text() ++
         " epoch=" ++ lease.epoch.to_text() ++
         " model=" ++ provider.model_name() ++
@@ -181,36 +181,36 @@ pub fn run_agent_turn(
 // =========================================================================
 
 pub fn print_help() {
-    println("Commands:")
-    println("  /model <luna|terra|sol|astra|<id>>  Switch dast-os OpenAI model (hot-swaps dyn LlmProvider)")
-    println("  /state                              Show verified AgentLease & context info")
-    println("  /branch                             Fork clean branch (Z3-proved mutate) & clear context")
-    println("  /clear                              Clear conversation context")
-    println("  /help                               Show this help message")
-    println("  /exit                               Exit Taut CLI Agent")
+    io.println("Commands:")
+    io.println("  /model <luna|terra|sol|astra|<id>>  Switch dast-os OpenAI model (hot-swaps dyn LlmProvider)")
+    io.println("  /state                              Show verified AgentLease & context info")
+    io.println("  /branch                             Fork clean branch (Z3-proved mutate) & clear context")
+    io.println("  /clear                              Clear conversation context")
+    io.println("  /help                               Show this help message")
+    io.println("  /exit                               Exit Taut CLI Agent")
 }
 
 pub fn main() Int {
-    let api_key = match Env.get_or_dotenv("OPENAI_API_KEY") {
+    let api_key = match env.Env.get_or_dotenv("OPENAI_API_KEY") {
         Some(k) => k
         None => {
-            println("error: OPENAI_API_KEY not found in environment or .env")
+            io.println("error: OPENAI_API_KEY not found in environment or .env")
             return 1
         }
     }
-    let base_url = Env.get_or_dotenv("OPENAI_BASE_URL")
-    let workspace = Env.get("TAUT_WORKSPACE").unwrap_or(Env.cwd())
-    let initial_model = Env.get("TAUT_MODEL").unwrap_or("")
+    let base_url = env.Env.get_or_dotenv("OPENAI_BASE_URL")
+    let workspace = env.Env.get("TAUT_WORKSPACE").unwrap_or(env.Env.cwd())
+    let initial_model = env.Env.get("TAUT_MODEL").unwrap_or("")
 
-    var provider dyn LlmProvider = OpenAIProvider.new(api_key, base_url, initial_model)
-    let registry = ToolRegistry.default_agent()
+    var provider dyn llm.LlmProvider = llm.OpenAIProvider.new(api_key, base_url, initial_model)
+    let registry = tools.ToolRegistry.default_agent()
     var lease = AgentLease.new()
-    var conv_items List[JsonValue] = []
+    var conv_items List[json.JsonValue] = []
 
     // Single-shot mode via TAUT_PROMPT="..."
-    match Env.get("TAUT_PROMPT") {
+    match env.Env.get("TAUT_PROMPT") {
         Some(single_prompt) => {
-            println("Taut Pure-Language CLI Agent | model=" ++ provider.model_name() ++ " (" ++ provider.effort_name() ++ ") | workspace=" ++ workspace)
+            io.println("Taut Pure-Language CLI Agent | model=" ++ provider.model_name() ++ " (" ++ provider.effort_name() ++ ") | workspace=" ++ workspace)
             run_agent_turn(lease, provider, registry, workspace, conv_items, single_prompt)
             return 0
         }
@@ -218,19 +218,19 @@ pub fn main() Int {
     }
 
     // Interactive REPL mode
-    println("======================================================================")
-    println("  Taut Interactive CLI Agent (100% Pure Taut + OOP Stdlib + dyn)")
-    println("  Model:     " ++ provider.model_name() ++ " (reasoning=" ++ provider.effort_name() ++ ")")
-    println("  Workspace: " ++ workspace)
-    println("  Tools:     " ++ registry.len().to_text() ++ " registered `dyn Tool` plugins (derived JSON Schema)")
-    println("  Commands:  /model <luna|terra|sol|astra>  /state  /branch  /clear  /help  /exit")
-    println("======================================================================")
+    io.println("======================================================================")
+    io.println("  Taut Interactive CLI Agent (100% Pure Taut + OOP Stdlib + dyn)")
+    io.println("  Model:     " ++ provider.model_name() ++ " (reasoning=" ++ provider.effort_name() ++ ")")
+    io.println("  Workspace: " ++ workspace)
+    io.println("  Tools:     " ++ registry.len().to_text() ++ " registered `dyn Tool` plugins (derived JSON Schema)")
+    io.println("  Commands:  /model <luna|terra|sol|astra>  /state  /branch  /clear  /help  /exit")
+    io.println("======================================================================")
 
     while true {
-        print("\ntaut[" ++ provider.model_name() ++ "]> ")
-        let raw_line = match read_line() {
+        io.print("\ntaut[" ++ provider.model_name() ++ "]> ")
+        let raw_line = match io.read_line() {
             None => {
-                println("\nBye.")
+                io.println("\nBye.")
                 break
             }
             Some(l) => l
@@ -240,7 +240,7 @@ pub fn main() Int {
             continue
         }
         if line == "/exit" || line == "/quit" || line == "exit" || line == "quit" {
-            println("Bye.")
+            io.println("Bye.")
             break
         }
         if line == "/help" {
@@ -249,14 +249,14 @@ pub fn main() Int {
         }
         match line.strip_prefix("/model ") {
             Some(raw_alias) => {
-                provider = OpenAIProvider.new(api_key, base_url, raw_alias.trim())
-                println("Switched model -> " ++ provider.model_name() ++ " (reasoning=" ++ provider.effort_name() ++ ")")
+                provider = llm.OpenAIProvider.new(api_key, base_url, raw_alias.trim())
+                io.println("Switched model -> " ++ provider.model_name() ++ " (reasoning=" ++ provider.effort_name() ++ ")")
                 continue
             }
             None => {}
         }
         if line == "/state" {
-            println(
+            io.println(
                 "lease: branch=#" ++ lease.branch_id.to_text() ++
                 " epoch=" ++ lease.epoch.to_text() ++
                 " turns_done=" ++ lease.turns_done.to_text() ++
@@ -271,7 +271,7 @@ pub fn main() Int {
         if line == "/branch" {
             lease.fork_clean_branch()
             conv_items.clear()
-            println(
+            io.println(
                 "Forked clean branch -> branch=#" ++ lease.branch_id.to_text() ++
                 " epoch=" ++ lease.epoch.to_text()
             )
@@ -279,7 +279,7 @@ pub fn main() Int {
         }
         if line == "/clear" {
             conv_items.clear()
-            println("Cleared conversation context.")
+            io.println("Cleared conversation context.")
             continue
         }
 

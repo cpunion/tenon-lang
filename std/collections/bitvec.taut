@@ -5,25 +5,25 @@
 //   - Bitwise bulk operations (`and_with`, `or_with`, `xor_with`, `not_in_place`) with automatic tail masking
 //   - Z3-verified `NonNegative` length invariant.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/math/math.taut"
+import std.core.types
+import std.core.ops
+import std.math.math
 
 pub record BitVec {
     words List[Int]
-    nbits NonNegative
+    nbits types.NonNegative
 }
 
 @no_heap_alloc
-pure fn bitvec_word_count(nbits NonNegative) NonNegative {
+pure fn bitvec_word_count(nbits types.NonNegative) types.NonNegative {
     if nbits == 0 {
         return 0
     }
-    clamp_non_neg((nbits + 63) / 64)
+    types.clamp_non_neg((nbits + 63) / 64)
 }
 
 @no_heap_alloc
-pure fn bitvec_tail_mask(nbits NonNegative) Int {
+pure fn bitvec_tail_mask(nbits types.NonNegative) Int {
     let rem = nbits % 64
     if rem == 0 {
         return -1
@@ -37,7 +37,7 @@ impl BitVec {
         BitVec { words = ew, nbits = 0 }
     }
 
-    pub pure fn with_bits(nbits NonNegative) BitVec {
+    pub pure fn with_bits(nbits types.NonNegative) BitVec {
         let wc = bitvec_word_count(nbits)
         let ws = if wc == 0 {
             let ew List[Int] = []
@@ -48,7 +48,7 @@ impl BitVec {
         BitVec { words = ws, nbits = nbits }
     }
 
-    pub pure fn filled(nbits NonNegative, value Bool) BitVec {
+    pub pure fn filled(nbits types.NonNegative, value Bool) BitVec {
         let wc = bitvec_word_count(nbits)
         if wc == 0 {
             let ew List[Int] = []
@@ -62,7 +62,7 @@ impl BitVec {
         BitVec { words = ws, nbits = nbits }
     }
 
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         self.nbits
     }
 
@@ -70,7 +70,7 @@ impl BitVec {
         self.nbits == 0
     }
 
-    pub pure fn get(self, idx NonNegative) Bool {
+    pub pure fn get(self, idx types.NonNegative) Bool {
         if idx >= self.nbits {
             return false
         }
@@ -82,7 +82,7 @@ impl BitVec {
         ((self.words[wi] >> bi) & 1) != 0
     }
 
-    pub pure fn set(inout self, idx NonNegative) {
+    pub pure fn set(inout self, idx types.NonNegative) {
         if idx >= self.nbits {
             return
         }
@@ -93,7 +93,7 @@ impl BitVec {
         }
     }
 
-    pub pure fn clear_bit(inout self, idx NonNegative) {
+    pub pure fn clear_bit(inout self, idx types.NonNegative) {
         if idx >= self.nbits {
             return
         }
@@ -105,7 +105,7 @@ impl BitVec {
         }
     }
 
-    pub pure fn toggle(inout self, idx NonNegative) {
+    pub pure fn toggle(inout self, idx types.NonNegative) {
         if idx >= self.nbits {
             return
         }
@@ -134,20 +134,20 @@ impl BitVec {
     }
 
     /// Counts all set bits in O(nbits / 64) using hardware `popcnt`.
-    pub pure fn count_ones(self) NonNegative {
+    pub pure fn count_ones(self) types.NonNegative {
         let wc = len(self.words)
         var total = 0
         var i = 0
         while i < wc {
-            total += bit_count(self.words[i])
+            total += math.bit_count(self.words[i])
             i += 1
         }
-        clamp_non_neg(total)
+        types.clamp_non_neg(total)
     }
 
-    pub pure fn count_zeros(self) NonNegative {
+    pub pure fn count_zeros(self) types.NonNegative {
         let ones = self.count_ones()
-        if ones >= self.nbits { 0 } else { clamp_non_neg(self.nbits - ones) }
+        if ones >= self.nbits { 0 } else { types.clamp_non_neg(self.nbits - ones) }
     }
 
     pub pure fn any(self) Bool {
@@ -167,16 +167,16 @@ impl BitVec {
     }
 
     /// Returns index of the first set bit in O(nbits / 64) using hardware `ctz`, or `None`.
-    pub pure fn first_set(self) Option[NonNegative] {
+    pub pure fn first_set(self) Option[types.NonNegative] {
         let wc = len(self.words)
         var i = 0
         while i < wc {
             let w = self.words[i]
             if w != 0 {
-                let tz = trailing_zeros(w)
+                let tz = math.trailing_zeros(w)
                 let idx = i * 64 + tz
                 if idx < self.nbits {
-                    return Some(clamp_non_neg(idx))
+                    return Some(types.clamp_non_neg(idx))
                 }
                 return None
             }
@@ -272,7 +272,7 @@ impl BitVec {
         while i < wc {
             var w = self.words[i]
             while w != 0 {
-                let tz = trailing_zeros(w)
+                let tz = math.trailing_zeros(w)
                 let idx = i * 64 + tz
                 if idx < self.nbits {
                     out = push(out, idx)

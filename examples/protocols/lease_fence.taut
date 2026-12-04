@@ -6,10 +6,10 @@
 //   2. Exhaustively model-checked over shared `taut-mir` semantics by `@model_check`
 //   3. Compiled natively by Cranelift JIT and LLVM AOT (`replay(...)`) to replay any counterexample!
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/map.taut"
-import "std/collections/set.taut"
+import std.core.types
+import std.core.ops
+import std.collections.map
+import std.collections.set
 
 const MAX_EPOCH Int = 3
 const RUN_ID Int = 1
@@ -73,8 +73,8 @@ pub record LeaseFence {
     lease_expired Bool
     cur_run Int
     terminal LeaseTerminal
-    local_epoch Map[Int, Int]
-    finished Set[Int]
+    local_epoch map.Map[Int, Int]
+    finished set.Set[Int]
     stale_write Bool
     terminal_write Bool
     where self.epoch >= 1 && self.epoch <= 3
@@ -83,7 +83,7 @@ pub record LeaseFence {
 }
 
 pub pure fn make_lease_fence(check_epoch Bool, check_run Bool) LeaseFence {
-    var le = Map[Int, Int].new()
+    var le = map.Map[Int, Int].new()
     le.set(1, 1)
     le.set(2, 0)
     LeaseFence {
@@ -95,7 +95,7 @@ pub pure fn make_lease_fence(check_epoch Bool, check_run Bool) LeaseFence {
         cur_run = RUN_ID,
         terminal = Running,
         local_epoch = le,
-        finished = Set[Int].new(),
+        finished = set.Set[Int].new(),
         stale_write = false,
         terminal_write = false
     }
@@ -117,7 +117,7 @@ pub pure fn all_events() List[LeaseEvent] {
     [Expire, Renew, Takeover(1), Takeover(2), Stop, Commit(1), Commit(2)]
 }
 
-impl StateMachine for LeaseFence {
+impl ops.StateMachine for LeaseFence {
     type Event = LeaseEvent
     type Rejection = LeaseReject
 
@@ -306,19 +306,19 @@ pub pure fn verify_lease_fence_no_run_fence() Bool { true }
 pub fn main() Int {
     // Demonstrate production execution via generic `std/core/ops.taut::replay`:
     // 1. Safe fence rejects stale Commit(1) after Takeover(2)
-    let safe_res = replay(init_safe(), [Expire, Takeover(2), Commit(1)])
+    let safe_res = ops.replay(init_safe(), [Expire, Takeover(2), Commit(1)])
     let safe_blocked = match safe_res {
         Err(StaleEpochFence) => 1
         _ => 0
     }
     // 2. Safe fence accepts legitimate Takeover(2) -> Commit(2)
-    let ok_res = replay(init_safe(), [Expire, Takeover(2), Commit(2)])
+    let ok_res = ops.replay(init_safe(), [Expire, Takeover(2), Commit(2)])
     let ok_done = match ok_res {
         Ok(st) => if is_done(st.terminal) && !st.stale_write && !st.terminal_write { 10 } else { 0 }
         Err(_) => 0
     }
     // 3. Safe fence rejects Commit(1) after Stop
-    let stop_res = replay(init_safe(), [Stop, Commit(1)])
+    let stop_res = ops.replay(init_safe(), [Stop, Commit(1)])
     let stop_blocked = match stop_res {
         Err(TerminalRunFence) => 100
         _ => 0

@@ -3,36 +3,42 @@
 //        ordered_map,lru,store,bytes,algo}, math/math, random/rng, text/text, os/path, time/time.
 // Runs under both Cranelift JIT (`taut run`) and LLVM AOT (`taut build`) with zero RC leaks!
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/map.taut"
-import "std/collections/set.taut"
-import "std/collections/deque.taut"
-import "std/collections/heap.taut"
-import "std/collections/algo.taut"
-import "std/collections/ordered_map.taut"
-import "std/collections/lru.taut"
-import "std/collections/store.taut"
-import "std/collections/bytes.taut"
-import "std/math/math.taut"
-import "std/random/rng.taut"
-import "std/text/text.taut"
-import "std/os/path.taut"
-import "std/time/time.taut"
+import std.core.types
+import std.core.ops
+import std.collections.map
+import std.collections.set
+import std.collections.deque
+import std.collections.heap
+import std.collections.algo
+import std.collections.ordered_map
+import std.collections.lru as lru_mod
+import std.collections.store
+import std.collections.bytes
+import std.math.math
+import std.random.rng as rngmod
+import std.text.text
+import std.os.path
+import std.time.time
 
 pub fn test_core_and_list() Int {
-    assert clamp(-5, 0, 10) == 0
-    assert clamp(25, 0, 10) == 10
-    assert clamp(7, 0, 10) == 7
-    assert signum_int(-42) == -1
-    assert signum_int(0) == 0
-    assert signum_int(99) == 1
-    assert abs(-17) == 17
-    assert abs(-3.5) == 3.5
-    assert min(3, 9) == 3 && max(3, 9) == 9
-    assert min(1.5, 4.5) == 1.5 && max(1.5, 4.5) == 4.5
-    assert sum([1, 2, 3, 4]) == 10
-    assert approx_eq(sum([1.5, 2.5, 3.0]), 7.0, 0.000001)
+    assert math.clamp(-5, 0, 10) == 0
+    assert math.clamp(25, 0, 10) == 10
+    assert math.clamp(7, 0, 10) == 7
+    assert types.signum_int(-42) == -1
+    assert types.signum_int(0) == 0
+    assert types.signum_int(99) == 1
+    assert math.abs(-17) == 17
+    assert math.abs(-3.5) == 3.5
+    assert math.min(3, 9) == 3 && math.max(3, 9) == 9
+    assert math.min(9, 3, 7, 1, 5) == 1 && math.max(1, 9, 4, 2, 7) == 9
+    assert math.min(1.5, 4.5) == 1.5 && math.max(1.5, 4.5) == 4.5
+    assert math.min(3.5, 1.25, 4.0) == 1.25 && math.max(3.5, 1.25, 4.0) == 4.0
+    assert math.sum([1, 2, 3, 4]) == 10
+    assert math.sum(1, 2, 3, 4) == 10
+    assert math.approx_eq(math.sum([1.5, 2.5, 3.0]), 7.0, 0.000001)
+    assert math.approx_eq(math.sum(1.5, 2.5, 3.0), 7.0, 0.000001)
+    assert math.approx_eq(math.mean(2, 4, 6), 4.0, 0.000001)
+    assert math.approx_eq(math.mean(1.5, 2.5, 5.0), 3.0, 0.000001)
 
     // Ord & Option/Result helpers
     assert (3).cmp(5) < 0
@@ -68,7 +74,7 @@ pub fn test_core_and_list() Int {
 }
 
 pub fn test_map_and_set() Int {
-    var m = Map[Int, Int].with_capacity(16)
+    var m = map.Map[Int, Int].with_capacity(16)
     var i = 0
     while i < 200 {
         m.set(i, i * 10)
@@ -92,11 +98,11 @@ pub fn test_map_and_set() Int {
     assert m.get_or(43, -1) == 430
 
     // Set algebra
-    var a = Set[Int].new()
+    var a = set.Set[Int].new()
     a.insert(1)
     a.insert(2)
     a.insert(3)
-    var b = Set[Int].new()
+    var b = set.Set[Int].new()
     b.insert(2)
     b.insert(3)
     b.insert(4)
@@ -115,7 +121,7 @@ pub fn test_map_and_set() Int {
 }
 
 pub fn test_deque_and_heap() Int {
-    var dq = Deque[Int].new()
+    var dq = deque.Deque[Int].new()
     var i = 0
     while i < 64 {
         dq.push_back(i)
@@ -141,17 +147,17 @@ pub fn test_deque_and_heap() Int {
     assert dq.front().unwrap_or(0) == 32
 
     // MinHeap & MaxHeap
-    var min_h = MinHeap[Int].from_list([40, 10, 30, 50, 20, 5, 15])
+    var min_h = heap.MinHeap[Int].from_list([40, 10, 30, 50, 20, 5, 15])
     assert min_h.peek().unwrap_or(-1) == 5
     min_h.push(1)
     assert min_h.pop().unwrap_or(-1) == 1
     assert min_h.pop().unwrap_or(-1) == 5
     assert min_h.pop().unwrap_or(-1) == 10
     let sorted_asc = min_h.into_sorted_list()
-    assert is_sorted(sorted_asc)
+    assert algo.is_sorted(sorted_asc)
     assert len(sorted_asc) == 5 && sorted_asc[0] == 15 && sorted_asc[4] == 50
 
-    var max_h = MaxHeap[Int].new()
+    var max_h = heap.MaxHeap[Int].new()
     max_h.push(3)
     max_h.push(99)
     max_h.push(42)
@@ -163,23 +169,23 @@ pub fn test_deque_and_heap() Int {
 }
 
 pub fn test_algo_and_rng() Int {
-    var rng = Rng.from_seed(123456789)
+    var rng = rngmod.Rng.from_seed(123456789)
     var arr List[Int] = []
     var i = 0
     while i < 256 {
         arr = push(arr, rng.range_int(-1000, 1000))
         i += 1
     }
-    sort(arr)
-    assert is_sorted(arr)
+    algo.sort(arr)
+    assert algo.is_sorted(arr)
     assert len(arr) == 256
 
     // Binary search & bounds
     var sorted = [10, 20, 20, 20, 35, 50, 80]
-    assert binary_search(sorted, 35).unwrap_or(999) == 4
-    assert binary_search(sorted, 36).is_none()
-    assert lower_bound(sorted, 20) == 1
-    assert upper_bound(sorted, 20) == 4
+    assert algo.binary_search(sorted, 35).unwrap_or(999) == 4
+    assert algo.binary_search(sorted, 36).is_none()
+    assert algo.lower_bound(sorted, 20) == 1
+    assert algo.upper_bound(sorted, 20) == 4
 
     // Deterministic shuffle preserves sum
     var deck = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
@@ -214,7 +220,7 @@ pub fn test_algo_and_rng() Int {
         w += 1
     }
     assert neg_large > 0 && pos_large > 0
-    sort(wide_samples)
+    algo.sort(wide_samples)
     var distinct_wide = 1
     var wi = 1
     while wi < len(wide_samples) {
@@ -244,8 +250,8 @@ pub fn test_algo_and_rng() Int {
 
 pub fn test_ordered_map_lru_store_bytes() Int {
     // OrderedMap (AVL tree): inserts, overwrites, removals, min/max/floor/ceil/range
-    var om = OrderedMap[Int, Int].new()
-    var rng = Rng.from_seed(42)
+    var om = ordered_map.OrderedMap[Int, Int].new()
+    var rng = rngmod.Rng.from_seed(42)
     var i = 0
     while i < 150 {
         let k = rng.range_int(0, 500)
@@ -253,10 +259,10 @@ pub fn test_ordered_map_lru_store_bytes() Int {
         i += 1
     }
     let ks = om.keys()
-    assert is_sorted(ks)
+    assert algo.is_sorted(ks)
     assert len(ks) == om.len()
 
-    var om2 = OrderedMap[Int, Int].new()
+    var om2 = ordered_map.OrderedMap[Int, Int].new()
     om2.set(50, 500)
     om2.set(20, 200)
     om2.set(80, 800)
@@ -274,12 +280,12 @@ pub fn test_ordered_map_lru_store_bytes() Int {
     assert om2.remove(20).unwrap_or(-1) == 200
     assert om2.len() == 5
     assert !om2.contains_key(50)
-    assert is_sorted(om2.keys())
+    assert algo.is_sorted(om2.keys())
 
     // OrderedMap[Float, Int] with NaN keys: Float.cmp defines a total order (NaN > all non-NaN,
     // NaN == NaN), so inserting NaN MUST NOT overwrite existing finite keys!
     let nan_val = 0.0 / 0.0
-    var omf = OrderedMap[Float, Int].new()
+    var omf = ordered_map.OrderedMap[Float, Int].new()
     omf.set(1.0, 10)
     omf.set(nan_val, 20)
     omf.set(-5.0, 30)
@@ -295,12 +301,12 @@ pub fn test_ordered_map_lru_store_bytes() Int {
     assert omf.len() == 2 && omf.get(1.0).unwrap_or(-1) == 10
 
     var flts = [3.0, nan_val, -1.5, 0.0, nan_val, 2.5]
-    sort(flts)
-    assert is_sorted(flts)
+    algo.sort(flts)
+    assert algo.is_sorted(flts)
     assert flts[0] == -1.5 && flts[3] == 3.0 && float_is_nan(flts[4]) && float_is_nan(flts[5])
 
     // LruCache
-    var lru = LruCache[Text, Int].new(2)
+    var lru = lru_mod.LruCache[Text, Int].new(2)
     assert lru.put("a", 1).is_none()
     assert lru.put("b", 2).is_none()
     assert lru.get("a").unwrap_or(-1) == 1
@@ -314,7 +320,7 @@ pub fn test_ordered_map_lru_store_bytes() Int {
     assert len(mru) == 2 && mru[0] == "c" && mru[1] == "a"
 
     // Store (generational SlotMap)
-    var st = Store[Int].new()
+    var st = store.Store[Int].new()
     let h1 = st.insert(100)
     let h2 = st.insert(200)
     assert st.len() == 2
@@ -329,7 +335,7 @@ pub fn test_ordered_map_lru_store_bytes() Int {
 
     // Store.clear() MUST bump generations above max_gen so pre-clear handles NEVER resurrect
     // after remove()+reinsert()+clear()+reinsert(), while releasing cleared element buffers!
-    var st2 = Store[Int].new()
+    var st2 = store.Store[Int].new()
     let old_h = st2.insert(10)
     assert st2.get(old_h).unwrap_or(-1) == 10
     assert st2.remove(old_h)
@@ -368,33 +374,33 @@ pub fn test_ordered_map_lru_store_bytes() Int {
 
 pub fn test_math_text_path_time() Int {
     // Math
-    assert gcd(48, 18) == 6
-    assert lcm(12, 18) == 36
-    assert is_pow2(64) && !is_pow2(63) && !is_pow2(0)
-    assert next_pow2(19) == 32
-    assert ilog2(1024) == 10
-    assert ipow(3, 5) == 243
-    assert div_ceil(10, 3) == 4 && div_ceil(9, 3) == 3
-    assert div_floor(-7, 3) == -3
-    assert mod_euclid(-7, 3) == 2
-    assert midpoint(10, 20) == 15
-    assert bit_count(255) == 8
-    assert approx_eq(sqrt(2.0), SQRT2, 0.000000000001)
-    assert approx_eq(sqrt(1000000.0), 1000.0, 0.000000001)
-    assert approx_eq(sqrt(9), 3.0, 0.000000001)
-    assert floor(-2.3) == -3.0 && ceil(-2.3) == -2.0
-    assert round(2.6) == 3.0 && round(-2.6) == -3.0
-    assert floor(1.0e20) == 1.0e20 && floor(-1.0e20) == -1.0e20
-    assert ceil(1.0e20) == 1.0e20 && ceil(-1.0e20) == -1.0e20
-    assert round(1.0e20) == 1.0e20 && round(-1.0e20) == -1.0e20
-    assert floor(4503599627370496.0) == 4503599627370496.0
-    assert round(4503599627370495.5) == 4503599627370496.0
-    assert round(0.49999999999999994) == 0.0
-    assert round(-0.49999999999999994) == 0.0
-    assert round(0.5) == 1.0 && round(-0.5) == -1.0
-    assert approx_eq(mean([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
-    assert approx_eq(mean([2, 4, 6, 8]).unwrap_or(0.0), 5.0, 0.000001)
-    assert approx_eq(variance([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
+    assert math.gcd(48, 18) == 6
+    assert math.lcm(12, 18) == 36
+    assert math.is_pow2(64) && !math.is_pow2(63) && !math.is_pow2(0)
+    assert math.next_pow2(19) == 32
+    assert math.ilog2(1024) == 10
+    assert math.ipow(3, 5) == 243
+    assert math.div_ceil(10, 3) == 4 && math.div_ceil(9, 3) == 3
+    assert math.div_floor(-7, 3) == -3
+    assert math.mod_euclid(-7, 3) == 2
+    assert math.midpoint(10, 20) == 15
+    assert math.bit_count(255) == 8
+    assert math.approx_eq(math.sqrt(2.0), math.SQRT2, 0.000000000001)
+    assert math.approx_eq(math.sqrt(1000000.0), 1000.0, 0.000000001)
+    assert math.approx_eq(math.sqrt(9), 3.0, 0.000000001)
+    assert math.floor(-2.3) == -3.0 && math.ceil(-2.3) == -2.0
+    assert math.round(2.6) == 3.0 && math.round(-2.6) == -3.0
+    assert math.floor(1.0e20) == 1.0e20 && math.floor(-1.0e20) == -1.0e20
+    assert math.ceil(1.0e20) == 1.0e20 && math.ceil(-1.0e20) == -1.0e20
+    assert math.round(1.0e20) == 1.0e20 && math.round(-1.0e20) == -1.0e20
+    assert math.floor(4503599627370496.0) == 4503599627370496.0
+    assert math.round(4503599627370495.5) == 4503599627370496.0
+    assert math.round(0.49999999999999994) == 0.0
+    assert math.round(-0.49999999999999994) == 0.0
+    assert math.round(0.5) == 1.0 && math.round(-0.5) == -1.0
+    assert math.approx_eq(math.mean([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
+    assert math.approx_eq(math.mean([2, 4, 6, 8]).unwrap_or(0.0), 5.0, 0.000001)
+    assert math.approx_eq(math.variance([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
 
     // Text
     assert "  hello  ".trim_start() == "hello  "
@@ -403,7 +409,7 @@ pub fn test_math_text_path_time() Int {
     assert "ababa".rfind("ba").unwrap_or(0) == 3
     let parts = "a,bb,ccc".split(",")
     assert len(parts) == 3 && parts[0] == "a" && parts[2] == "ccc"
-    assert join_text(parts, "-") == "a-bb-ccc"
+    assert text.join_text(parts, "-") == "a-bb-ccc"
     let ls = "one\r\ntwo\nthree\n".lines()
     assert len(ls) == 3 && ls[0] == "one" && ls[1] == "two" && ls[2] == "three"
     assert "Hello World 123".to_ascii_lower() == "hello world 123"
@@ -413,32 +419,32 @@ pub fn test_math_text_path_time() Int {
     assert "hi".pad_right(5, 46) == "hi..."
 
     // Path
-    assert Path.is_absolute("/usr/bin") && !Path.is_absolute("src/main.taut")
-    assert Path.parent("/usr/local/bin/taut") == "/usr/local/bin"
-    assert Path.parent("/taut") == "/"
-    assert Path.parent("taut") == ""
-    assert Path.file_name("/usr/local/bin/taut.exe") == "taut.exe"
-    assert Path.extension("/a/b/archive.tar.gz").unwrap_or("") == "gz"
-    assert Path.extension("/a/.env").is_none()
-    assert Path.file_stem("/a/b/main.taut") == "main"
-    assert Path.with_extension("/a/b/main.taut", "ll") == "/a/b/main.ll"
-    assert Path.normalize("/a/b/../c/./d//e") == "/a/c/d/e"
-    assert Path.normalize("a/b/../../c") == "c"
-    assert Path.normalize("../a/b/..") == "../a"
+    assert path.Path.is_absolute("/usr/bin") && !path.Path.is_absolute("src/main.taut")
+    assert path.Path.parent("/usr/local/bin/taut") == "/usr/local/bin"
+    assert path.Path.parent("/taut") == "/"
+    assert path.Path.parent("taut") == ""
+    assert path.Path.file_name("/usr/local/bin/taut.exe") == "taut.exe"
+    assert path.Path.extension("/a/b/archive.tar.gz").unwrap_or("") == "gz"
+    assert path.Path.extension("/a/.env").is_none()
+    assert path.Path.file_stem("/a/b/main.taut") == "main"
+    assert path.Path.with_extension("/a/b/main.taut", "ll") == "/a/b/main.ll"
+    assert path.Path.normalize("/a/b/../c/./d//e") == "/a/c/d/e"
+    assert path.Path.normalize("a/b/../../c") == "c"
+    assert path.Path.normalize("../a/b/..") == "../a"
 
     // Time
-    let d1 = Duration.from_millis(1500)
-    let d2 = Duration.from_secs(2)
+    let d1 = time.Duration.from_millis(1500)
+    let d2 = time.Duration.from_secs(2)
     assert d1.add(d2).as_millis() == 3500
     assert d2.sub_sat(d1).as_millis() == 500
     assert d1.sub_sat(d2).is_zero()
     assert d1.cmp(d2) < 0
-    let epoch = DateTime.from_unix_secs(0)
+    let epoch = time.DateTime.from_unix_secs(0)
     assert epoch.weekday() == 4 // 1970-01-01 = Thursday
     assert epoch.to_rfc3339() == "1970-01-01T00:00:00Z"
     let next_day = epoch.add_secs(86400)
     assert next_day.weekday() == 5 && next_day.diff_secs(epoch) == 86400
-    let t0 = Instant.now()
+    let t0 = time.Instant.now()
     let _ = t0.elapsed()
     1
 }

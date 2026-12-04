@@ -5,15 +5,15 @@
 //   - End-of-options sentinel `--` (all remaining arguments become positionals)
 //   - Typed getters: `has_flag`, `get_opt`, `get_opt_or`, `get_int_opt`, `positionals`.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/map.taut"
-import "std/collections/set.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.core.ops
+import std.collections.map
+import std.collections.set
+import std.text.text
 
 pub record CliArgs {
-    flags       Set[Text]
-    options     Map[Text, Text]
+    flags       set.Set[Text]
+    options     map.Map[Text, Text]
     positionals List[Text]
 }
 
@@ -33,8 +33,8 @@ pure fn args_wants_value(name Text, value_flags List[Text]) Bool {
 /// `value_flags` lists option names (without leading `-`/`--`, e.g. `["port", "o", "config"]`)
 /// that consume the next argument when not given via `--key=val`.
 pub pure fn parse_args(argv List[Text], value_flags List[Text]) CliArgs {
-    var flags = Set[Text].new()
-    var options = Map[Text, Text].new()
+    var flags = set.Set[Text].new()
+    var options = map.Map[Text, Text].new()
     var positionals List[Text] = []
     let n = len(argv)
     var i = 0
@@ -137,11 +137,11 @@ impl CliArgs {
         self.positionals
     }
 
-    pub pure fn positional_count(self) NonNegative {
-        clamp_non_neg(len(self.positionals))
+    pub pure fn positional_count(self) types.NonNegative {
+        types.clamp_non_neg(len(self.positionals))
     }
 
-    pub pure fn flag_count(self) NonNegative {
+    pub pure fn flag_count(self) types.NonNegative {
         self.flags.len()
     }
 }

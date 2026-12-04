@@ -3,8 +3,8 @@
 // Precision-Explicit MatMul/Reduction, and Capability-Based ExecutionPlan & StageReceipt
 // (docs/numerics-and-ml-portability.md Stages 1 & 2).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.text.text
 
 // =========================================================================
 // 1. Canonical Dtype Taxonomy & Lossless Promotion Table
@@ -44,7 +44,7 @@ pub pure fn dtype_name(d DTypeKind) Text {
     }
 }
 
-pub pure fn dtype_byte_width(d DTypeKind) Positive {
+pub pure fn dtype_byte_width(d DTypeKind) types.Positive {
     match d {
         BoolD | Int8D | UInt8D => 1
         Int16D | UInt16D | Float16D | BFloat16D => 2
@@ -117,7 +117,7 @@ pub pure fn promote_dtype(a DTypeKind, b DTypeKind) Result[DTypeKind, Text] {
 
 /// Computes checked element count for a logical tensor shape (supports rank-0 scalar `[]` -> 1
 /// and zero-length axes -> 0; rejects negative axes or 64-bit multiplication overflow).
-pub pure fn checked_numel(shape List[Int]) Result[NonNegative, Text] {
+pub pure fn checked_numel(shape List[Int]) Result[types.NonNegative, Text] {
     var prod = 1
     var i = 0
     while i < len(shape) {
@@ -134,12 +134,12 @@ pub pure fn checked_numel(shape List[Int]) Result[NonNegative, Text] {
         prod = prod * d
         i += 1
     }
-    Ok(clamp_non_neg(prod))
+    Ok(types.clamp_non_neg(prod))
 }
 
 /// Element-wise tolerance contract: `abs(actual - reference) <= atol + rtol * abs(reference)`.
 /// Fails closed if either operand is NaN or Inf.
-pub pure fn approx_eq_tol(actual Float, reference Float, atol NonNegFloat, rtol NonNegFloat) Bool {
+pub pure fn approx_eq_tol(actual Float, reference Float, atol types.NonNegFloat, rtol types.NonNegFloat) Bool {
     if !is_finite(actual) || !is_finite(reference) {
         return false
     }
@@ -169,9 +169,9 @@ pub enum ReproMode {
 pub pure fn matmul_f32_contract(
     a List[Float32],
     b List[Float32],
-    m NonNegative,
-    k NonNegative,
-    n NonNegative,
+    m types.NonNegative,
+    k types.NonNegative,
+    n types.NonNegative,
     accum AccumMode,
 ) Result[List[Float32], Text] {
     if len(a) != m * k {
@@ -248,7 +248,7 @@ pub record DeviceCap {
     supports_f64  Bool
     supports_f16  Bool
     supports_bf16 Bool
-    max_mem_bytes NonNegative
+    max_mem_bytes types.NonNegative
     is_gpu        Bool
 }
 
@@ -259,27 +259,27 @@ pub record PlacementPolicy {
 }
 
 pub record OpRequirement {
-    node_id         NonNegative
+    node_id         types.NonNegative
     op_name         Text
     required_dtype  DTypeKind
     required_accum  AccumMode
-    workspace_bytes NonNegative
-    tensor_bytes    NonNegative
+    workspace_bytes types.NonNegative
+    tensor_bytes    types.NonNegative
 }
 
 pub record StageReceipt {
-    node_id         NonNegative
+    node_id         types.NonNegative
     op_name         Text
     backend_name    Text
     effective_accum AccumMode
-    copied_bytes    NonNegative
+    copied_bytes    types.NonNegative
     fallback_reason Text
 }
 
 pub record ExecutionPlan {
     stages                List[StageReceipt]
-    total_copied_bytes    NonNegative
-    total_workspace_bytes NonNegative
+    total_copied_bytes    types.NonNegative
+    total_workspace_bytes types.NonNegative
 }
 
 pure fn cap_supports_op(cap DeviceCap, op OpRequirement) Bool {
@@ -335,7 +335,7 @@ pub pure fn plan_graph(
         if chosen_idx < 0 {
             if policy.keep_on_device || policy.forbid_host_copy {
                 return Err(
-                    "node " ++ int_to_text(op.node_id) ++ " (" ++ op.op_name ++
+                    "node " ++ text.int_to_text(op.node_id) ++ " (" ++ op.op_name ++
                     "): required precision/memory contract cannot be satisfied on " ++ cur_dev ++
                     " under forbid_host_copy/keep_on_device policy",
                 )
@@ -355,7 +355,7 @@ pub pure fn plan_graph(
         }
         if chosen_idx < 0 {
             return Err(
-                "node " ++ int_to_text(op.node_id) ++ " (" ++ op.op_name ++
+                "node " ++ text.int_to_text(op.node_id) ++ " (" ++ op.op_name ++
                 "): no candidate device satisfies numerical and memory constraints",
             )
         }
@@ -368,14 +368,14 @@ pub pure fn plan_graph(
             op_name = op.op_name,
             backend_name = picked.name,
             effective_accum = op.required_accum,
-            copied_bytes = clamp_non_neg(copied),
+            copied_bytes = types.clamp_non_neg(copied),
             fallback_reason = reason,
         })
         i += 1
     }
     Ok(ExecutionPlan {
         stages = stages,
-        total_copied_bytes = clamp_non_neg(total_copied),
-        total_workspace_bytes = clamp_non_neg(total_ws),
+        total_copied_bytes = types.clamp_non_neg(total_copied),
+        total_workspace_bytes = types.clamp_non_neg(total_ws),
     })
 }

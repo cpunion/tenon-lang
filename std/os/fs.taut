@@ -1,10 +1,10 @@
 // Taut Standard Library — Layer 3: std/os/fs.taut
 // Structured `FsError`, `FileSystem` interface, `OsFs` & pure in-memory `MemFs` (supports `dyn FileSystem`).
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/collections/map.taut"
+import std.core.types
+import std.core.ops
+import std.text.text
+import std.collections.map
 
 pub enum FsError {
     NotFound(Text)
@@ -22,7 +22,7 @@ impl FsError {
 
 pub interface FileSystem {
     fn read_text(self, path Text) Result[Text, FsError]
-    fn write_text(inout self, path Text, content Text) Result[NonNegative, FsError]
+    fn write_text(inout self, path Text, content Text) Result[types.NonNegative, FsError]
 }
 
 pub record OsFs {
@@ -38,7 +38,7 @@ impl OsFs {
         OsFs.new().read_text(path)
     }
 
-    pub fn write(path Text, content Text) Result[NonNegative, FsError] {
+    pub fn write(path Text, content Text) Result[types.NonNegative, FsError] {
         var os = OsFs.new()
         os.write_text(path, content)
     }
@@ -53,7 +53,7 @@ impl FileSystem for OsFs {
         Ok(data)
     }
 
-    fn write_text(inout self, path Text, content Text) Result[NonNegative, FsError] {
+    fn write_text(inout self, path Text, content Text) Result[types.NonNegative, FsError] {
         if !sys_write_file(path, content) {
             return Err(IoFailure("failed to write `" ++ path ++ "`"))
         }
@@ -63,12 +63,12 @@ impl FileSystem for OsFs {
 
 /// Pure in-memory `FileSystem` implementation (ideal for deterministic tests & sandboxes!).
 pub record MemFs {
-    files Map[Text, Text]
+    files map.Map[Text, Text]
 }
 
 impl MemFs {
     pub pure fn new() MemFs {
-        MemFs { files = Map.new() }
+        MemFs { files = map.Map.new() }
     }
 }
 
@@ -80,7 +80,7 @@ impl FileSystem for MemFs {
         }
     }
 
-    fn write_text(inout self, path Text, content Text) Result[NonNegative, FsError] {
+    fn write_text(inout self, path Text, content Text) Result[types.NonNegative, FsError] {
         self.files.set(path, content)
         Ok(content.len())
     }
@@ -90,7 +90,7 @@ pub fn read(path Text) Result[Text, FsError] {
     OsFs.read(path)
 }
 
-pub fn write(path Text, content Text) Result[NonNegative, FsError] {
+pub fn write(path Text, content Text) Result[types.NonNegative, FsError] {
     OsFs.write(path, content)
 }
 
@@ -150,19 +150,19 @@ impl File {
     }
 }
 
-impl ByteReader for File {
+impl ops.ByteReader for File {
     fn read_bytes(self, max_bytes Int) Bytes {
         self.read(max_bytes)
     }
 }
 
-impl ByteWriter for File {
+impl ops.ByteWriter for File {
     fn write_bytes(self, data Bytes) Int {
         sys_fs_write_bytes(self.fd, data)
     }
 }
 
-impl Drop for File {
+impl ops.Drop for File {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
             let _ = sys_fs_close(self.fd)

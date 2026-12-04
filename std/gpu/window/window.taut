@@ -2,7 +2,7 @@
 //
 // Zero Rust dependencies: links directly against macOS Cocoa + Metal + QuartzCore + CoreGraphics + CoreText + ImageIO.
 
-import "std/core/types.taut"
+import std.core.types
 
 @c_src("metal_window.m")
 @link(framework = "Cocoa")

@@ -1,10 +1,10 @@
 // std/db/db_test.taut — Production Tests for PostgreSQL v3 (SHA-256 / HMAC / SCRAM-SHA-256 / Extended Query / Live TCP),
 // Thread-Safe Connection Pool & SQLite Refinement SQL CHECK DDL
 
-import "std/db/postgres.taut"
-import "std/db/pool.taut"
-import "std/db/sqlite.taut"
-import "std/sync/sync.taut"
+import std.db.postgres
+import std.db.pool as dbpool
+import std.db.sqlite
+import std.sync.sync
 
 pub record OrderRow {
     id    Int where self > 0

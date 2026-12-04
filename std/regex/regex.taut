@@ -3,7 +3,7 @@
 // Supports: literals, `.`, `*`, `+`, `?`, `|`, `(...)`, `[abc]`, `[a-z0-9]`, `[^...]`,
 //           `\d`, `\w`, `\s`, escapes, `^` (start anchor), `$` (end anchor).
 
-import "std/text/text.taut"
+import std.text.text
 
 // NFA state opcodes
 const OP_CHAR   Int = 1  // matches single byte `arg`

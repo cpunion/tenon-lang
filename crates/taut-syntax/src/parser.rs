@@ -192,6 +192,7 @@ impl Parser {
             source_files: Vec::new(),
             file_packages: Vec::new(),
             test_file_ids: Vec::new(),
+            file_visibility: Vec::new(),
             build_config: BTreeMap::new(),
             comptime_items: Vec::new(),
         })
@@ -330,7 +331,25 @@ impl Parser {
                         span: start.merge(end),
                     }]);
                 }
-                let (seg, sspan) = self.expect_ident()?;
+                let (seg, sspan) = match self.peek().kind {
+                    TokenKind::Assert => {
+                        let sp = self.bump().span;
+                        ("assert".to_string(), sp)
+                    }
+                    TokenKind::Type => {
+                        let sp = self.bump().span;
+                        ("type".to_string(), sp)
+                    }
+                    TokenKind::Test => {
+                        let sp = self.bump().span;
+                        ("test".to_string(), sp)
+                    }
+                    TokenKind::Match => {
+                        let sp = self.bump().span;
+                        ("match".to_string(), sp)
+                    }
+                    _ => self.expect_ident()?,
+                };
                 segments.push(seg);
                 end = sspan;
             }
@@ -489,6 +508,7 @@ impl Parser {
                         params.push(ParamDecl {
                             is_inout: false,
                             is_comptime: false,
+                            is_variadic: false,
                             name: pname,
                             ty: pty,
                             predicate: None,
@@ -621,6 +641,7 @@ impl Parser {
             params.push(ParamDecl {
                 is_inout,
                 is_comptime: false,
+                is_variadic: false,
                 name: pname,
                 ty: pty,
                 predicate: None,
@@ -1351,7 +1372,14 @@ impl Parser {
             let pstart = self.peek().span;
             let is_inout = self.eat(&TokenKind::Inout);
             let is_comptime = self.eat(&TokenKind::Comptime);
+            let is_variadic = self.eat(&TokenKind::DotDotDot);
             let (name, nspan) = self.expect_ident()?;
+            if is_variadic && (is_inout || is_comptime || name == "self") {
+                return Err(ParseError {
+                    message: "variadic parameter cannot be `inout`, `comptime`, or `self`".into(),
+                    span: pstart.merge(nspan),
+                });
+            }
             let ty = if name == "self"
                 && matches!(self.peek_non_nl().kind, TokenKind::Comma | TokenKind::RParen)
             {
@@ -1376,6 +1404,12 @@ impl Parser {
             } else {
                 None
             };
+            if is_variadic && default.is_some() {
+                return Err(ParseError {
+                    message: "variadic parameter cannot have a default value".into(),
+                    span: pstart.merge(nspan),
+                });
+            }
             let pend = default
                 .as_ref()
                 .map(|e| e.span)
@@ -1384,6 +1418,7 @@ impl Parser {
             params.push(ParamDecl {
                 is_inout,
                 is_comptime,
+                is_variadic,
                 name,
                 ty,
                 predicate,
@@ -1393,6 +1428,15 @@ impl Parser {
             if !self.eat(&TokenKind::Comma) {
                 self.expect(TokenKind::RParen)?;
                 break;
+            }
+            if is_variadic {
+                self.skip_newlines();
+                if self.peek().kind != TokenKind::RParen {
+                    return Err(ParseError {
+                        message: "variadic parameter must be the last parameter".into(),
+                        span: self.peek().span,
+                    });
+                }
             }
         }
         Ok(params)
@@ -2169,8 +2213,14 @@ impl Parser {
         }
         if self.peek().kind == TokenKind::Dyn {
             let start = self.bump().span;
-            let (interface, ispan) = self.expect_ident()?;
-            let mut end = ispan;
+            let (mut interface, mut end) = self.expect_ident()?;
+            while self.peek().kind == TokenKind::Dot {
+                self.bump();
+                let (part, pspan) = self.expect_ident()?;
+                interface.push('.');
+                interface.push_str(&part);
+                end = pspan;
+            }
             let mut args = Vec::new();
             if self.peek().kind == TokenKind::LBracket {
                 self.bump();
@@ -3084,6 +3134,9 @@ impl Parser {
                         let is_type_head = matches!(
                             &expr.kind,
                             ExprKind::Ident(s) if s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        ) || matches!(
+                            &expr.kind,
+                            ExprKind::Field { field, .. } if field.chars().next().is_some_and(|c| c.is_ascii_uppercase())
                         );
                         if valid
                             && (self.peek().kind == TokenKind::LParen
@@ -3776,10 +3829,18 @@ impl Parser {
                 }
                 let inner_src = &tpl[expr_start..i];
                 i += 1; // skip '}'
-                let inner_toks = crate::lexer::lex(inner_src).map_err(|e| ParseError {
+                let mut inner_toks = crate::lexer::lex(inner_src).map_err(|e| ParseError {
                     message: format!("invalid expression in f-string: {}", e.message),
                     span,
                 })?;
+                let base_off = span.start + 2 + expr_start;
+                for t in &mut inner_toks {
+                    t.span.start += base_off;
+                    t.span.end += base_off;
+                    t.span.line = span.line;
+                    t.span.col += span.col + 2 + expr_start;
+                    t.span.file_id = span.file_id;
+                }
                 let mut sub_parser = Parser {
                     tokens: inner_toks,
                     pos: 0,

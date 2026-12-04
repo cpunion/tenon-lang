@@ -8,10 +8,10 @@
 //   - Matches TLC 2.19 distinct reachable state count (245 states for 3 parallel tools)
 //   - Catches both safety (`allow_partial_emit = true`) and liveness (unfair handler) negative controls!
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/map.taut"
-import "std/collections/set.taut"
+import std.core.types
+import std.core.ops
+import std.collections.map
+import std.collections.set
 
 pub enum BarrierAgentState {
     WaitingBarrier
@@ -71,17 +71,17 @@ pub pure fn is_cancelled(st BarrierAgentState) Bool {
     }
 }
 
-pub pure fn all_tools() Set[Int] {
-    Set[Int].from_list([1, 2, 3])
+pub pure fn all_tools() set.Set[Int] {
+    set.Set[Int].from_list([1, 2, 3])
 }
 
 pub record BarrierProtocol {
     allow_partial_emit Bool
     agent_state BarrierAgentState
-    barrier_set Set[Int]
-    tool_done Set[Int]
-    recorded_results Set[Int]
-    inbox_tool_done Set[Int]
+    barrier_set set.Set[Int]
+    tool_done set.Set[Int]
+    recorded_results set.Set[Int]
+    inbox_tool_done set.Set[Int]
     inbox_deadline_warn Bool
     inbox_barrier_timeout Bool
     inbox_cancel Bool
@@ -94,9 +94,9 @@ pub pure fn make_barrier(allow_partial_emit Bool) BarrierProtocol {
         allow_partial_emit = allow_partial_emit,
         agent_state = WaitingBarrier,
         barrier_set = all_tools(),
-        tool_done = Set[Int].new(),
-        recorded_results = Set[Int].new(),
-        inbox_tool_done = Set[Int].new(),
+        tool_done = set.Set[Int].new(),
+        recorded_results = set.Set[Int].new(),
+        inbox_tool_done = set.Set[Int].new(),
         inbox_deadline_warn = false,
         inbox_barrier_timeout = false,
         inbox_cancel = false,
@@ -126,7 +126,7 @@ pub pure fn barrier_events() List[BarrierEvent] {
     ]
 }
 
-impl StateMachine for BarrierProtocol {
+impl ops.StateMachine for BarrierProtocol {
     type Event = BarrierEvent
     type Rejection = BarrierReject
 
@@ -206,8 +206,8 @@ impl StateMachine for BarrierProtocol {
                 var next = self
                 mutate next {
                     next.agent_state = Cancelled
-                    next.barrier_set = Set[Int].new()
-                    next.inbox_tool_done = Set[Int].new()
+                    next.barrier_set = set.Set[Int].new()
+                    next.inbox_tool_done = set.Set[Int].new()
                     next.inbox_deadline_warn = false
                     next.inbox_barrier_timeout = false
                     next.inbox_cancel = false
@@ -233,9 +233,9 @@ impl StateMachine for BarrierProtocol {
                 if emit_now && rec_len <= 3 {
                     mutate next {
                         next.agent_state = LlmEmitted
-                        next.barrier_set = Set[Int].new()
+                        next.barrier_set = set.Set[Int].new()
                         next.recorded_results = new_rec
-                        next.inbox_tool_done = Set[Int].new()
+                        next.inbox_tool_done = set.Set[Int].new()
                         next.llm_result_count = rec_len
                     }
                 } else {
@@ -243,7 +243,7 @@ impl StateMachine for BarrierProtocol {
                         next.agent_state = WaitingBarrier
                         next.barrier_set = rem_bar
                         next.recorded_results = new_rec
-                        next.inbox_tool_done = Set[Int].new()
+                        next.inbox_tool_done = set.Set[Int].new()
                         next.llm_result_count = 0
                     }
                 }
@@ -266,7 +266,7 @@ impl StateMachine for BarrierProtocol {
                 if self.inbox_barrier_timeout {
                     mutate next {
                         next.agent_state = BarrierTimedOut
-                        next.barrier_set = Set[Int].new()
+                        next.barrier_set = set.Set[Int].new()
                         next.inbox_deadline_warn = false
                         next.inbox_barrier_timeout = false
                     }
@@ -360,7 +360,7 @@ pub pure fn verify_barrier_missing_handler_fairness_fails_liveness() Bool { true
 
 pub fn main() Int {
     // Production execution: deadline_warn + partial tool completions NEVER emit LLM early!
-    let r = replay(
+    let r = ops.replay(
         init_barrier_safe(),
         [
             SendDeadlineWarn,

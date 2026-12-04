@@ -1,13 +1,14 @@
-import "std/gpu/runtime.taut"
+import std.gpu.runtime
+import std.gpu.tensor
 
 // FP32 cancellation, a non-square result and signed bias. Inputs are exact binary fractions.
 fn subnormal_reference_preserved() Bool {
-    let a = tensor2d_from_data(1,1,[1.1754942106924411e-38 as Float32])
-    let b = tensor2d_from_data(1,1,[8.5070591730234616e+37 as Float32])
-    let bias = tensor2d_from_data(1,1,[0.0 as Float32])
-    let cpu = tensor2d_matmul(a,b)
-    let auto = gpu_auto_linear_relu(a,b,bias)
-    let strict_correct = match gpu_run_linear_relu(a,b,bias,RequireGpu) {
+    let a = tensor.tensor2d_from_data(1,1,[1.1754942106924411e-38 as Float32])
+    let b = tensor.tensor2d_from_data(1,1,[8.5070591730234616e+37 as Float32])
+    let bias = tensor.tensor2d_from_data(1,1,[0.0 as Float32])
+    let cpu = tensor.tensor2d_matmul(a,b)
+    let auto = runtime.gpu_auto_linear_relu(a,b,bias)
+    let strict_correct = match runtime.gpu_run_linear_relu(a,b,bias,RequireGpu) {
         Err(_) => false
         Ok(run) => run.output.data[0] == cpu.data[0] && (match run.trace.actual_backend { CudaBackend => true _ => false })
     }
@@ -42,13 +43,13 @@ pub fn main() Int {
         biasd[i] = (((i % 9) as Float) / 8.0) as Float32
         i += 1
     }
-    let a = tensor2d_from_data(3,5,ad)
-    let b = tensor2d_from_data(5,7,bd)
-    let bias = tensor2d_from_data(3,7,biasd)
-    let product = tensor2d_matmul(a,b)
-    let cpu = tensor2d_add_relu(product,bias)
+    let a = tensor.tensor2d_from_data(3,5,ad)
+    let b = tensor.tensor2d_from_data(5,7,bd)
+    let bias = tensor.tensor2d_from_data(3,7,biasd)
+    let product = tensor.tensor2d_matmul(a,b)
+    let cpu = tensor.tensor2d_add_relu(product,bias)
     if cpu.data[0] != (0.0 as Float32) { return 1 }
-    match gpu_run_linear_relu(a,b,bias,RequireGpu) {
+    match runtime.gpu_run_linear_relu(a,b,bias,RequireGpu) {
         Err(_) => 2
         Ok(run) => {
             var ok = match run.trace.actual_backend { CudaBackend => true _ => false }

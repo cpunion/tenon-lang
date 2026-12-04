@@ -86,8 +86,8 @@ fn hash_fn_signature(f: &taut_syntax::FnDecl, out: &mut String) {
 pub fn program_signature_hash(prog: &Program) -> String {
     let mut sig_buf = String::new();
     sig_buf.push_str(&format!(
-        "prog_meta:{:?}:{:?}:{:?}\n",
-        prog.build_config, prog.file_packages, prog.test_file_ids
+        "prog_meta:{:?}:{:?}:{:?}:{:?}\n",
+        prog.build_config, prog.file_packages, prog.test_file_ids, prog.file_visibility
     ));
     for item in &prog.items {
         match item {
@@ -335,8 +335,8 @@ pub fn program_full_hash(prog: &Program) -> String {
     // Also fold the complete Debug representation of the AST & build metadata so NO field
     // (including spans, variadic flags, ABI, invariants, or future fields) can ever alias.
     let full_ast = format!(
-        "{:?}|{:?}|{:?}|{:?}",
-        prog.items, prog.build_config, prog.file_packages, prog.test_file_ids
+        "{:?}|{:?}|{:?}|{:?}|{:?}",
+        prog.items, prog.build_config, prog.file_packages, prog.test_file_ids, prog.file_visibility
     );
     acc.push('|');
     acc.push_str(&sha256_hex(full_ast.as_bytes()));

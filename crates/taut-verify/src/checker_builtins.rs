@@ -1,3 +1,14 @@
+/// Builtin surface tiers:
+/// - `Core`: minimal universal language primitives (~11 total; zero math helpers like `min`/`max`/`round`!).
+/// - `GpuKernel`: `@kernel` shader intrinsics (`gpu_*`).
+/// - `StdIntrinsic`: low-level runtime/OS/bytes/SIMD/concurrency primitives backing `std.*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinTier {
+    Core,
+    GpuKernel,
+    StdIntrinsic,
+}
+
 pub(crate) struct BuiltinSig {
     pub name: &'static str,
     pub arity: usize,
@@ -7,10 +18,42 @@ pub(crate) struct BuiltinSig {
     pub ret_type: &'static str,
 }
 
+/// Returns the strictly minimal Core language builtins available without imports.
+/// Math/utility helpers (`min`, `max`, `round`, `floor`, `ceil`, `abs`, `clamp`, `sqrt`, `sum`)
+/// live in `std.math` rather than the compiler builtin table.
+pub fn core_builtin_names() -> &'static [&'static str] {
+    &[
+        "print",
+        "len",
+        "push",
+        "panic",
+        "Ok",
+        "Err",
+        "Some",
+        "size_of",
+        "align_of",
+        "offset_of",
+        "is_finite",
+    ]
+}
+
+pub fn builtin_tier(name: &str) -> Option<BuiltinTier> {
+    if lookup_builtin(name).is_none() {
+        return None;
+    }
+    if core_builtin_names().contains(&name) {
+        Some(BuiltinTier::Core)
+    } else if name.starts_with("gpu_") {
+        Some(BuiltinTier::GpuKernel)
+    } else {
+        Some(BuiltinTier::StdIntrinsic)
+    }
+}
+
 pub(crate) const BUILTIN_SIGS: &[BuiltinSig] = &[
-    // Core builtins
+    // Minimal Core language builtins (note: `print` is variadic: 1+ args of Int/Float/Bool/Text;
+    // `min`/`max`/`round`/`abs`/`floor`/`ceil`/`clamp`/`sqrt` live strictly in `std.math`!)
     BuiltinSig { name: "print", arity: 1, is_pure: false, allocates: false, param_types: &["Any"], ret_type: "Unit" },
-    BuiltinSig { name: "print_int", arity: 1, is_pure: false, allocates: false, param_types: &["Int"], ret_type: "Int" },
     BuiltinSig { name: "len", arity: 1, is_pure: true, allocates: false, param_types: &["Any"], ret_type: "Int" },
     BuiltinSig { name: "push", arity: 2, is_pure: true, allocates: true, param_types: &["Any", "Any"], ret_type: "List[Any]" },
     BuiltinSig { name: "list_filled", arity: 2, is_pure: true, allocates: true, param_types: &["Int", "Any"], ret_type: "List[Any]" },

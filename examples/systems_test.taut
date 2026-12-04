@@ -1,12 +1,12 @@
 // Comprehensive End-to-End Systems Programming Suite (S1 + S2 + S3)
 // Verified by L0/L1, executed in Cranelift JIT AND LLVM 22 -O3 AOT with live_objects == 0!
 
-import "std/collections/bytes.taut"
-import "std/collections/store.taut"
-import "std/sync/sync.taut"
-import "std/os/net.taut"
-import "std/simd/simd.taut"
-import "std/text/text.taut"
+import std.collections.bytes
+import std.collections.store as kvstore
+import std.sync.sync
+import std.os.net
+import std.simd.simd
+import std.text.text
 
 pub const MAGIC_HEADER UInt32 = 0xDEADBEEF
 pub const FLAG_BITS    UInt8  = 0b1010_0101
@@ -104,11 +104,11 @@ fn test_defer_order(early Bool) Int {
 fn test_defer_early_via_atomic() Int {
     let a = atomic_new(0)
     let _ = {
-        defer { atomic_store(a, atomic_load(a, ORDER_SEQ_CST) * 10 + 1, ORDER_SEQ_CST) }
-        defer { atomic_store(a, atomic_load(a, ORDER_SEQ_CST) * 10 + 2, ORDER_SEQ_CST) }
+        defer { atomic_store(a, atomic_load(a, sync.ORDER_SEQ_CST) * 10 + 1, sync.ORDER_SEQ_CST) }
+        defer { atomic_store(a, atomic_load(a, sync.ORDER_SEQ_CST) * 10 + 2, sync.ORDER_SEQ_CST) }
         42
     }
-    atomic_load(a, ORDER_SEQ_CST)
+    atomic_load(a, sync.ORDER_SEQ_CST)
 }
 
 pub fn main() Int {
@@ -169,7 +169,7 @@ pub fn main() Int {
     assert arr_sum == 100
 
     // 4. S1: Compact 1-byte `Bytes` + zero-copy `BytesSlice` + endian I/O
-    var buf = bytes_zeroed(16)
+    var buf = bytes.bytes_zeroed(16)
     buf.write_u16_be(0, 0x1234)
     buf.write_u32_le(2, 0x04030201)
     buf.write_u64_be(6, 0x0102030405060708)
@@ -190,7 +190,7 @@ pub fn main() Int {
     assert hello_bytes.to_text() == "hello"
 
     // 5. S1: Generational `Store[T]` + `Handle`
-    var store = store_new[Int]()
+    var store = kvstore.store_new[Int]()
     let h1 = store.insert(100)
     let h2 = store.insert(200)
     assert store.len() == 2
@@ -315,14 +315,14 @@ pub fn main() Int {
     let shared_mu = mutex_new(0)
     let ch Channel[Int] = chan_new()
 
-    var workers List[Thread] = []
+    var workers List[sync.Thread] = []
     var tid = 0
     while tid < 4 {
         let my_id = tid
-        let t = thread_start(|| {
+        let t = sync.thread_start(|| {
             var k = 0
             while k < 250 {
-                counter.fetch_add(1, ORDER_SEQ_CST)
+                counter.fetch_add(1, sync.ORDER_SEQ_CST)
                 k += 1
             }
             shared_mu.lock()
@@ -350,25 +350,25 @@ pub fn main() Int {
             None => { draining = false }
         }
     }
-    assert counter.load(ORDER_SEQ_CST) == 1000
+    assert counter.load(sync.ORDER_SEQ_CST) == 1000
     assert shared_mu.get() == 10
     assert join_sum == 10
     assert ch_sum == 100
-    assert hw_concurrency() >= 1
+    assert sync.hw_concurrency() >= 1
 
     // 12. S3: Real TCP loopback client/server across OS threads!
-    let listener = match tcp_listen("127.0.0.1:0") {
+    let listener = match net.tcp_listen("127.0.0.1:0") {
         Ok(l) => l
         Err(_) => {
             assert false
-            TcpListener.invalid()
+            net.TcpListener.invalid()
         }
     }
     let port = listener.local_port()
     assert port > 0
-    let addr = f"127.0.0.1:{int_to_text(port)}"
+    let addr = f"127.0.0.1:{text.int_to_text(port)}"
 
-    let srv_thread = thread_start(|| {
+    let srv_thread = sync.thread_start(|| {
         match listener.accept() {
             Ok(conn) => {
                 let req = conn.read(64)
@@ -380,11 +380,11 @@ pub fn main() Int {
         }
     })
 
-    let client = match tcp_connect(addr) {
+    let client = match net.tcp_connect(addr) {
         Ok(c) => c
         Err(_) => {
             assert false
-            TcpStream.invalid()
+            net.TcpStream.invalid()
         }
     }
     let payload = text_to_bytes("PING_TAUT!")

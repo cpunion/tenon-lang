@@ -3,8 +3,8 @@
 // Strictly rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), codepoints > U+10FFFF,
 // truncated multi-byte sequences, and stray continuation bytes.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
+import std.core.types
+import std.core.ops
 
 @inline
 pure fn is_utf8_cont(b Int) Bool {
@@ -115,7 +115,7 @@ pub pure fn utf8_is_char_boundary(s Text, idx Int) Bool {
 }
 
 /// Counts Unicode scalar values in `s`, returning `None` if `s` contains invalid UTF-8.
-pub pure fn utf8_char_count(s Text) Option[NonNegative] {
+pub pure fn utf8_char_count(s Text) Option[types.NonNegative] {
     let n = len(s)
     var i = 0
     var count = 0
@@ -128,7 +128,7 @@ pub pure fn utf8_char_count(s Text) Option[NonNegative] {
             None => { return None }
         }
     }
-    Some(clamp_non_neg(count))
+    Some(types.clamp_non_neg(count))
 }
 
 /// Decodes `s` into all Unicode scalar values (`Int` codepoints), or returns `Err` on invalid UTF-8.
@@ -204,7 +204,7 @@ pub pure fn utf8_from_chars(cps List[Int]) Result[Text, Text] {
 }
 
 /// Slices `s` by Unicode codepoint indices `[start_cp, end_cp)`, never splitting a multi-byte character.
-pub pure fn utf8_slice_chars(s Text, start_cp NonNegative, end_cp NonNegative) Text {
+pub pure fn utf8_slice_chars(s Text, start_cp types.NonNegative, end_cp types.NonNegative) Text {
     if start_cp >= end_cp {
         return ""
     }
@@ -589,7 +589,7 @@ pub pure fn utf8_graphemes(s Text) Result[List[Text], Text] {
 }
 
 /// Counts UAX #29 extended grapheme clusters in `s`, returning `None` on invalid UTF-8.
-pub pure fn utf8_grapheme_count(s Text) Option[NonNegative] {
+pub pure fn utf8_grapheme_count(s Text) Option[types.NonNegative] {
     if !is_valid_utf8(s) {
         return None
     }
@@ -605,5 +605,5 @@ pub pure fn utf8_grapheme_count(s Text) Option[NonNegative] {
             None => { return None }
         }
     }
-    Some(clamp_non_neg(count))
+    Some(types.clamp_non_neg(count))
 }

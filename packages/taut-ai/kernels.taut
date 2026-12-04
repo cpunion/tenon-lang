@@ -1,15 +1,15 @@
 // packages/taut-ai/kernels.taut — Formally Verified AI Operators & Polyglot Python/DLPack Exports
 // Standalone ecosystem package (extractable to independent Git repo per ADR-0008).
 
-import "std/core/types.taut"
-import "std/math/math.taut"
+import std.core.types
+import std.math
 
 /// Comptime-configurable GEMM tile block width (specializes inner tiling with zero runtime branch).
 pub const AI_TILE_K Int = comptime { 4 }
 
 /// Deterministic pure-Taut `exp(x)` (range reduction + 12-term Taylor, portable across CPU/Wasm).
 pub pure fn exp_float(x Float) Float {
-    var clamped = clamp(x, -40.0, 40.0)
+    var clamped = math.clamp(x, -40.0, 40.0)
     // Scale by 2^-4 so |u| <= 2.5, compute Taylor series, then square 4 times
     let u = clamped * 0.0625
     var term = 1.0
@@ -27,7 +27,7 @@ pub pure fn exp_float(x Float) Float {
 }
 
 /// Deterministic integer-exponent power `base^n` for optimizer bias correction (`beta^step`).
-pub pure fn pow_int_float(base Float, n NonNegative) Float {
+pub pure fn pow_int_float(base Float, n types.NonNegative) Float {
     var acc = 1.0
     var b = base
     var e = n
@@ -61,9 +61,9 @@ pub pure fn ai_dot(a List[Float], b List[Float]) Float
 pub pure fn verified_matmul(
     a List[Float],
     b List[Float],
-    m Positive,
-    k Positive,
-    n Positive
+    m types.Positive,
+    k types.Positive,
+    n types.Positive
 ) List[Float]
     requires len(a) == m * k && len(b) == k * n
     ensures len(result) == m * n
@@ -111,7 +111,7 @@ pub pure fn ai_rmsnorm(x List[Float], weight List[Float], eps Float) List[Float]
         i += 1
     }
     let mean_sq = sq_sum / int_to_float(n)
-    let inv_rms = 1.0 / sqrt(clamp_non_neg(mean_sq + eps))
+    let inv_rms = 1.0 / math.sqrt(types.clamp_non_neg(mean_sq + eps))
     var out List[Float] = []
     var j = 0
     while j < n
@@ -186,7 +186,7 @@ pub pure fn verified_layernorm(
         var_sum = var_sum + d * d
         j += 1
     }
-    let inv_std = 1.0 / sqrt(clamp_non_neg(var_sum / nf + eps))
+    let inv_std = 1.0 / math.sqrt(types.clamp_non_neg(var_sum / nf + eps))
     var out List[Float] = []
     var k = 0
     while k < n
@@ -224,7 +224,7 @@ pub record AdamWState {
     param List[Float]
     m     List[Float]
     v     List[Float]
-    step  Positive
+    step  types.Positive
 }
 
 pub pure fn verified_adamw_step(
@@ -256,7 +256,7 @@ pub pure fn verified_adamw_step(
         let m_hat = m_i / bc1
         let v_hat = v_i / bc2
         let p_decayed = st.param[i] * (1.0 - lr * weight_decay)
-        np[i] = p_decayed - lr * m_hat / (sqrt(clamp_non_neg(v_hat)) + eps)
+        np[i] = p_decayed - lr * m_hat / (math.sqrt(types.clamp_non_neg(v_hat)) + eps)
         nm[i] = m_i
         nv[i] = v_i
         i += 1
@@ -284,9 +284,9 @@ pub pure fn ai_q8_dot(a List[Int], b List[Int], scale_a Float, scale_b Float) Fl
 pub pure fn ai_q8_matmul(
     a List[Int],
     b List[Int],
-    m Positive,
-    k Positive,
-    n Positive,
+    m types.Positive,
+    k types.Positive,
+    n types.Positive,
     scale_a Float,
     scale_b Float
 ) List[Float]

@@ -9,8 +9,8 @@
 //     into ONE single Metal command buffer with ZERO intermediate CPU synchronization!
 //   - Strided/offset GEMM & SoftMax directly over preallocated `@linear` KV-Cache VRAM buffers!
 
-import "std/core/types.taut"
-import "std/gpu/metal/gpu.taut"
+import std.core.types
+import std.gpu.metal.gpu
 
 @c_src("mps_shim.m")
 @link(framework = "MetalPerformanceShaders")

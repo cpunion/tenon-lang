@@ -14,8 +14,8 @@
 //      shasum -a 256 /tmp/s3.ll /tmp/s4.ll          -> BIT-EXACT IDENTICAL!
 //      shasum -a 256 /tmp/taut_s3 /tmp/taut_s4    -> BIT-EXACT IDENTICAL!
 
-import "std/os/io.taut"
-import "std/text/text.taut"
+import std.os.io
+import std.text.text
 
 // =========================================================================
 // 1. Lexer
@@ -347,8 +347,13 @@ fn parse_primary(
         return res
     }
     if k == 1 {
-        let nm = pt(tt, pos)
+        var nm = pt(tt, pos)
         pos += 1
+        if pk(tk, pos) == 35 && pk(tk, pos + 1) == 1 && pk(tk, pos + 2) == 20 {
+            pos += 1
+            nm = pt(tt, pos)
+            pos += 1
+        }
         var node = 0
         if pk(tk, pos) == 20 {
             pos += 1
@@ -847,18 +852,18 @@ fn emit_expr_ir(
 ) Text {
     let k = ek[id]
     if k == 1 {
-        return int_to_text(ei[id])
+        return text.int_to_text(ei[id])
     }
     if k == 2 {
         let sid = len(str_lits)
         str_lits = push(str_lits, es[id])
-        let dst = "%t" ++ int_to_text(rseq)
+        let dst = "%t" ++ text.int_to_text(rseq)
         rseq += 1
-        let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 @s3_str_from_cstr(ptr @.str." ++ int_to_text(sid) ++ ", i64 " ++ int_to_text(len(es[id])) ++ ")\n")
+        let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 @s3_str_from_cstr(ptr @.str." ++ text.int_to_text(sid) ++ ", i64 " ++ text.int_to_text(len(es[id])) ++ ")\n")
         return dst
     }
     if k == 9 {
-        let dst = "%t" ++ int_to_text(rseq)
+        let dst = "%t" ++ text.int_to_text(rseq)
         rseq += 1
         let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 @s3_list_new()\n")
         return dst
@@ -866,40 +871,40 @@ fn emit_expr_ir(
     if k == 10 {
         let fstart = ea[id]
         let fcnt = eb[id]
-        let obj = "%t" ++ int_to_text(rseq)
+        let obj = "%t" ++ text.int_to_text(rseq)
         rseq += 1
-        let _ = buf_push_str(ir_buf, "  " ++ obj ++ " = call i64 @s3_rec_alloc(i64 " ++ int_to_text(fcnt) ++ ")\n")
+        let _ = buf_push_str(ir_buf, "  " ++ obj ++ " = call i64 @s3_rec_alloc(i64 " ++ text.int_to_text(fcnt) ++ ")\n")
         var fi = 0
         while fi < fcnt {
             let fv = emit_expr_ir(call_args[fstart + fi], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-            let tmp = "%t" ++ int_to_text(rseq)
+            let tmp = "%t" ++ text.int_to_text(rseq)
             rseq += 1
-            let _ = buf_push_str(ir_buf, "  " ++ tmp ++ " = call i64 @s3_rec_set(i64 " ++ obj ++ ", i64 " ++ int_to_text(fi) ++ ", i64 " ++ fv ++ ")\n")
+            let _ = buf_push_str(ir_buf, "  " ++ tmp ++ " = call i64 @s3_rec_set(i64 " ++ obj ++ ", i64 " ++ text.int_to_text(fi) ++ ", i64 " ++ fv ++ ")\n")
             fi += 1
         }
         return obj
     }
     if k == 11 {
         let rv = emit_expr_ir(ea[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-        let dst = "%t" ++ int_to_text(rseq)
+        let dst = "%t" ++ text.int_to_text(rseq)
         rseq += 1
-        let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 @s3_rec_get(i64 " ++ rv ++ ", i64 " ++ int_to_text(ei[id]) ++ ")\n")
+        let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 @s3_rec_get(i64 " ++ rv ++ ", i64 " ++ text.int_to_text(ei[id]) ++ ")\n")
         return dst
     }
     if k == 3 {
-        let dst = "%t" ++ int_to_text(rseq)
+        let dst = "%t" ++ text.int_to_text(rseq)
         rseq += 1
         let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = load i64, ptr %var_" ++ es[id] ++ ", align 8\n")
         return dst
     }
     if k == 5 {
         let iv = emit_expr_ir(ea[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-        let dst = "%t" ++ int_to_text(rseq)
+        let dst = "%t" ++ text.int_to_text(rseq)
         rseq += 1
         if es[id] == "-" {
             let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = sub i64 0, " ++ iv ++ "\n")
         } else {
-            let c1 = "%t" ++ int_to_text(rseq)
+            let c1 = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ c1 ++ " = icmp eq i64 " ++ iv ++ ", 0\n")
             let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = zext i1 " ++ c1 ++ " to i64\n")
@@ -909,27 +914,27 @@ fn emit_expr_ir(
     if k == 7 {
         let av = emit_expr_ir(ea[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
         let iv = emit_expr_ir(eb[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-        let dst = "%t" ++ int_to_text(rseq)
+        let dst = "%t" ++ text.int_to_text(rseq)
         rseq += 1
         let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 @s3_list_get(i64 " ++ av ++ ", i64 " ++ iv ++ ")\n")
         return dst
     }
     if k == 8 {
-        let l_t = "ife_t_" ++ int_to_text(lseq)
-        let l_e = "ife_e_" ++ int_to_text(lseq)
-        let l_m = "ife_m_" ++ int_to_text(lseq)
-        let res_slot = "%ife_r_" ++ int_to_text(lseq)
+        let l_t = "ife_t_" ++ text.int_to_text(lseq)
+        let l_e = "ife_e_" ++ text.int_to_text(lseq)
+        let l_m = "ife_m_" ++ text.int_to_text(lseq)
+        let res_slot = "%ife_r_" ++ text.int_to_text(lseq)
         lseq += 1
         let _ = buf_push_str(ir_buf, "  " ++ res_slot ++ " = alloca i64, align 8\n")
         let cv = emit_expr_ir(ea[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-        let c1 = "%t" ++ int_to_text(rseq)
+        let c1 = "%t" ++ text.int_to_text(rseq)
         rseq += 1
         let _ = buf_push_str(ir_buf, "  " ++ c1 ++ " = icmp ne i64 " ++ cv ++ ", 0\n  br i1 " ++ c1 ++ ", label %" ++ l_t ++ ", label %" ++ l_e ++ "\n" ++ l_t ++ ":\n")
         let tv = emit_expr_ir(eb[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
         let _ = buf_push_str(ir_buf, "  store i64 " ++ tv ++ ", ptr " ++ res_slot ++ ", align 8\n  br label %" ++ l_m ++ "\n" ++ l_e ++ ":\n")
         let ev = emit_expr_ir(ec[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
         let _ = buf_push_str(ir_buf, "  store i64 " ++ ev ++ ", ptr " ++ res_slot ++ ", align 8\n  br label %" ++ l_m ++ "\n" ++ l_m ++ ":\n")
-        let dst = "%t" ++ int_to_text(rseq)
+        let dst = "%t" ++ text.int_to_text(rseq)
         rseq += 1
         let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = load i64, ptr " ++ res_slot ++ ", align 8\n")
         return dst
@@ -937,13 +942,13 @@ fn emit_expr_ir(
     if k == 4 {
         let op = es[id]
         if op == "&&" || op == "||" {
-            let l_rhs = "sc_rhs_" ++ int_to_text(lseq)
-            let l_end = "sc_end_" ++ int_to_text(lseq)
-            let slot = "%sc_s_" ++ int_to_text(lseq)
+            let l_rhs = "sc_rhs_" ++ text.int_to_text(lseq)
+            let l_end = "sc_end_" ++ text.int_to_text(lseq)
+            let slot = "%sc_s_" ++ text.int_to_text(lseq)
             lseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ slot ++ " = alloca i64, align 8\n")
             let lv = emit_expr_ir(ea[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-            let c1 = "%t" ++ int_to_text(rseq)
+            let c1 = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ c1 ++ " = icmp ne i64 " ++ lv ++ ", 0\n")
             if op == "&&" {
@@ -953,19 +958,19 @@ fn emit_expr_ir(
             }
             let _ = buf_push_str(ir_buf, l_rhs ++ ":\n")
             let rv = emit_expr_ir(eb[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-            let c2 = "%t" ++ int_to_text(rseq)
+            let c2 = "%t" ++ text.int_to_text(rseq)
             rseq += 1
-            let z2 = "%t" ++ int_to_text(rseq)
+            let z2 = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ c2 ++ " = icmp ne i64 " ++ rv ++ ", 0\n  " ++ z2 ++ " = zext i1 " ++ c2 ++ " to i64\n  store i64 " ++ z2 ++ ", ptr " ++ slot ++ ", align 8\n  br label %" ++ l_end ++ "\n" ++ l_end ++ ":\n")
-            let dst = "%t" ++ int_to_text(rseq)
+            let dst = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = load i64, ptr " ++ slot ++ ", align 8\n")
             return dst
         }
         let lv = emit_expr_ir(ea[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
         let rv = emit_expr_ir(eb[id], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-        let dst = "%t" ++ int_to_text(rseq)
+        let dst = "%t" ++ text.int_to_text(rseq)
         rseq += 1
         if op == "++" {
             let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 @s3_str_concat(i64 " ++ lv ++ ", i64 " ++ rv ++ ")\n")
@@ -988,13 +993,13 @@ fn emit_expr_ir(
                 if op == "==" {
                     let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 @s3_str_eq(i64 " ++ lv ++ ", i64 " ++ rv ++ ")\n")
                 } else {
-                    let eqr = "%t" ++ int_to_text(rseq)
+                    let eqr = "%t" ++ text.int_to_text(rseq)
                     rseq += 1
                     let _ = buf_push_str(ir_buf, "  " ++ eqr ++ " = call i64 @s3_str_eq(i64 " ++ lv ++ ", i64 " ++ rv ++ ")\n  " ++ dst ++ " = xor i64 " ++ eqr ++ ", 1\n")
                 }
             } else {
                 let pred = if op == "==" { "eq" } else { "ne" }
-                let cmp = "%t" ++ int_to_text(rseq)
+                let cmp = "%t" ++ text.int_to_text(rseq)
                 rseq += 1
                 let _ = buf_push_str(ir_buf, "  " ++ cmp ++ " = icmp " ++ pred ++ " i64 " ++ lv ++ ", " ++ rv ++ "\n  " ++ dst ++ " = zext i1 " ++ cmp ++ " to i64\n")
             }
@@ -1003,7 +1008,7 @@ fn emit_expr_ir(
             if op == "<" { pred = "slt" }
             else if op == "<=" { pred = "sle" }
             else if op == ">" { pred = "sgt" }
-            let cmp = "%t" ++ int_to_text(rseq)
+            let cmp = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ cmp ++ " = icmp " ++ pred ++ " i64 " ++ lv ++ ", " ++ rv ++ "\n  " ++ dst ++ " = zext i1 " ++ cmp ++ " to i64\n")
         }
@@ -1043,7 +1048,7 @@ fn emit_expr_ir(
             }
             ai += 1
         }
-        let dst = "%t" ++ int_to_text(rseq)
+        let dst = "%t" ++ text.int_to_text(rseq)
         rseq += 1
         let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 " ++ target_sym ++ "(" ++ buf_finish(ab) ++ ")\n")
         return dst
@@ -1084,9 +1089,9 @@ fn emit_stmt_list_ir(
         } else if k == 3 {
             let iv = emit_expr_ir(sa[cur], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
             let vv = emit_expr_ir(sb[cur], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-            let lv = "%t" ++ int_to_text(rseq)
+            let lv = "%t" ++ text.int_to_text(rseq)
             rseq += 1
-            let nv = "%t" ++ int_to_text(rseq)
+            let nv = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ lv ++ " = load i64, ptr %var_" ++ ss[cur] ++ ", align 8\n  " ++ nv ++ " = call i64 @s3_list_set(i64 " ++ lv ++ ", i64 " ++ iv ++ ", i64 " ++ vv ++ ")\n")
         } else if k == 6 {
@@ -1103,29 +1108,29 @@ fn emit_stmt_list_ir(
             term = true
         } else if k == 10 {
             let cv = emit_expr_ir(sa[cur], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-            let av = "%t" ++ int_to_text(rseq)
+            let av = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ av ++ " = call i64 @s3_assert(i64 " ++ cv ++ ")\n")
         } else if k == 5 {
-            let l_c = "wc_" ++ int_to_text(lseq)
-            let l_b = "wb_" ++ int_to_text(lseq)
-            let l_e = "we_" ++ int_to_text(lseq)
+            let l_c = "wc_" ++ text.int_to_text(lseq)
+            let l_b = "wb_" ++ text.int_to_text(lseq)
+            let l_e = "we_" ++ text.int_to_text(lseq)
             lseq += 1
             let _ = buf_push_str(ir_buf, "  br label %" ++ l_c ++ "\n" ++ l_c ++ ":\n")
             let cv = emit_expr_ir(sa[cur], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-            let c1 = "%t" ++ int_to_text(rseq)
+            let c1 = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ c1 ++ " = icmp ne i64 " ++ cv ++ ", 0\n  br i1 " ++ c1 ++ ", label %" ++ l_b ++ ", label %" ++ l_e ++ "\n" ++ l_b ++ ":\n")
             let bt = emit_stmt_list_ir(sb[cur], alloca_buf, ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits, l_e, l_c)
             if !bt { let _ = buf_push_str(ir_buf, "  br label %" ++ l_c ++ "\n") }
             let _ = buf_push_str(ir_buf, l_e ++ ":\n")
         } else if k == 4 {
-            let l_t = "ift_" ++ int_to_text(lseq)
-            let l_e = "ife_" ++ int_to_text(lseq)
-            let l_m = "ifm_" ++ int_to_text(lseq)
+            let l_t = "ift_" ++ text.int_to_text(lseq)
+            let l_e = "ife_" ++ text.int_to_text(lseq)
+            let l_m = "ifm_" ++ text.int_to_text(lseq)
             lseq += 1
             let cv = emit_expr_ir(sa[cur], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
-            let c1 = "%t" ++ int_to_text(rseq)
+            let c1 = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ c1 ++ " = icmp ne i64 " ++ cv ++ ", 0\n  br i1 " ++ c1 ++ ", label %" ++ l_t ++ ", label %" ++ l_e ++ "\n" ++ l_t ++ ":\n")
             let tt_b = emit_stmt_list_ir(sb[cur], alloca_buf, ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits, brk_lbl, cont_lbl)
@@ -1193,7 +1198,27 @@ pub fn compile_taut_file(src Text) Text {
     while pk(tk, pos) != 0 {
         if pk(tk, pos) == 15 {
             pos += 1
-            if pk(tk, pos) == 3 { pos += 1 }
+            if pk(tk, pos) == 3 {
+                pos += 1
+            } else if pk(tk, pos) == 1 {
+                pos += 1
+                while pk(tk, pos) == 35 {
+                    pos += 1
+                    if pk(tk, pos) == 30 {
+                        pos += 1
+                    } else if pk(tk, pos) == 22 {
+                        pos += 1
+                        while pk(tk, pos) != 23 && pk(tk, pos) != 0 { pos += 1 }
+                        if pk(tk, pos) == 23 { pos += 1 }
+                    } else if pk(tk, pos) == 1 {
+                        pos += 1
+                    }
+                }
+                if pk(tk, pos) == 1 && pt(tt, pos) == "as" {
+                    pos += 1
+                    if pk(tk, pos) == 1 { pos += 1 }
+                }
+            }
         } else if pk(tk, pos) == 11 || pk(tk, pos) == 12 {
             pos += 1
         } else if pk(tk, pos) == 51 {
@@ -1415,7 +1440,7 @@ pub fn compile_taut_file(src Text) Text {
     var si = 0
     while si < len(str_lits) {
         let s = str_lits[si]
-        let _ = buf_push_str(hdr, "@.str." ++ int_to_text(si) ++ " = private unnamed_addr constant [" ++ int_to_text(len(s) + 1) ++ " x i8] c\"")
+        let _ = buf_push_str(hdr, "@.str." ++ text.int_to_text(si) ++ " = private unnamed_addr constant [" ++ text.int_to_text(len(s) + 1) ++ " x i8] c\"")
         let _ = push_llvm_escaped_str(hdr, s)
         let _ = buf_push_str(hdr, "\"\n")
         si += 1
@@ -1425,7 +1450,7 @@ pub fn compile_taut_file(src Text) Text {
     return buf_finish(hdr)
 }
 
-// Multi-file `import "..."` preprocessor directly in the 0%-Rust Stage-3 self-hosted compiler!
+// Multi-file dotted `import mod.sub` preprocessor directly in the 0%-Rust Stage-3 self-hosted compiler!
 pure fn dirname_of(path Text) Text {
     var i = len(path) - 1
     while i >= 0 {
@@ -1435,6 +1460,23 @@ pure fn dirname_of(path Text) Text {
         i -= 1
     }
     return ""
+}
+
+fn dotted_to_rel_taut(mod_path Text) Text {
+    let b = buf_new()
+    let n = len(mod_path)
+    var i = 0
+    while i < n {
+        let ch = byte_at(mod_path, i)
+        if ch == 46 {
+            let _ = buf_push_byte(b, 47)
+        } else {
+            let _ = buf_push_byte(b, ch)
+        }
+        i += 1
+    }
+    let _ = buf_push_str(b, ".taut")
+    return buf_finish(b)
 }
 
 fn preprocess_imports_rec(src Text, base_dir Text, inout seen List[Text], depth Int) Text {
@@ -1449,30 +1491,39 @@ fn preprocess_imports_rec(src Text, base_dir Text, inout seen List[Text], depth 
         }
         let line = str_slice(src, pos, end)
         var matched_imp = 0
-        if len(line) > 9 && str_slice(line, 0, 8) == "import \"" {
-            var q = 8
-            while q < len(line) && byte_at(line, q) != 34 {
+        if len(line) > 7 && str_slice(line, 0, 7) == "import " {
+            var q = 7
+            while q < len(line) && byte_at(line, q) != 32 && byte_at(line, q) != 123 && byte_at(line, q) != 42 {
                 q += 1
             }
-            if q > 8 && q < len(line) {
-                let rel = str_slice(line, 8, q)
-                let full = if len(rel) > 0 && byte_at(rel, 0) == 47 { rel } else { base_dir ++ rel }
-                var already = 0
-                var si = 0
-                while si < len(seen) {
-                    if seen[si] == full { already = 1 }
-                    si += 1
+            if q > 7 {
+                let raw_mod = str_slice(line, 7, q)
+                let mod_clean = if len(raw_mod) > 1 && byte_at(raw_mod, len(raw_mod) - 1) == 46 {
+                    str_slice(raw_mod, 0, len(raw_mod) - 1)
+                } else {
+                    raw_mod
                 }
-                if already == 0 {
-                    seen = push(seen, full)
-                    let isrc = sys_read_file(full)
-                    if len(isrc) > 0 {
-                        let expanded = preprocess_imports_rec(isrc, dirname_of(full), seen, depth + 1)
-                        let _ = buf_push_str(out, expanded)
-                        let _ = buf_push_str(out, "\n")
+                if len(mod_clean) >= 4 && str_slice(mod_clean, 0, 4) == "std." {
+                    matched_imp = 1
+                } else {
+                    let full = base_dir ++ dotted_to_rel_taut(mod_clean)
+                    var already = 0
+                    var si = 0
+                    while si < len(seen) {
+                        if seen[si] == full { already = 1 }
+                        si += 1
                     }
+                    if already == 0 {
+                        seen = push(seen, full)
+                        let isrc = sys_read_file(full)
+                        if len(isrc) > 0 {
+                            let expanded = preprocess_imports_rec(isrc, dirname_of(full), seen, depth + 1)
+                            let _ = buf_push_str(out, expanded)
+                            let _ = buf_push_str(out, "\n")
+                        }
+                    }
+                    matched_imp = 1
                 }
-                matched_imp = 1
             }
         }
         if matched_imp == 0 {
@@ -1490,12 +1541,12 @@ pub fn main() Int {
     if len(in_path) == 0 {
         let sample = "pub pure fn safe_div(a Int, b Int where self >= 1) Int { return a / b }\npub fn main() Int { let _ = println(\"Hello from Stage-3 Pure-Taut Bootstrap!\"); return safe_div(84, 2) - 42 }\n"
         let ll = compile_taut_file(sample)
-        let _ = println("Taut Stage-3 Self-Hosting Compiler OK (emitted " ++ int_to_text(len(ll)) ++ " B LLVM IR)")
+        let _ = io.println("Taut Stage-3 Self-Hosting Compiler OK (emitted " ++ text.int_to_text(len(ll)) ++ " B LLVM IR)")
         return 0
     }
     let raw_src = sys_read_file(in_path)
     if len(raw_src) == 0 {
-        let _ = println("ERROR: could not read " ++ in_path)
+        let _ = io.println("ERROR: could not read " ++ in_path)
         return 1
     }
     var seen List[Text] = []
@@ -1503,12 +1554,12 @@ pub fn main() Int {
     let src = preprocess_imports_rec(raw_src, dirname_of(in_path), seen, 0)
     let ll = compile_taut_file(src)
     if len(ll) >= 4 && str_slice(ll, 0, 4) == "ERR:" {
-        let _ = println("VERIFY FAIL: " ++ ll)
+        let _ = io.println("VERIFY FAIL: " ++ ll)
         return 2
     }
     if len(out_path) > 0 {
         let _ = sys_write_file(out_path, ll)
     }
-    let _ = println("Stage-3 Pure-Taut Compiler: verified & emitted " ++ int_to_text(len(ll)) ++ " B LLVM IR -> " ++ out_path)
+    let _ = io.println("Stage-3 Pure-Taut Compiler: verified & emitted " ++ text.int_to_text(len(ll)) ++ " B LLVM IR -> " ++ out_path)
     return 0
 }

@@ -7,8 +7,8 @@
 // All GPU shaders are compiled directly from Pure-Taut `@kernel`s in `std/ai/kernels.taut`
 // via `gpu_embedded_msl()` (Metal) or `gpu_embedded_cuda()` (CUDA).
 
-import "std/core/types.taut"
-import "std/ai/kernels.taut"
+import std.core.types
+import std.ai.kernels
 
 @c_src(os = "macos", path = "../gpu/metal/metal_hal.m")
 @link(os = "macos", framework = "Metal")

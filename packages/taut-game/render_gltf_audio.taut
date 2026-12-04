@@ -2,8 +2,8 @@
 // Combines compile-time GPU std140 UBO layout proofs (`comptime_assert`), acyclic Render Graph
 // validation, glTF 2.0 scene JSON loading, and `@no_heap_alloc` stereo audio sample mixing.
 
-import "std/core/types.taut"
-import "std/encoding/json.taut"
+import std.core.types
+import std.encoding.json
 
 /// `@repr(C)` std140 PBR Metallic-Roughness Material Uniform Block (exact 32 bytes).
 @repr(C)
@@ -88,34 +88,34 @@ pub pure fn validate_render_graph(passes List[RenderGraphNode]) Result[Int, Text
 
 pub record GltfSummary {
     version        Text
-    mesh_count     NonNegative
-    node_count     NonNegative
-    accessor_count NonNegative
+    mesh_count     types.NonNegative
+    node_count     types.NonNegative
+    accessor_count types.NonNegative
 }
 
 /// Parses a glTF 2.0 JSON asset header & structural scene inventory.
 pub pure fn parse_gltf_summary(src Text) Result[GltfSummary, Text] {
-    let root = match JsonValue.parse(src) {
+    let root = match json.JsonValue.parse(src) {
         Ok(v) => v
         Err(e) => { return Err("gltf JSON parse error: " ++ e.message) }
     }
-    let version = match json_get(root, "asset") {
-        Some(asset_obj) => match json_get_str(asset_obj, "version") {
+    let version = match json.json_get(root, "asset") {
+        Some(asset_obj) => match json.json_get_str(asset_obj, "version") {
             Some(v) => v
             None => { return Err("gltf missing asset.version") }
         }
         None => { return Err("gltf missing asset object") }
     }
-    let meshes = match json_get(root, "meshes") {
-        Some(JArr(xs)) => clamp_non_neg(len(xs))
+    let meshes = match json.json_get(root, "meshes") {
+        Some(JArr(xs)) => types.clamp_non_neg(len(xs))
         _ => 0
     }
-    let nodes = match json_get(root, "nodes") {
-        Some(JArr(xs)) => clamp_non_neg(len(xs))
+    let nodes = match json.json_get(root, "nodes") {
+        Some(JArr(xs)) => types.clamp_non_neg(len(xs))
         _ => 0
     }
-    let accessors = match json_get(root, "accessors") {
-        Some(JArr(xs)) => clamp_non_neg(len(xs))
+    let accessors = match json.json_get(root, "accessors") {
+        Some(JArr(xs)) => types.clamp_non_neg(len(xs))
         _ => 0
     }
     Ok(GltfSummary {

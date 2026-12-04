@@ -46,17 +46,17 @@ pub fn main() Int {
         let pp_ms = ai.now_ms() - t0
 
         let t1 = ai.now_ms()
-        var ids_s = int_to_text(tok)
+        var ids_s = text.int_to_text(tok)
         var s = 1
         while s < 32 {
             tok = model.step(tok, 512 + s - 1)
-            ids_s = ids_s ++ "," ++ int_to_text(tok)
+            ids_s = ids_s ++ "," ++ text.int_to_text(tok)
             s += 1
         }
         let tg_ms = ai.now_ms() - t1
         let pp_tps = if pp_ms > 0.0 { 512.0 * 1000.0 / pp_ms } else { 0.0 }
         let tg_tps = if tg_ms > 0.0 { 31.0 * 1000.0 / tg_ms } else { 0.0 }
-        println("trial=" ++ int_to_text(r)
+        io.println("trial=" ++ text.int_to_text(r)
             ++ " pp512_tps=" ++ float_to_text(pp_tps)
             ++ " tg32_tps=" ++ float_to_text(tg_tps)
             ++ " ids=" ++ ids_s)

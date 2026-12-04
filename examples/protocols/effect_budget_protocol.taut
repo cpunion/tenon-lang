@@ -16,10 +16,10 @@
 //       2. `allow_duplicate_settle = true` -> `ledger_sum_exact` (crash-redelivery double-charge!)
 //       3. Downgrading `SF(FlushMarkSettled)` to `WF(FlushMarkSettled)` -> crash-loop liveness lasso!
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/map.taut"
-import "std/collections/set.taut"
+import std.core.types
+import std.core.ops
+import std.collections.map
+import std.collections.set
 
 const INITIAL_BALANCE Int = 100
 const RESERVE_AMOUNT Int = 20
@@ -140,23 +140,23 @@ pub record EffectBudget {
     ghost ever_settled Bool
     rsv_hold Int
     available Int
-    outbox Set[Int]
-    settled_unmarked Set[Int]
-    ledger Set[Int]
+    outbox set.Set[Int]
+    settled_unmarked set.Set[Int]
+    ledger set.Set[Int]
     ledger_sum Int
-    worker_pc Map[Int, Int]
-    worker_attempt Map[Int, Int]
-    business_winners Set[Int]
+    worker_pc map.Map[Int, Int]
+    worker_attempt map.Map[Int, Int]
+    business_winners set.Set[Int]
     where self.active_attempt >= 0 && self.active_attempt <= 2
     where self.attempt_seq >= 0 && self.attempt_seq <= 2
     where self.rsv_hold == 0 || self.rsv_hold == 20
 }
 
 pub pure fn make_effect_budget(allow_reopen Bool, allow_dup Bool) EffectBudget {
-    var wpc = Map[Int, Int].new()
+    var wpc = map.Map[Int, Int].new()
     wpc.set(1, PC_IDLE)
     wpc.set(2, PC_IDLE)
-    var watt = Map[Int, Int].new()
+    var watt = map.Map[Int, Int].new()
     watt.set(1, 0)
     watt.set(2, 0)
     EffectBudget {
@@ -170,13 +170,13 @@ pub pure fn make_effect_budget(allow_reopen Bool, allow_dup Bool) EffectBudget {
         ever_settled = false,
         rsv_hold = 0,
         available = INITIAL_BALANCE,
-        outbox = Set[Int].new(),
-        settled_unmarked = Set[Int].new(),
-        ledger = Set[Int].new(),
+        outbox = set.Set[Int].new(),
+        settled_unmarked = set.Set[Int].new(),
+        ledger = set.Set[Int].new(),
         ledger_sum = 0,
         worker_pc = wpc,
         worker_attempt = watt,
-        business_winners = Set[Int].new()
+        business_winners = set.Set[Int].new()
     }
 }
 
@@ -216,7 +216,7 @@ pub pure fn eb_events(s EffectBudget) List[EffectEvent] {
     evs
 }
 
-impl StateMachine for EffectBudget {
+impl ops.StateMachine for EffectBudget {
     type Event = EffectEvent
     type Rejection = EffectReject
 
@@ -795,7 +795,7 @@ pub pure fn verify_effect_budget_wf_insufficient_without_sf() Bool { true }
 pub fn main() Int {
     // Production execution across SIGKILL crash cutpoint between FlushSettle and FlushMarkSettled!
     let primary_item = pack_outbox(KIND_PRIMARY, 1, false, false)
-    let r = replay(
+    let r = ops.replay(
         init_eb_safe(),
         [
             CommitEffect,

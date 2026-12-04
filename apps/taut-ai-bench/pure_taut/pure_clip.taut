@@ -5,11 +5,11 @@
 // `text_encoder/model.fp16.safetensors` (372 FP16 tensors) via zero-copy mmap
 // and executes all 23 causal Transformer layers in ONE single Metal CommandBuffer!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "gpu_rt.taut"
-import "../formats/pure_safetensors.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import gpu_rt
+import formats.pure_safetensors
 
 const CLIP_HASH_SIZE Int = 131072
 const CLIP_HASH_MASK Int = 131071
@@ -386,11 +386,11 @@ pub record PureClipModel {
 }
 
 fn read_file_via_mmap(path Text) Result[Bytes, Text] {
-    let h = gpu_mmap_file(path)
+    let h = gpu_rt.gpu_mmap_file(path)
     if h == 0 { return Err("Failed to mmap file: " ++ path) }
-    let sz = gpu_mmap_size(h)
-    let data = gpu_mmap_read_bytes(h, 0, sz)
-    gpu_buf_free(h)
+    let sz = gpu_rt.gpu_mmap_size(h)
+    let data = gpu_rt.gpu_mmap_read_bytes(h, 0, sz)
+    gpu_rt.gpu_buf_free(h)
     Ok(data)
 }
 
@@ -406,50 +406,50 @@ pub fn pure_clip_load(model_dir Text) Result[PureClipModel, Text] {
     let tok = parse_clip_tokenizer(vocab_b, merges_b)
 
     let st_path = model_dir ++ "/text_encoder/model.fp16.safetensors"
-    let mmap_buf = gpu_mmap_file(st_path)
+    let mmap_buf = gpu_rt.gpu_mmap_file(st_path)
     if mmap_buf == 0 { return Err("Failed to mmap CLIP safetensors: " ++ st_path) }
-    let hdr_prefix = gpu_mmap_read_bytes(mmap_buf, 0, 8)
+    let hdr_prefix = gpu_rt.gpu_mmap_read_bytes(mmap_buf, 0, 8)
     let hlen = bytes_read_u64_le(hdr_prefix, 0) as Int
-    let hdr_all = gpu_mmap_read_bytes(mmap_buf, 0, 8 + hlen)
-    let st = match parse_safetensors_header(hdr_all) {
+    let hdr_all = gpu_rt.gpu_mmap_read_bytes(mmap_buf, 0, 8 + hlen)
+    let st = match pure_safetensors.parse_safetensors_header(hdr_all) {
         Ok(s) => s
-        Err(e) => { gpu_buf_free(mmap_buf); return Err(e) }
+        Err(e) => { gpu_rt.gpu_buf_free(mmap_buf); return Err(e) }
     }
 
-    let tok_emb = st_find_off(st, "text_model.embeddings.token_embedding.weight")
-    let pos_emb = st_find_off(st, "text_model.embeddings.position_embedding.weight")
-    let final_ln_w = st_find_off(st, "text_model.final_layer_norm.weight")
-    let final_ln_b = st_find_off(st, "text_model.final_layer_norm.bias")
+    let tok_emb = pure_safetensors.st_find_off(st, "text_model.embeddings.token_embedding.weight")
+    let pos_emb = pure_safetensors.st_find_off(st, "text_model.embeddings.position_embedding.weight")
+    let final_ln_w = pure_safetensors.st_find_off(st, "text_model.final_layer_norm.weight")
+    let final_ln_b = pure_safetensors.st_find_off(st, "text_model.final_layer_norm.bias")
     if tok_emb < 0 || pos_emb < 0 || final_ln_w < 0 {
-        gpu_buf_free(mmap_buf)
+        gpu_rt.gpu_buf_free(mmap_buf)
         return Err("Missing CLIP embedding/final_layer_norm tensors")
     }
 
     var layers List[ClipLayerOffs] = []
     var l = 0
     while l < 23 {
-        let p = "text_model.encoder.layers." ++ int_to_text(l) ++ "."
+        let p = "text_model.encoder.layers." ++ text.int_to_text(l) ++ "."
         let lo = ClipLayerOffs {
-            ln1_w = st_find_off(st, p ++ "layer_norm1.weight"),
-            ln1_b = st_find_off(st, p ++ "layer_norm1.bias"),
-            q_w   = st_find_off(st, p ++ "self_attn.q_proj.weight"),
-            q_b   = st_find_off(st, p ++ "self_attn.q_proj.bias"),
-            k_w   = st_find_off(st, p ++ "self_attn.k_proj.weight"),
-            k_b   = st_find_off(st, p ++ "self_attn.k_proj.bias"),
-            v_w   = st_find_off(st, p ++ "self_attn.v_proj.weight"),
-            v_b   = st_find_off(st, p ++ "self_attn.v_proj.bias"),
-            o_w   = st_find_off(st, p ++ "self_attn.out_proj.weight"),
-            o_b   = st_find_off(st, p ++ "self_attn.out_proj.bias"),
-            ln2_w = st_find_off(st, p ++ "layer_norm2.weight"),
-            ln2_b = st_find_off(st, p ++ "layer_norm2.bias"),
-            fc1_w = st_find_off(st, p ++ "mlp.fc1.weight"),
-            fc1_b = st_find_off(st, p ++ "mlp.fc1.bias"),
-            fc2_w = st_find_off(st, p ++ "mlp.fc2.weight"),
-            fc2_b = st_find_off(st, p ++ "mlp.fc2.bias"),
+            ln1_w = pure_safetensors.st_find_off(st, p ++ "layer_norm1.weight"),
+            ln1_b = pure_safetensors.st_find_off(st, p ++ "layer_norm1.bias"),
+            q_w   = pure_safetensors.st_find_off(st, p ++ "self_attn.q_proj.weight"),
+            q_b   = pure_safetensors.st_find_off(st, p ++ "self_attn.q_proj.bias"),
+            k_w   = pure_safetensors.st_find_off(st, p ++ "self_attn.k_proj.weight"),
+            k_b   = pure_safetensors.st_find_off(st, p ++ "self_attn.k_proj.bias"),
+            v_w   = pure_safetensors.st_find_off(st, p ++ "self_attn.v_proj.weight"),
+            v_b   = pure_safetensors.st_find_off(st, p ++ "self_attn.v_proj.bias"),
+            o_w   = pure_safetensors.st_find_off(st, p ++ "self_attn.out_proj.weight"),
+            o_b   = pure_safetensors.st_find_off(st, p ++ "self_attn.out_proj.bias"),
+            ln2_w = pure_safetensors.st_find_off(st, p ++ "layer_norm2.weight"),
+            ln2_b = pure_safetensors.st_find_off(st, p ++ "layer_norm2.bias"),
+            fc1_w = pure_safetensors.st_find_off(st, p ++ "mlp.fc1.weight"),
+            fc1_b = pure_safetensors.st_find_off(st, p ++ "mlp.fc1.bias"),
+            fc2_w = pure_safetensors.st_find_off(st, p ++ "mlp.fc2.weight"),
+            fc2_b = pure_safetensors.st_find_off(st, p ++ "mlp.fc2.bias"),
         }
         if lo.q_w < 0 || lo.fc2_w < 0 {
-            gpu_buf_free(mmap_buf)
-            return Err("Missing CLIP layer tensor at " ++ int_to_text(l))
+            gpu_rt.gpu_buf_free(mmap_buf)
+            return Err("Missing CLIP layer tensor at " ++ text.int_to_text(l))
         }
         layers = push(layers, lo)
         l += 1
@@ -463,38 +463,38 @@ pub fn pure_clip_load(model_dir Text) Result[PureClipModel, Text] {
         final_ln_w = final_ln_w,
         final_ln_b = final_ln_b,
         layers = layers,
-        b_ids  = gpu_buf_alloc(77 * 4),
+        b_ids  = gpu_rt.gpu_buf_alloc(77 * 4),
         // Allocate 96 rows (zero-padded above 77) so direct-L1 32x32 MMA reads 100% in-bounds!
-        b_x    = gpu_buf_alloc(96 * 1024 * 2),
-        b_xn   = gpu_buf_alloc(96 * 1024 * 2),
-        b_q    = gpu_buf_alloc(96 * 1024 * 2),
-        b_k    = gpu_buf_alloc(96 * 1024 * 2),
-        b_v    = gpu_buf_alloc(96 * 1024 * 2),
-        b_attn = gpu_buf_alloc(96 * 1024 * 2),
-        b_mlp  = gpu_buf_alloc(96 * 4096 * 2),
-        b_out  = gpu_buf_alloc(96 * 1024 * 2),
+        b_x    = gpu_rt.gpu_buf_alloc(96 * 1024 * 2),
+        b_xn   = gpu_rt.gpu_buf_alloc(96 * 1024 * 2),
+        b_q    = gpu_rt.gpu_buf_alloc(96 * 1024 * 2),
+        b_k    = gpu_rt.gpu_buf_alloc(96 * 1024 * 2),
+        b_v    = gpu_rt.gpu_buf_alloc(96 * 1024 * 2),
+        b_attn = gpu_rt.gpu_buf_alloc(96 * 1024 * 2),
+        b_mlp  = gpu_rt.gpu_buf_alloc(96 * 4096 * 2),
+        b_out  = gpu_rt.gpu_buf_alloc(96 * 1024 * 2),
     })
 }
 
 pub fn pure_clip_free(c PureClipModel) {
-    gpu_buf_free(c.mmap_buf)
-    gpu_buf_free(c.b_ids)
-    gpu_buf_free(c.b_x)
-    gpu_buf_free(c.b_xn)
-    gpu_buf_free(c.b_q)
-    gpu_buf_free(c.b_k)
-    gpu_buf_free(c.b_v)
-    gpu_buf_free(c.b_attn)
-    gpu_buf_free(c.b_mlp)
-    gpu_buf_free(c.b_out)
+    gpu_rt.gpu_buf_free(c.mmap_buf)
+    gpu_rt.gpu_buf_free(c.b_ids)
+    gpu_rt.gpu_buf_free(c.b_x)
+    gpu_rt.gpu_buf_free(c.b_xn)
+    gpu_rt.gpu_buf_free(c.b_q)
+    gpu_rt.gpu_buf_free(c.b_k)
+    gpu_rt.gpu_buf_free(c.b_v)
+    gpu_rt.gpu_buf_free(c.b_attn)
+    gpu_rt.gpu_buf_free(c.b_mlp)
+    gpu_rt.gpu_buf_free(c.b_out)
 }
 
 /// Encodes `prompt` through ALL 23 OpenCLIP ViT-H/14 layers on Metal GPU -> `[77, 1024]` in `c.b_out`!
-pub fn pure_clip_encode(c PureClipModel, p AiPipelines, prompt Text) List[Int32] {
+pub fn pure_clip_encode(c PureClipModel, p gpu_rt.AiPipelines, prompt Text) List[Int32] {
     let ids = clip_tokenize_77(c.tok, prompt)
-    gpu_buf_write_i32(c.b_ids, 0, ids)
+    gpu_rt.gpu_buf_write_i32(c.b_ids, 0, ids)
 
-    let _ = gpu_cmd_begin()
+    let _ = gpu_rt.gpu_cmd_begin()
     let mb = c.mmap_buf
 
     // Token + Position Embedding (`77 * 1024 = 78848`)
@@ -605,6 +605,6 @@ pub fn pure_clip_encode(c PureClipModel, p AiPipelines, prompt Text) List[Int32]
         )
     }
 
-    let _ = gpu_cmd_commit_wait()
+    let _ = gpu_rt.gpu_cmd_commit_wait()
     ids
 }

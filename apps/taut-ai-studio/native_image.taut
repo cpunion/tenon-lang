@@ -7,8 +7,8 @@
 //     checkered reflective studio floor, soft shadow ray, directional skylight + rim light)
 //   - 0 external dependencies, 0 Perceus RC leaks (`live=0`), works on Linux/macOS/Wasm32!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.text.text
 
 pub type ImageDim = Int where self >= 64 && self <= 512
 

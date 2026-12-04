@@ -6,10 +6,10 @@
 //   - `ArenaAlloc`: O(1) 256-byte-aligned bump allocator with nested `mark()` / `rewind(m)` (eliminates manual scratch buffers!)
 //   - `VarBuilder`: PyTorch `state_dict` / Candle `VarBuilder` hierarchical `.pp("blk.0")` loader over BOTH GGUF v3 & Safetensors!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "pure_gguf.taut"
-import "pure_safetensors.taut"
+import std.core.types
+import std.text.text
+import pure_gguf
+import pure_safetensors
 
 // =========================================================================
 // 1. Typed & Shaped Zero-Copy GPU Tensor View (`GpuTensor`)
@@ -233,12 +233,12 @@ pub record VarBuilder {
     kind     Int
     mmap_buf Int
     prefix   Text
-    gguf     Option[GgufModelMeta]
-    st       Option[SafetensorsIndex]
+    gguf     Option[pure_gguf.GgufModelMeta]
+    st       Option[pure_safetensors.SafetensorsIndex]
 }
 
 impl VarBuilder {
-    pub pure fn from_gguf(mmap_buf Int, meta GgufModelMeta) VarBuilder {
+    pub pure fn from_gguf(mmap_buf Int, meta pure_gguf.GgufModelMeta) VarBuilder {
         VarBuilder {
             kind = VB_KIND_GGUF,
             mmap_buf = mmap_buf,
@@ -248,7 +248,7 @@ impl VarBuilder {
         }
     }
 
-    pub pure fn from_safetensors(mmap_buf Int, st SafetensorsIndex) VarBuilder {
+    pub pure fn from_safetensors(mmap_buf Int, st pure_safetensors.SafetensorsIndex) VarBuilder {
         VarBuilder {
             kind = VB_KIND_SAFETENSORS,
             mmap_buf = mmap_buf,
@@ -284,12 +284,12 @@ impl VarBuilder {
         let key = self.full_name(name)
         if self.kind == VB_KIND_GGUF {
             match self.gguf {
-                Some(m) => gguf_find_tensor_off(m, key)
+                Some(m) => pure_gguf.gguf_find_tensor_off(m, key)
                 None => -1
             }
         } else {
             match self.st {
-                Some(s) => st_find_off(s, key)
+                Some(s) => pure_safetensors.st_find_off(s, key)
                 None => -1
             }
         }

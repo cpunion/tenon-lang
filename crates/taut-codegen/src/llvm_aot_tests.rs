@@ -822,20 +822,20 @@ fn llvm_aot_sqlite3_check_constraints_and_openssl_tls_zero_leaks() {
 
     // Combine real SQLite3 CHECK constraint verification + OpenSSL TLS 1.3 handshake into ONE native binary!
     let tls_imports = if has_openssl {
-        "import \"std/net/tls.taut\"\nimport \"std/sync/sync.taut\"\n"
+        "import std.net.tls\nimport std.net.http\nimport std.sync.sync\n"
     } else {
         ""
     };
     let tls_check = if has_openssl && gen_ok {
         format!(
             r#"
-    let ver = tls_openssl_version()
-    let sctx = match tls_server_context() {{ Ok(c) => c Err(_) => {{ return -11 }} }}
+    let ver = tls.tls_openssl_version()
+    let sctx = match tls.tls_server_context() {{ Ok(c) => c Err(_) => {{ return -11 }} }}
     match sctx.load_cert_key("{}", "{}") {{
         Ok(_) => {{}}
         Err(_) => {{ sctx.close(); return -12 }}
     }}
-    let cctx = match tls_client_context() {{ Ok(c) => c Err(_) => {{ sctx.close(); return -13 }} }}
+    let cctx = match tls.tls_client_context() {{ Ok(c) => c Err(_) => {{ sctx.close(); return -13 }} }}
     let lfd = net_tcp_listen("127.0.0.1:0")
     if lfd < 0 {{ cctx.close(); sctx.close(); return -14 }}
     let port = net_tcp_local_port(lfd)
@@ -844,7 +844,7 @@ fn llvm_aot_sqlite3_check_constraints_and_openssl_tls_zero_leaks() {
         if cfd < 0 {{ return -1 }}
         let served = match sctx.accept_fd(cfd) {{
             Ok(st) => {{
-                let n = https_serve_stream(st, |req| http_ok("tls:" ++ req.path))
+                let n = tls.https_serve_stream(st, |req| http.http_ok("tls:" ++ req.path))
                 st.close()
                 n
             }}
@@ -853,7 +853,7 @@ fn llvm_aot_sqlite3_check_constraints_and_openssl_tls_zero_leaks() {
         let _ = net_close(cfd)
         served
     }})
-    let tls_ok = match https_get_with_context(cctx, f"127.0.0.1:{{port}}", "localhost", "/secure") {{
+    let tls_ok = match tls.https_get_with_context(cctx, f"127.0.0.1:{{port}}", "localhost", "/secure") {{
         Ok(res) => if res.status == 200 && res.body == "tls:/secure" && ver > 0 {{ 1 }} else {{ -15 }}
         Err(_) => -16
     }}
@@ -872,15 +872,15 @@ fn llvm_aot_sqlite3_check_constraints_and_openssl_tls_zero_leaks() {
 
     let combined_src = format!(
         r#"
-import "std/db/sqlite.taut"
+import std.db.sqlite
 {tls_imports}
 
 pub fn main() Int {{
-    let db = match sqlite_open(":memory:") {{
+    let db = match sqlite.sqlite_open(":memory:") {{
         Ok(d) => d
         Err(_) => {{ return -1 }}
     }}
-    let ddl = sql_create_table_ddl(
+    let ddl = sqlite.sql_create_table_ddl(
         "orders",
         ["id INTEGER PRIMARY KEY", "sym TEXT NOT NULL", "qty INTEGER NOT NULL", "px INTEGER NOT NULL"],
         ["qty > 0", "px >= 1"]
@@ -1371,29 +1371,29 @@ pub fn main() Int {
             let r18 = while_sum_continue(a, b)
             let r19 = while_break_early_ret(a, b)
             let r20 = while_match_combined(a, b)
-            let _ = print_int(a)
-            let _ = print_int(b)
-            let _ = print_int(r0)
-            let _ = print_int(r1)
-            let _ = print_int(r2)
-            let _ = print_int(r3)
-            let _ = print_int(r4)
-            let _ = print_int(r5)
-            let _ = print_int(r6)
-            let _ = print_int(r7)
-            let _ = print_int(r8)
-            let _ = print_int(r9)
-            let _ = print_int(r10)
-            let _ = print_int(r11)
-            let _ = print_int(r12)
-            let _ = print_int(r13)
-            let _ = print_int(r14)
-            let _ = print_int(r15)
-            let _ = print_int(r16)
-            let _ = print_int(r17)
-            let _ = print_int(r18)
-            let _ = print_int(r19)
-            let _ = print_int(r20)
+            let _ = print(a)
+            let _ = print(b)
+            let _ = print(r0)
+            let _ = print(r1)
+            let _ = print(r2)
+            let _ = print(r3)
+            let _ = print(r4)
+            let _ = print(r5)
+            let _ = print(r6)
+            let _ = print(r7)
+            let _ = print(r8)
+            let _ = print(r9)
+            let _ = print(r10)
+            let _ = print(r11)
+            let _ = print(r12)
+            let _ = print(r13)
+            let _ = print(r14)
+            let _ = print(r15)
+            let _ = print(r16)
+            let _ = print(r17)
+            let _ = print(r18)
+            let _ = print(r19)
+            let _ = print(r20)
             checksum += r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11 + r12 + r13 + r14 + r15 + r16 + r17 + r18 + r19 + r20
             j += 1
         }
@@ -2616,16 +2616,16 @@ fn llvm_aot_store_clear_releases_elements_immediately_and_invalidates_handles() 
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
     let src = r#"
-import "std/collections/store.taut"
+import std.collections.store
 
 extern "C" {
     fn taut_rt_live_objects() Int
 }
 
 pub fn main() Int {
-    var st = Store[Text].new()
-    var first = Handle { index = -1, gen = 0 }
-    var handles List[Handle] = []
+    var st = store.Store[Text].new()
+    var first = store.Handle { index = -1, gen = 0 }
+    var handles List[store.Handle] = []
     var i = 0
     while i < 256 {
         let s = "item_" ++ byte_to_text(65 + (i % 26)) ++ byte_to_text(48 + (i % 10))
@@ -2706,9 +2706,9 @@ fn llvm_aot_m2_realloc_arena_loop_hoist_int32_field_and_pdqsort_adversarial() {
         .parent()
         .unwrap();
     let src = r#"
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/algo.taut"
+import std.core.types
+import std.core.ops
+import std.collections.algo
 
 pub record Pair {
     a Int
@@ -2799,8 +2799,8 @@ pub fn main() Int {
 
     // 5. pdqsort / BlockQuicksort adversarial suites (all-equal, sorted, reversed, organ-pipe, few-unique, NaN floats)
     var eq_xs = list_filled(300, 42)
-    sort(eq_xs)
-    assert is_sorted(eq_xs) && eq_xs[0] == 42 && eq_xs[299] == 42
+    algo.sort(eq_xs)
+    assert algo.is_sorted(eq_xs) && eq_xs[0] == 42 && eq_xs[299] == 42
 
     var sorted_xs = list_filled(300, 0)
     var rev_xs = list_filled(300, 0)
@@ -2814,17 +2814,17 @@ pub fn main() Int {
         few_xs[s] = (s * 7) % 5
         s += 1
     }
-    sort(sorted_xs)
-    sort(rev_xs)
-    sort(pipe_xs)
-    sort(few_xs)
-    assert is_sorted(sorted_xs) && sorted_xs[0] == 0 && sorted_xs[299] == 299
-    assert is_sorted(rev_xs) && rev_xs[0] == 0 && rev_xs[299] == 299
-    assert is_sorted(pipe_xs) && pipe_xs[0] == 0 && pipe_xs[299] == 149
-    assert is_sorted(few_xs) && few_xs[0] == 0 && few_xs[299] == 4
+    algo.sort(sorted_xs)
+    algo.sort(rev_xs)
+    algo.sort(pipe_xs)
+    algo.sort(few_xs)
+    assert algo.is_sorted(sorted_xs) && sorted_xs[0] == 0 && sorted_xs[299] == 299
+    assert algo.is_sorted(rev_xs) && rev_xs[0] == 0 && rev_xs[299] == 299
+    assert algo.is_sorted(pipe_xs) && pipe_xs[0] == 0 && pipe_xs[299] == 149
+    assert algo.is_sorted(few_xs) && few_xs[0] == 0 && few_xs[299] == 4
 
     // Custom comparator (descending) on 300 elements
-    sort_by(rev_xs, |x Int, y Int| y.cmp(x))
+    algo.sort_by(rev_xs, |x Int, y Int| y.cmp(x))
     assert rev_xs[0] == 299 && rev_xs[299] == 0
 
     // Float sort with NaN values (NaN orders cleanly at the end without corrupting partition)
@@ -2834,8 +2834,8 @@ pub fn main() Int {
         flts = push(flts, int_to_float((fi * 37) % 19 - 9))
         fi += 1
     }
-    sort(flts)
-    assert is_sorted(flts)
+    algo.sort(flts)
+    assert algo.is_sorted(flts)
     assert flts[0] == -9.0
     assert float_is_nan(flts[len(flts) - 1]) && float_is_nan(flts[len(flts) - 2])
 
@@ -2972,12 +2972,12 @@ pub fn main() Int {
         let a = xs[i]
         let b = xs[len(xs) - 1 - i]
         if a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000 {
-            print_int(mix_casts(a, b))
-            print_int(narrow_u8_wrap_arith(a, b))
-            print_int(narrow_i8_neg_wrap(a, b))
-            print_int(record_cow_and_call(a, b))
-            print_int(record_branch_and_loop(a, b))
-            print_int(record_if_merge_eval(a, b))
+            print(mix_casts(a, b))
+            print(narrow_u8_wrap_arith(a, b))
+            print(narrow_i8_neg_wrap(a, b))
+            print(record_cow_and_call(a, b))
+            print(record_branch_and_loop(a, b))
+            print(record_if_merge_eval(a, b))
         }
         i += 1
     }
@@ -3176,60 +3176,60 @@ fn p0_tg_matmul_exact_and_unimplemented_tg_host_fail_closed_jit_and_aot() {
     // 1. Exact `tg_matmul([2], [3]) => 6` across Float32, Float, Float16, BFloat16 + 2x3 @ 3x2,
     //    AND coexist with an unexecuted `@gpu_graph` using `tg_rmsnorm`/`tg_add` for shader export!
     let ok_src = r#"
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.gpu.tensor
 
 @gpu_graph("tensor_dataflow")
-pub pure fn mm_1x1(a Matrix[1, 1, Float32], b Matrix[1, 1, Float32]) Matrix[1, 1, Float32] {
-    tg_matmul(a, b)
+pub pure fn mm_1x1(a tensor.Matrix[1, 1, Float32], b tensor.Matrix[1, 1, Float32]) tensor.Matrix[1, 1, Float32] {
+    tensor.tg_matmul(a, b)
 }
 
 @gpu_graph("tensor_dataflow")
 pub pure fn gpu_only_norm_add(
-    x  Matrix[4, 4, Float16],
-    nw Matrix[1, 4, Float16],
-    b  Matrix[4, 4, Float16],
-) Matrix[4, 4, Float16] {
-    let h = tg_rmsnorm(x, nw)
-    tg_add(h, b)
+    x  tensor.Matrix[4, 4, Float16],
+    nw tensor.Matrix[1, 4, Float16],
+    b  tensor.Matrix[4, 4, Float16],
+) tensor.Matrix[4, 4, Float16] {
+    let h = tensor.tg_rmsnorm(x, nw)
+    tensor.tg_add(h, b)
 }
 
 pub fn main() Int {
     // Core acceptance check: tg_matmul([2], [3]) == 6
-    let a1 Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
-    let b1 Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [3.0 as Float32])
-    let c1 Matrix[1, 1, Float32] = mm_1x1(a1, b1)
+    let a1 tensor.Matrix[1, 1, Float32] = tensor.tensor2d_from_data(1, 1, [2.0 as Float32])
+    let b1 tensor.Matrix[1, 1, Float32] = tensor.tensor2d_from_data(1, 1, [3.0 as Float32])
+    let c1 tensor.Matrix[1, 1, Float32] = mm_1x1(a1, b1)
     let r_f32 = float_to_int(c1.data[0] as Float)
     assert r_f32 == 6
 
     // Float64 / Float
-    let af Matrix[1, 1, Float] = tensor2d_of(1, 1, [2.0])
-    let bf Matrix[1, 1, Float] = tensor2d_of(1, 1, [3.0])
-    let cf Matrix[1, 1, Float] = tg_matmul(af, bf)
+    let af tensor.Matrix[1, 1, Float] = tensor.tensor2d_of(1, 1, [2.0])
+    let bf tensor.Matrix[1, 1, Float] = tensor.tensor2d_of(1, 1, [3.0])
+    let cf tensor.Matrix[1, 1, Float] = tensor.tg_matmul(af, bf)
     assert float_to_int(cf.data[0]) == 6
 
     // Float16 & BFloat16
-    let ah Matrix[1, 1, Float16] = tensor2d_of(1, 1, [2.0 as Float16])
-    let bh Matrix[1, 1, Float16] = tensor2d_of(1, 1, [3.0 as Float16])
-    let ch Matrix[1, 1, Float16] = tg_matmul(ah, bh)
+    let ah tensor.Matrix[1, 1, Float16] = tensor.tensor2d_of(1, 1, [2.0 as Float16])
+    let bh tensor.Matrix[1, 1, Float16] = tensor.tensor2d_of(1, 1, [3.0 as Float16])
+    let ch tensor.Matrix[1, 1, Float16] = tensor.tg_matmul(ah, bh)
     assert float_to_int(ch.data[0] as Float) == 6
 
-    let ab Matrix[1, 1, BFloat16] = tensor2d_of(1, 1, [2.0 as BFloat16])
-    let bb Matrix[1, 1, BFloat16] = tensor2d_of(1, 1, [3.0 as BFloat16])
-    let cb Matrix[1, 1, BFloat16] = tg_matmul(ab, bb)
+    let ab tensor.Matrix[1, 1, BFloat16] = tensor.tensor2d_of(1, 1, [2.0 as BFloat16])
+    let bb tensor.Matrix[1, 1, BFloat16] = tensor.tensor2d_of(1, 1, [3.0 as BFloat16])
+    let cb tensor.Matrix[1, 1, BFloat16] = tensor.tg_matmul(ab, bb)
     assert float_to_int(cb.data[0] as Float) == 6
 
     // 2x3 @ 3x2 = [[58, 64], [139, 154]]
-    let a23 Matrix[2, 3, Float32] = tensor2d_from_data(2, 3, [
+    let a23 tensor.Matrix[2, 3, Float32] = tensor.tensor2d_from_data(2, 3, [
         1.0 as Float32, 2.0 as Float32, 3.0 as Float32,
         4.0 as Float32, 5.0 as Float32, 6.0 as Float32,
     ])
-    let b32 Matrix[3, 2, Float32] = tensor2d_from_data(3, 2, [
+    let b32 tensor.Matrix[3, 2, Float32] = tensor.tensor2d_from_data(3, 2, [
         7.0 as Float32, 8.0 as Float32,
         9.0 as Float32, 10.0 as Float32,
         11.0 as Float32, 12.0 as Float32,
     ])
-    let c22 Matrix[2, 2, Float32] = tg_matmul(a23, b32)
+    let c22 tensor.Matrix[2, 2, Float32] = tensor.tg_matmul(a23, b32)
     assert c22.rows == 2 && c22.cols == 2 && len(c22.data) == 4
     assert float_to_int(c22.data[0] as Float) == 58
     assert float_to_int(c22.data[1] as Float) == 64
@@ -3280,12 +3280,12 @@ pub fn main() Int {
         (
             "tg_rmsnorm",
             r#"
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.gpu.tensor
 pub fn main() Int {
-    let x Matrix[1, 2, Float32] = tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
-    let nw Tensor2D[Float32] = Tensor2D { rows = 1, cols = 2, data = [1.0 as Float32] }
-    let y = tg_rmsnorm(x, nw)
+    let x tensor.Matrix[1, 2, Float32] = tensor.tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
+    let nw tensor.Tensor2D[Float32] = tensor.Tensor2D { rows = 1, cols = 2, data = [1.0 as Float32] }
+    let y = tensor.tg_rmsnorm(x, nw)
     float_to_int(y.data[0] as Float)
 }
 "#,
@@ -3293,10 +3293,10 @@ pub fn main() Int {
         (
             "tg_rmsnorm",
             r#"
-import "std/gpu/tensor.taut"
+import std.gpu.tensor
 pub fn main() Int {
-    let x = tensor2d_of(1, 1, [2 as Q4_0])
-    let y = tg_rmsnorm(x, x)
+    let x = tensor.tensor2d_of(1, 1, [2 as tensor.Q4_0])
+    let y = tensor.tg_rmsnorm(x, x)
     y.rows
 }
 "#,
@@ -3304,12 +3304,12 @@ pub fn main() Int {
         (
             "tg_qmatmul",
             r#"
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.gpu.tensor
 pub fn main() Int {
-    let a Matrix[1, 1, Float16] = tensor2d_of(1, 1, [2.0 as Float16])
-    let b Matrix[1, 1, Q4_0] = tensor2d_of(1, 1, [3 as Q4_0])
-    let c = tg_qmatmul(a, b)
+    let a tensor.Matrix[1, 1, Float16] = tensor.tensor2d_of(1, 1, [2.0 as Float16])
+    let b tensor.Matrix[1, 1, tensor.Q4_0] = tensor.tensor2d_of(1, 1, [3 as tensor.Q4_0])
+    let c = tensor.tg_qmatmul(a, b)
     float_to_int(c.data[0] as Float)
 }
 "#,
@@ -3317,12 +3317,12 @@ pub fn main() Int {
         (
             "tg_matmul",
             r#"
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.gpu.tensor
 pub fn main() Int {
-    let a Matrix[1, 1, Q4_0] = tensor2d_of(1, 1, [2 as Q4_0])
-    let b Matrix[1, 1, Q4_0] = tensor2d_of(1, 1, [3 as Q4_0])
-    let c = tg_matmul(a, b)
+    let a tensor.Matrix[1, 1, tensor.Q4_0] = tensor.tensor2d_of(1, 1, [2 as tensor.Q4_0])
+    let b tensor.Matrix[1, 1, tensor.Q4_0] = tensor.tensor2d_of(1, 1, [3 as tensor.Q4_0])
+    let c = tensor.tg_matmul(a, b)
     c.data[0] as Int
 }
 "#,
@@ -3330,10 +3330,10 @@ pub fn main() Int {
         (
             "tg_mul",
             r#"
-import "std/gpu/tensor.taut"
+import std.gpu.tensor
 pub fn main() Int {
-    let a = tensor2d_of(1, 1, [2 as Q4_0])
-    let y = tg_mul(a, a)
+    let a = tensor.tensor2d_of(1, 1, [2 as tensor.Q4_0])
+    let y = tensor.tg_mul(a, a)
     y.rows
 }
 "#,
@@ -3341,10 +3341,10 @@ pub fn main() Int {
         (
             "tg_sub",
             r#"
-import "std/gpu/tensor.taut"
+import std.gpu.tensor
 pub fn main() Int {
-    let a = tensor2d_of(1, 1, [2 as Q4_0])
-    let y = tg_sub(a, a)
+    let a = tensor.tensor2d_of(1, 1, [2 as tensor.Q4_0])
+    let y = tensor.tg_sub(a, a)
     y.rows
 }
 "#,
@@ -3352,10 +3352,10 @@ pub fn main() Int {
         (
             "tg_scale",
             r#"
-import "std/gpu/tensor.taut"
+import std.gpu.tensor
 pub fn main() Int {
-    let a = tensor2d_of(1, 1, [2 as Q4_0])
-    let y = tg_scale(a, 2.0)
+    let a = tensor.tensor2d_of(1, 1, [2 as tensor.Q4_0])
+    let y = tensor.tg_scale(a, 2.0)
     y.rows
 }
 "#,
@@ -3363,11 +3363,11 @@ pub fn main() Int {
         (
             "tg_mul",
             r#"
-import "std/gpu/tensor.taut"
+import std.gpu.tensor
 pub fn main() Int {
-    let a = tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
-    let b Tensor2D[Float32] = Tensor2D { rows = 1, cols = 2, data = [1.0 as Float32] }
-    let y = tg_mul(a, b)
+    let a = tensor.tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
+    let b tensor.Tensor2D[Float32] = tensor.Tensor2D { rows = 1, cols = 2, data = [1.0 as Float32] }
+    let y = tensor.tg_mul(a, b)
     y.rows
 }
 "#,
@@ -3375,11 +3375,11 @@ pub fn main() Int {
         (
             "tg_sub",
             r#"
-import "std/gpu/tensor.taut"
+import std.gpu.tensor
 pub fn main() Int {
-    let a = tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
-    let b Tensor2D[Float32] = Tensor2D { rows = 1, cols = 2, data = [1.0 as Float32, 2.0 as Float32, 3.0 as Float32] }
-    let y = tg_sub(a, b)
+    let a = tensor.tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
+    let b tensor.Tensor2D[Float32] = tensor.Tensor2D { rows = 1, cols = 2, data = [1.0 as Float32, 2.0 as Float32, 3.0 as Float32] }
+    let y = tensor.tg_sub(a, b)
     y.rows
 }
 "#,
@@ -3443,15 +3443,15 @@ pub fn main() Int {
     // 3. Same-thread JIT (including `taut test` non-abort mode): MUST stop immediately after
     //    `tg_host_unsupported` without ever reading/printing the placeholder value!
     let stop_same_thread_src = r#"
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.gpu.tensor
 pub fn main() Int {
-    let x Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
-    let nw Tensor2D[Float32] = Tensor2D { rows = 1, cols = 1, data = [1.0 as Float32, 1.0 as Float32] }
-    let y = tg_rmsnorm(x, nw)
-    let _ = print_int(999111)
+    let x tensor.Matrix[1, 1, Float32] = tensor.tensor2d_from_data(1, 1, [2.0 as Float32])
+    let nw tensor.Tensor2D[Float32] = tensor.Tensor2D { rows = 1, cols = 1, data = [1.0 as Float32, 1.0 as Float32] }
+    let y = tensor.tg_rmsnorm(x, nw)
+    let _ = print(999111)
     let v = float_to_int(y.data[0] as Float)
-    let _ = print_int(v)
+    let _ = print(v)
     v
 }
 "#;
@@ -3492,18 +3492,18 @@ pub fn main() Int {
         (
             "thread_spawn",
             r#"
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.gpu.tensor
 pub fn main() Int {
     let tid = thread_spawn(|| {
-        let x Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
-        let nw Tensor2D[Float32] = Tensor2D { rows = 1, cols = 1, data = [1.0 as Float32, 1.0 as Float32] }
-        let y = tg_rmsnorm(x, nw)
-        let _ = print_int(777111)
+        let x tensor.Matrix[1, 1, Float32] = tensor.tensor2d_from_data(1, 1, [2.0 as Float32])
+        let nw tensor.Tensor2D[Float32] = tensor.Tensor2D { rows = 1, cols = 1, data = [1.0 as Float32, 1.0 as Float32] }
+        let y = tensor.tg_rmsnorm(x, nw)
+        let _ = print(777111)
         float_to_int(y.data[0] as Float)
     })
     let res = thread_join(tid)
-    let _ = print_int(888111)
+    let _ = print(888111)
     assert res == 2
     res
 }
@@ -3512,18 +3512,18 @@ pub fn main() Int {
         (
             "task_spawn",
             r#"
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.gpu.tensor
 pub fn main() Int {
     let h = task_spawn(|| {
-        let x Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
-        let nw Tensor2D[Float32] = Tensor2D { rows = 1, cols = 1, data = [1.0 as Float32, 1.0 as Float32] }
-        let y = tg_rmsnorm(x, nw)
-        let _ = print_int(777222)
+        let x tensor.Matrix[1, 1, Float32] = tensor.tensor2d_from_data(1, 1, [2.0 as Float32])
+        let nw tensor.Tensor2D[Float32] = tensor.Tensor2D { rows = 1, cols = 1, data = [1.0 as Float32, 1.0 as Float32] }
+        let y = tensor.tg_rmsnorm(x, nw)
+        let _ = print(777222)
         float_to_int(y.data[0] as Float)
     })
     let res = task_join(h)
-    let _ = print_int(888222)
+    let _ = print(888222)
     assert res == 2
     res
 }
@@ -6349,39 +6349,40 @@ fn stdlib_iterators_unicode_and_freestanding_profile() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
     let src = r#"
-import "std/core/iter.taut"
-import "std/core/freestanding.taut"
-import "std/collections/deque.taut"
-import "std/collections/map.taut"
-import "std/collections/set.taut"
-import "std/collections/ordered_map.taut"
-import "std/collections/ordered_set.taut"
-import "std/text/unicode.taut"
+import std.core.iter
+import std.core.freestanding
+import std.collections.deque
+import std.collections.map
+import std.collections.set
+import std.collections.ordered_map
+import std.collections.ordered_set
+import std.text.unicode
+import std.core.types
 
 @no_heap_alloc
 pure fn embedded_crc_test() Int {
     // IEEE 802.3 CRC-32 of ASCII "123456789" MUST equal 0xCBF43926 (3421780262)
     var c = 4294967295
-    c = crc32_ieee_byte(c, 49)
-    c = crc32_ieee_byte(c, 50)
-    c = crc32_ieee_byte(c, 51)
-    c = crc32_ieee_byte(c, 52)
-    c = crc32_ieee_byte(c, 53)
-    c = crc32_ieee_byte(c, 54)
-    c = crc32_ieee_byte(c, 55)
-    c = crc32_ieee_byte(c, 56)
-    c = crc32_ieee_byte(c, 57)
+    c = freestanding.crc32_ieee_byte(c, 49)
+    c = freestanding.crc32_ieee_byte(c, 50)
+    c = freestanding.crc32_ieee_byte(c, 51)
+    c = freestanding.crc32_ieee_byte(c, 52)
+    c = freestanding.crc32_ieee_byte(c, 53)
+    c = freestanding.crc32_ieee_byte(c, 54)
+    c = freestanding.crc32_ieee_byte(c, 55)
+    c = freestanding.crc32_ieee_byte(c, 56)
+    c = freestanding.crc32_ieee_byte(c, 57)
     (c ^ 4294967295) & 4294967295
 }
 
 @no_heap_alloc
 pure fn embedded_arena_and_q16_test() Int {
-    var cursor NonNegative = 0
-    let o1 = arena_alloc_offset(cursor, 64, 5, 4)
-    let o2 = arena_alloc_offset(cursor, 64, 16, 8)
-    let o3 = arena_alloc_offset(cursor, 64, 100, 8)
-    let q = q16_to_int_trunc(q16_mul(q16_from_int(6), q16_from_int(7)))
-    if o1 == 0 && o2 == 8 && o3 == -1 && arena_remaining(cursor, 64) == 40 && q == 42 {
+    var cursor types.NonNegative = 0
+    let o1 = freestanding.arena_alloc_offset(cursor, 64, 5, 4)
+    let o2 = freestanding.arena_alloc_offset(cursor, 64, 16, 8)
+    let o3 = freestanding.arena_alloc_offset(cursor, 64, 100, 8)
+    let q = freestanding.q16_to_int_trunc(freestanding.q16_mul(freestanding.q16_from_int(6), freestanding.q16_from_int(7)))
+    if o1 == 0 && o2 == 8 && o3 == -1 && freestanding.arena_remaining(cursor, 64) == 40 && q == 42 {
         100
     } else {
         0
@@ -6391,64 +6392,64 @@ pure fn embedded_arena_and_q16_test() Int {
 pub fn main() Int {
     // 1. Lazy zero-allocation iterator pipeline over RangeIter + Filter + Map + Skip + Take + Zip + Deque.iter()
     // range 1..20 -> even: [2,4,6,8,10,12,14,16,18] -> *3: [6,12,18,24,30,...] -> skip 1: [12,18,24,...] -> take 3: [12,18,24]
-    let r = range_iter(1, 20)
-    let evens = filter_iter(r, |x| (x % 2) == 0)
-    let tripled = map_iter(evens, |x| x * 3)
-    let skipped = skip_iter(tripled, 1)
-    let taken = take_iter(skipped, 3)
+    let r = iter.range_iter(1, 20)
+    let evens = iter.filter_iter(r, |x| (x % 2) == 0)
+    let tripled = iter.map_iter(evens, |x| x * 3)
+    let skipped = iter.skip_iter(tripled, 1)
+    let taken = iter.take_iter(skipped, 3)
 
-    var dq = Deque[Int].new()
+    var dq = deque.Deque[Int].new()
     dq.push_back(100)
     dq.push_back(200)
     dq.push_back(300)
     dq.push_back(400)
     let dq_it = dq.iter()
 
-    var zipped = zip_iter(taken, dq_it)
+    var zipped = iter.zip_iter(taken, dq_it)
     // Pairs: (12, 100), (18, 200), (24, 300) => sum(a + b) = 12+100 + 18+200 + 24+300 = 654
-    let pipe_sum = iter_fold(zipped, 0, |acc, pair| acc + pair.0 + pair.1)
+    let pipe_sum = iter.iter_fold(zipped, 0, |acc, pair| acc + pair.0 + pair.1)
 
     // 1b. Unified `.iter()` across List, Map, Set, OrderedMap (O(log n)-space sorted!), and OrderedSet
     let xs List[Int] = [1, 2, 3, 4]
     var xs_it = xs.iter()
-    let list_it_sum = iter_fold(xs_it, 0, |a, x| a + x)
+    let list_it_sum = iter.iter_fold(xs_it, 0, |a, x| a + x)
 
-    var m = Map[Int, Int].new()
+    var m = map.Map[Int, Int].new()
     m.set(1, 10)
     m.set(2, 20)
     var m_it = m.iter()
-    let map_it_sum = iter_fold(m_it, 0, |a, kv| a + kv.0 + kv.1)
+    let map_it_sum = iter.iter_fold(m_it, 0, |a, kv| a + kv.0 + kv.1)
 
-    var s = Set[Int].new()
+    var s = set.Set[Int].new()
     let _ = s.insert(5)
     let _ = s.insert(7)
     var s_it = s.iter()
-    let set_it_sum = iter_fold(s_it, 0, |a, v| a + v)
+    let set_it_sum = iter.iter_fold(s_it, 0, |a, v| a + v)
 
-    var om = OrderedMap[Int, Int].new()
+    var om = ordered_map.OrderedMap[Int, Int].new()
     om.set(30, 3)
     om.set(10, 1)
     om.set(20, 2)
     var om_it = om.iter()
     // Ascending key order: (10,1), (20,2), (30,3) -> base-100 positional check: 1*1 + 2*10 + 3*100 = 321!
-    let om_collected = iter_collect(om_it)
+    let om_collected = iter.iter_collect(om_it)
     let om_sorted_ok = len(om_collected) == 3 && om_collected[0].0 == 10 && om_collected[1].0 == 20 && om_collected[2].0 == 30
 
-    var os = OrderedSet[Int].new()
+    var os = ordered_set.OrderedSet[Int].new()
     let _ = os.insert(9)
     let _ = os.insert(2)
     let _ = os.insert(5)
     var os_it = os.iter()
-    let os_list = iter_collect(os_it)
+    let os_list = iter.iter_collect(os_it)
     let os_sorted_ok = len(os_list) == 3 && os_list[0] == 2 && os_list[1] == 5 && os_list[2] == 9
 
     let coll_iter_ok = list_it_sum == 10 && map_it_sum == 33 && set_it_sum == 12 && om_sorted_ok && os_sorted_ok
 
     // 2. Unicode SpecialCasing full case folding & uppercase
-    let fold_ok = utf8_eq_ignore_case("Straße", "STRASSE") &&
-        utf8_eq_ignore_case("ΌΣΟΣ", "όσος") &&
-        utf8_eq_ignore_case("ﬁle", "FILE")
-    let up_ok = match utf8_to_upper("straße") {
+    let fold_ok = unicode.utf8_eq_ignore_case("Straße", "STRASSE") &&
+        unicode.utf8_eq_ignore_case("ΌΣΟΣ", "όσος") &&
+        unicode.utf8_eq_ignore_case("ﬁle", "FILE")
+    let up_ok = match unicode.utf8_to_upper("straße") {
         Ok(u) => u == "STRASSE"
         Err(_) => false
     }
@@ -6458,14 +6459,14 @@ pub fn main() Int {
     //    - "a\r\nb" (CRLF stays single grapheme) => 3 graphemes
     //    - 👨‍👩‍👧‍👦 (ZWJ family emoji: 7 codepoints) => 1 grapheme
     //    - 🇺🇸🇨🇳 (4 regional indicators) => 2 graphemes
-    let e_acute = match utf8_from_chars([101, 769]) {
+    let e_acute = match unicode.utf8_from_chars([101, 769]) {
         Ok(s) => s
         Err(_) => ""
     }
-    let g_comb = utf8_grapheme_count(e_acute).unwrap_or(0)
-    let g_crlf = utf8_grapheme_count("a\r\nb").unwrap_or(0)
-    let g_zwj  = utf8_grapheme_count("👨‍👩‍👧‍👦").unwrap_or(0)
-    let g_flag = utf8_grapheme_count("🇺🇸🇨🇳").unwrap_or(0)
+    let g_comb = unicode.utf8_grapheme_count(e_acute).unwrap_or(0)
+    let g_crlf = unicode.utf8_grapheme_count("a\r\nb").unwrap_or(0)
+    let g_zwj  = unicode.utf8_grapheme_count("👨‍👩‍👧‍👦").unwrap_or(0)
+    let g_flag = unicode.utf8_grapheme_count("🇺🇸🇨🇳").unwrap_or(0)
     let uax_ok = g_comb == 1 && g_crlf == 3 && g_zwj == 1 && g_flag == 2
 
     // 4. Freestanding @no_heap_alloc CRC-32 + bump arena + Q16.16 + raw-pointer ring buffer
@@ -6474,13 +6475,13 @@ pub fn main() Int {
     var raw = bytes_filled(8, 0)
     let p = bytes_ptr(raw)
     let mp = p as MutPtr[UInt8]
-    var rhead NonNegative = 0
-    var rtail NonNegative = 0
-    let p1 = ring_push_u8(mp, 8, rhead, rtail, 65)
-    let p2 = ring_push_u8(mp, 8, rhead, rtail, 66)
-    let b1 = ring_pop_u8(p, 8, rhead, rtail)
-    let b2 = ring_pop_u8(p, 8, rhead, rtail)
-    let b3 = ring_pop_u8(p, 8, rhead, rtail)
+    var rhead types.NonNegative = 0
+    var rtail types.NonNegative = 0
+    let p1 = freestanding.ring_push_u8(mp, 8, rhead, rtail, 65)
+    let p2 = freestanding.ring_push_u8(mp, 8, rhead, rtail, 66)
+    let b1 = freestanding.ring_pop_u8(p, 8, rhead, rtail)
+    let b2 = freestanding.ring_pop_u8(p, 8, rhead, rtail)
+    let b3 = freestanding.ring_pop_u8(p, 8, rhead, rtail)
     let ring_ok = p1 && p2 && b1 == 65 && b2 == 66 && b3 == -1
 
     let bonus = if coll_iter_ok && fold_ok && up_ok && uax_ok && crc_ok && ring_ok { 1000 } else { 0 }
@@ -6547,14 +6548,17 @@ fn phase3_numerics_linalg_fft_training_vjp_interop_and_dp_allreduce() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
     let src = r#"
-import "std/math/numerics.taut"
-import "std/math/linalg.taut"
-import "std/math/fft.taut"
-import "std/nn/train.taut"
-import "std/nn/interop.taut"
+import std.math.numerics
+import std.math.linalg
+import std.math.fft
+import std.nn.train
+import std.nn.interop
+import std.core.types
+import std.nn.safetensors
+import std.nn.tensor
 
-pure fn rmsnorm_scalar_loss(x List[Float], w List[Float], dy List[Float], rows Positive, k Positive, eps PosFloat) Float {
-    let y = match rmsnorm_forward(x, w, rows, k, eps) {
+pure fn rmsnorm_scalar_loss(x List[Float], w List[Float], dy List[Float], rows types.Positive, k types.Positive, eps tensor.PosFloat) Float {
+    let y = match train.rmsnorm_forward(x, w, rows, k, eps) {
         Ok(v) => v
         Err(_) => []
     }
@@ -6571,57 +6575,57 @@ pub fn main() Int {
     // =========================================================================
     // Stage 1: Dtype Promotion, Checked Shape & Precision-Explicit MatMul
     // =========================================================================
-    let promo_ok = match promote_dtype(Float16D, BFloat16D) {
-        Ok(d) => dtype_eq(d, Float32D)
+    let promo_ok = match numerics.promote_dtype(Float16D, BFloat16D) {
+        Ok(d) => numerics.dtype_eq(d, Float32D)
         Err(_) => false
     }
-    let promo_reject_ok = match promote_dtype(Int64D, UInt64D) {
+    let promo_reject_ok = match numerics.promote_dtype(Int64D, UInt64D) {
         Ok(_) => false
         Err(_) => true
     }
-    let numel_ok = match checked_numel([]) { Ok(v) => v == 1, Err(_) => false } &&
-        match checked_numel([3, 0, 5]) { Ok(v) => v == 0, Err(_) => false } &&
-        match checked_numel([-1, 4]) { Ok(_) => false, Err(_) => true }
+    let numel_ok = match numerics.checked_numel([]) { Ok(v) => v == 1, Err(_) => false } &&
+        match numerics.checked_numel([3, 0, 5]) { Ok(v) => v == 0, Err(_) => false } &&
+        match numerics.checked_numel([-1, 4]) { Ok(_) => false, Err(_) => true }
 
     // 2^24 cancellation test: [2^24, 1, -2^24] · [1, 1, 1]
     // StrictFloat32 => 0.0, WideFloat64 => 1.0!
     let va List[Float32] = [16777216.0 as Float32, 1.0 as Float32, -16777216.0 as Float32]
     let vb List[Float32] = [1.0 as Float32, 1.0 as Float32, 1.0 as Float32]
-    let m32 = match matmul_f32_contract(va, vb, 1, 3, 1, StrictFloat32) {
+    let m32 = match numerics.matmul_f32_contract(va, vb, 1, 3, 1, StrictFloat32) {
         Ok(v) => v[0] as Float
         Err(_) => -99.0
     }
-    let m64 = match matmul_f32_contract(va, vb, 1, 3, 1, WideFloat64) {
+    let m64 = match numerics.matmul_f32_contract(va, vb, 1, 3, 1, WideFloat64) {
         Ok(v) => v[0] as Float
         Err(_) => -99.0
     }
-    let empty_mean_err = match reduce_mean_f64([]) {
+    let empty_mean_err = match numerics.reduce_mean_f64([]) {
         Ok(_) => false
         Err(_) => true
     }
     let s1_ok = promo_ok && promo_reject_ok && numel_ok &&
-        approx_eq_tol(m32, 0.0, 0.000001, 0.0) &&
-        approx_eq_tol(m64, 1.0, 0.000001, 0.0) &&
-        reduce_sum_f64_kahan([]) == 0.0 && empty_mean_err
+        numerics.approx_eq_tol(m32, 0.0, 0.000001, 0.0) &&
+        numerics.approx_eq_tol(m64, 1.0, 0.000001, 0.0) &&
+        numerics.reduce_sum_f64_kahan([]) == 0.0 && empty_mean_err
 
     // =========================================================================
     // Stage 2: ExecutionPlan/StageReceipt, LU & Cholesky Solve, FFT/DFT
     // =========================================================================
-    let caps List[DeviceCap] = [
-        DeviceCap { name = "metal0", supports_f64 = false, supports_f16 = true, supports_bf16 = true, max_mem_bytes = 1048576, is_gpu = true },
-        DeviceCap { name = "cpu0", supports_f64 = true, supports_f16 = true, supports_bf16 = true, max_mem_bytes = 16777216, is_gpu = false },
+    let caps List[numerics.DeviceCap] = [
+        numerics.DeviceCap { name = "metal0", supports_f64 = false, supports_f16 = true, supports_bf16 = true, max_mem_bytes = 1048576, is_gpu = true },
+        numerics.DeviceCap { name = "cpu0", supports_f64 = true, supports_f16 = true, supports_bf16 = true, max_mem_bytes = 16777216, is_gpu = false },
     ]
-    let graph List[OpRequirement] = [
-        OpRequirement { node_id = 0, op_name = "proj_f32", required_dtype = Float32D, required_accum = StrictFloat32, workspace_bytes = 1024, tensor_bytes = 4096 },
-        OpRequirement { node_id = 1, op_name = "totals_f64", required_dtype = Float32D, required_accum = WideFloat64, workspace_bytes = 2048, tensor_bytes = 8192 },
+    let graph List[numerics.OpRequirement] = [
+        numerics.OpRequirement { node_id = 0, op_name = "proj_f32", required_dtype = Float32D, required_accum = StrictFloat32, workspace_bytes = 1024, tensor_bytes = 4096 },
+        numerics.OpRequirement { node_id = 1, op_name = "totals_f64", required_dtype = Float32D, required_accum = WideFloat64, workspace_bytes = 2048, tensor_bytes = 8192 },
     ]
-    let allow_pol = PlacementPolicy { keep_on_device = false, forbid_host_copy = false, pinned_device = "" }
-    let forbid_pol = PlacementPolicy { keep_on_device = false, forbid_host_copy = true, pinned_device = "" }
-    let plan_ok = match plan_graph(graph, caps, "metal0", allow_pol) {
+    let allow_pol = numerics.PlacementPolicy { keep_on_device = false, forbid_host_copy = false, pinned_device = "" }
+    let forbid_pol = numerics.PlacementPolicy { keep_on_device = false, forbid_host_copy = true, pinned_device = "" }
+    let plan_ok = match numerics.plan_graph(graph, caps, "metal0", allow_pol) {
         Ok(p) => len(p.stages) == 2 && p.stages[0].backend_name == "metal0" && p.stages[1].backend_name == "cpu0" && p.total_copied_bytes == 8192
         Err(_) => false
     }
-    let forbid_ok = match plan_graph(graph, caps, "metal0", forbid_pol) {
+    let forbid_ok = match numerics.plan_graph(graph, caps, "metal0", forbid_pol) {
         Ok(_) => false
         Err(_) => true
     }
@@ -6629,61 +6633,61 @@ pub fn main() Int {
     // LU solve: [2,1,-1; -3,-1,2; -2,1,2] x = [8,-11,-3] => x = [2, 3, -1]
     let lu_a List[Float] = [2.0, 1.0, -1.0, -3.0, -1.0, 2.0, -2.0, 1.0, 2.0]
     let lu_b List[Float] = [8.0, -11.0, -3.0]
-    let lu_ok = match lu_solve(lu_a, lu_b, 3) {
-        Ok(r) => approx_eq_tol(r.x[0], 2.0, 0.0000000001, 0.0000000001) &&
-            approx_eq_tol(r.x[1], 3.0, 0.0000000001, 0.0000000001) &&
-            approx_eq_tol(r.x[2], -1.0, 0.0000000001, 0.0000000001) &&
+    let lu_ok = match linalg.lu_solve(lu_a, lu_b, 3) {
+        Ok(r) => numerics.approx_eq_tol(r.x[0], 2.0, 0.0000000001, 0.0000000001) &&
+            numerics.approx_eq_tol(r.x[1], 3.0, 0.0000000001, 0.0000000001) &&
+            numerics.approx_eq_tol(r.x[2], -1.0, 0.0000000001, 0.0000000001) &&
             r.scaled_residual < 0.000000000001
         Err(_) => false
     }
-    let lu_sing_ok = match lu_solve([1.0, 2.0, 2.0, 4.0], [1.0, 2.0], 2) {
+    let lu_sing_ok = match linalg.lu_solve([1.0, 2.0, 2.0, 4.0], [1.0, 2.0], 2) {
         Ok(_) => false
         Err(_) => true
     }
     // Cholesky solve on SPD matrix
     let spd_a List[Float] = [4.0, 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0]
     let spd_b List[Float] = [20.0, 62.0, -59.0]
-    let chol_ok = match cholesky_solve(spd_a, spd_b, 3) {
+    let chol_ok = match linalg.cholesky_solve(spd_a, spd_b, 3) {
         Ok(r) => r.scaled_residual < 0.000000000001
         Err(_) => false
     }
-    let chol_neg_ok = match cholesky_solve([1.0, 2.0, 2.0, 1.0], [1.0, 1.0], 2) {
+    let chol_neg_ok = match linalg.cholesky_solve([1.0, 2.0, 2.0, 1.0], [1.0, 1.0], 2) {
         Ok(_) => false
         Err(_) => true
     }
 
     // FFT radix-2 vs direct DFT reference + IFFT roundtrip + Parseval + odd-length DFT
-    let sig List[Complex] = [
-        c_new(1.0, 0.0), c_new(2.0, -1.0), c_new(-0.5, 0.5), c_new(0.25, 1.0),
-        c_new(-1.5, 0.0), c_new(0.75, -0.25), c_new(0.0, 2.0), c_new(1.25, -0.5),
+    let sig List[fft.Complex] = [
+        fft.c_new(1.0, 0.0), fft.c_new(2.0, -1.0), fft.c_new(-0.5, 0.5), fft.c_new(0.25, 1.0),
+        fft.c_new(-1.5, 0.0), fft.c_new(0.75, -0.25), fft.c_new(0.0, 2.0), fft.c_new(1.25, -0.5),
     ]
-    let dft8 = dft_reference(sig, false)
-    let fft8 = match fft_radix2(sig, false) {
+    let dft8 = fft.dft_reference(sig, false)
+    let fft8 = match fft.fft_radix2(sig, false) {
         Ok(v) => v
         Err(_) => []
     }
-    let ifft8 = match fft_radix2(fft8, true) {
+    let ifft8 = match fft.fft_radix2(fft8, true) {
         Ok(v) => v
         Err(_) => []
     }
     var fft_match = len(fft8) == 8 && len(ifft8) == 8
     var fi = 0
     while fi < 8 && fft_match {
-        if !approx_eq_tol(fft8[fi].re, dft8[fi].re, 0.0000000001, 0.0000000001) ||
-            !approx_eq_tol(fft8[fi].im, dft8[fi].im, 0.0000000001, 0.0000000001) ||
-            !approx_eq_tol(ifft8[fi].re, sig[fi].re, 0.0000000001, 0.0000000001) ||
-            !approx_eq_tol(ifft8[fi].im, sig[fi].im, 0.0000000001, 0.0000000001)
+        if !numerics.approx_eq_tol(fft8[fi].re, dft8[fi].re, 0.0000000001, 0.0000000001) ||
+            !numerics.approx_eq_tol(fft8[fi].im, dft8[fi].im, 0.0000000001, 0.0000000001) ||
+            !numerics.approx_eq_tol(ifft8[fi].re, sig[fi].re, 0.0000000001, 0.0000000001) ||
+            !numerics.approx_eq_tol(ifft8[fi].im, sig[fi].im, 0.0000000001, 0.0000000001)
         {
             fft_match = false
         }
         fi += 1
     }
-    let parseval_ok = approx_eq_tol(fft_energy(sig), fft_energy(fft8) / 8.0, 0.0000000001, 0.0000000001)
-    let odd_sig List[Complex] = [c_new(1.0, 0.0), c_new(-2.0, 1.0), c_new(0.5, -0.5), c_new(3.0, 0.0), c_new(-1.0, 2.0)]
-    let odd_rt = dft_reference(dft_reference(odd_sig, false), true)
-    let odd_ok = approx_eq_tol(odd_rt[2].re, 0.5, 0.0000000001, 0.0000000001) &&
-        approx_eq_tol(odd_rt[2].im, -0.5, 0.0000000001, 0.0000000001)
-    let fft_nonpow2_err = match fft_radix2(odd_sig, false) {
+    let parseval_ok = numerics.approx_eq_tol(fft.fft_energy(sig), fft.fft_energy(fft8) / 8.0, 0.0000000001, 0.0000000001)
+    let odd_sig List[fft.Complex] = [fft.c_new(1.0, 0.0), fft.c_new(-2.0, 1.0), fft.c_new(0.5, -0.5), fft.c_new(3.0, 0.0), fft.c_new(-1.0, 2.0)]
+    let odd_rt = fft.dft_reference(fft.dft_reference(odd_sig, false), true)
+    let odd_ok = numerics.approx_eq_tol(odd_rt[2].re, 0.5, 0.0000000001, 0.0000000001) &&
+        numerics.approx_eq_tol(odd_rt[2].im, -0.5, 0.0000000001, 0.0000000001)
+    let fft_nonpow2_err = match fft.fft_radix2(odd_sig, false) {
         Ok(_) => false
         Err(_) => true
     }
@@ -6697,10 +6701,10 @@ pub fn main() Int {
     let rx List[Float] = [0.002, -0.003, 0.005, -0.001, 0.004, -0.004, 0.002, -0.001, 0.003, -0.002]
     let rw List[Float] = [1.1, 0.9, 1.3, 0.8, 1.2]
     let rdy List[Float] = [0.5, -0.3, 0.7, -0.2, 0.4, -0.6, 0.1, 0.8, -0.5, 0.2]
-    let reps PosFloat = 0.00001
-    let rg = match rmsnorm_vjp(rx, rw, rdy, 2, 5, reps) {
+    let reps tensor.PosFloat = 0.00001
+    let rg = match train.rmsnorm_vjp(rx, rw, rdy, 2, 5, reps) {
         Ok(g) => g
-        Err(_) => RmsNormGrad { dx = [], dw = [] }
+        Err(_) => train.RmsNormGrad { dx = [], dw = [] }
     }
     var vjp_fd_ok = len(rg.dx) == 10 && len(rg.dw) == 5
     let fd_h = 0.000001
@@ -6711,7 +6715,7 @@ pub fn main() Int {
         xp[xi] = rx[xi] + fd_h
         xm[xi] = rx[xi] - fd_h
         let num_dx = (rmsnorm_scalar_loss(xp, rw, rdy, 2, 5, reps) - rmsnorm_scalar_loss(xm, rw, rdy, 2, 5, reps)) / (2.0 * fd_h)
-        if !approx_eq_tol(rg.dx[xi], num_dx, 0.00001, 0.0001) {
+        if !numerics.approx_eq_tol(rg.dx[xi], num_dx, 0.00001, 0.0001) {
             vjp_fd_ok = false
         }
         xi += 1
@@ -6723,80 +6727,80 @@ pub fn main() Int {
         wp[wi] = rw[wi] + fd_h
         wm[wi] = rw[wi] - fd_h
         let num_dw = (rmsnorm_scalar_loss(rx, wp, rdy, 2, 5, reps) - rmsnorm_scalar_loss(rx, wm, rdy, 2, 5, reps)) / (2.0 * fd_h)
-        if !approx_eq_tol(rg.dw[wi], num_dw, 0.00001, 0.0001) {
+        if !numerics.approx_eq_tol(rg.dw[wi], num_dw, 0.00001, 0.0001) {
             vjp_fd_ok = false
         }
         wi += 1
     }
-    let bad_ops List[OpRegistration] = [OpRegistration { name = "custom_no_grad", version = 1, has_vjp = false, supports_f32 = true, supports_f64 = false }]
-    let vjp_reg_ok = match validate_training_ops([rmsnorm_op_spec()]) { Ok(c) => c == 1, Err(_) => false } &&
-        match validate_training_ops(bad_ops) { Ok(_) => false, Err(_) => true }
+    let bad_ops List[train.OpRegistration] = [train.OpRegistration { name = "custom_no_grad", version = 1, has_vjp = false, supports_f32 = true, supports_f64 = false }]
+    let vjp_reg_ok = match train.validate_training_ops([train.rmsnorm_op_spec()]) { Ok(c) => c == 1, Err(_) => false } &&
+        match train.validate_training_ops(bad_ops) { Ok(_) => false, Err(_) => true }
 
     // Mixed-precision step + overflow skip + checkpoint save/restore
     let tgt List[Float] = [0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5]
     var w_train = rw
-    var adam_st = adamw_state_new(5)
+    var adam_st = tensor.adamw_state_new(5)
     var scale = 1024.0
-    var consumed NonNegative = 0
-    var committed NonNegative = 0
-    let rkey = rng_key_new(2026)
-    let st1 = match rmsnorm_amp_train_step(rx, tgt, 2, 5, reps, w_train, adam_st, scale, consumed, committed, rkey, 0.8, 0.01, false) {
+    var consumed types.NonNegative = 0
+    var committed types.NonNegative = 0
+    let rkey = train.rng_key_new(2026)
+    let st1 = match train.rmsnorm_amp_train_step(rx, tgt, 2, 5, reps, w_train, adam_st, scale, consumed, committed, rkey, 0.8, 0.01, false) {
         Ok(rec) => !rec.skipped_overflow && rec.consumed_batches == 1 && rec.committed_steps == 1
         Err(_) => false
     }
     let w_before_ovf = w_train[0]
-    let st2 = match rmsnorm_amp_train_step(rx, tgt, 2, 5, reps, w_train, adam_st, scale, consumed, committed, rkey, 0.8, 0.01, true) {
+    let st2 = match train.rmsnorm_amp_train_step(rx, tgt, 2, 5, reps, w_train, adam_st, scale, consumed, committed, rkey, 0.8, 0.01, true) {
         Ok(rec) => rec.skipped_overflow && rec.consumed_batches == 2 && rec.committed_steps == 1 &&
-            approx_eq_tol(rec.scale, 512.0, 0.001, 0.0) && approx_eq_tol(w_train[0], w_before_ovf, 0.0000000001, 0.0)
+            numerics.approx_eq_tol(rec.scale, 512.0, 0.001, 0.0) && numerics.approx_eq_tol(w_train[0], w_before_ovf, 0.0000000001, 0.0)
         Err(_) => false
     }
-    let ckpt = checkpoint_save(committed, consumed, scale, 2026, w_train, adam_st)
-    let ckpt_ok = match checkpoint_validate_restore(ckpt, 5) {
+    let ckpt = train.checkpoint_save(committed, consumed, scale, 2026, w_train, adam_st)
+    let ckpt_ok = match train.checkpoint_validate_restore(ckpt, 5) {
         Ok(c) => c.committed_steps == 1 && c.consumed_batches == 2
         Err(_) => false
     }
 
     // DLPack + SafeTensors + ONNX interop validation
-    let valid_dl = DLViewDesc {
+    let valid_dl = interop.DLViewDesc {
         dtype = Float16D, device_type = 1, shape = [2, 4], strides = [4, 1],
         byte_offset = 0, buffer_bytes = 16, writable = true,
         producer_stream_id = 0, consumer_stream_id = 0, stream_synced = true, active_consumers = 2,
     }
-    let bcast_dl = DLViewDesc {
+    let bcast_dl = interop.DLViewDesc {
         dtype = Float16D, device_type = 1, shape = [2, 4], strides = [0, 1],
         byte_offset = 0, buffer_bytes = 16, writable = true,
         producer_stream_id = 0, consumer_stream_id = 0, stream_synced = true, active_consumers = 1,
     }
-    let unsync_dl = DLViewDesc {
+    let unsync_dl = interop.DLViewDesc {
         dtype = Float16D, device_type = 1, shape = [2, 4], strides = [4, 1],
         byte_offset = 0, buffer_bytes = 16, writable = false,
         producer_stream_id = 1, consumer_stream_id = 2, stream_synced = false, active_consumers = 1,
     }
-    let (c_rem1, free1) = dlpack_release_consumer(2)
-    let (c_rem2, free2) = dlpack_release_consumer(1)
-    let dl_ok = match dlpack_validate_zero_copy(valid_dl, true, false) { Ok(b) => b == 16, Err(_) => false } &&
-        match dlpack_validate_zero_copy(bcast_dl, true, false) { Ok(_) => false, Err(_) => true } &&
-        match dlpack_validate_zero_copy(unsync_dl, false, false) { Ok(_) => false, Err(_) => true } &&
+    let (c_rem1, free1) = interop.dlpack_release_consumer(2)
+    let (c_rem2, free2) = interop.dlpack_release_consumer(1)
+    let dl_ok = match interop.dlpack_validate_zero_copy(valid_dl, true, false) { Ok(b) => b == 16, Err(_) => false } &&
+        match interop.dlpack_validate_zero_copy(bcast_dl, true, false) { Ok(_) => false, Err(_) => true } &&
+        match interop.dlpack_validate_zero_copy(unsync_dl, false, false) { Ok(_) => false, Err(_) => true } &&
         c_rem1 == 1 && !free1 && c_rem2 == 0 && free2
 
-    let st_raw = safetensors_encode_f16(["w"], [[2]], [[1.5 as Float16, -2.5 as Float16]])
-    let st_ok = match safetensors_parse(st_raw) {
+    let st_raw = safetensors.safetensors_encode_f16(["w"], [[2]], [[1.5 as Float16, -2.5 as Float16]])
+    let st_ok = match safetensors.safetensors_parse(st_raw) {
         Ok(sf) => len(sf.entries) == 1 && sf.entries[0].dtype == "F16" && len(sf.entries[0].shape) == 1 && sf.entries[0].shape[0] == 2 &&
-            match safetensors_get_f16(sf, "w") {
-                Ok(xs) => len(xs) == 2 && approx_eq_tol(xs[0] as Float, 1.5, 0.001, 0.0) && approx_eq_tol(xs[1] as Float, -2.5, 0.001, 0.0)
+            match safetensors.safetensors_get_f16(sf, "w") {
+                Ok(xs) => len(xs) == 2 && numerics.approx_eq_tol(xs[0] as Float, 1.5, 0.001, 0.0) && numerics.approx_eq_tol(xs[1] as Float, -2.5, 0.001, 0.0)
                 Err(_) => false
             }
         Err(_) => false
     }
-    let onnx_good List[OnnxNodeDesc] = [
-        OnnxNodeDesc { node_id = 0, op_type = "MatMul", opset = 19, is_quantized = false, has_scale = false, has_zero_point = false },
-        OnnxNodeDesc { node_id = 1, op_type = "QuantizeLinear", opset = 19, is_quantized = true, has_scale = true, has_zero_point = true },
+    let onnx_good List[interop.OnnxNodeDesc] = [
+        interop.OnnxNodeDesc { node_id = 0, op_type = "MatMul", opset = 19, is_quantized = false, has_scale = false, has_zero_point = false },
+        interop.OnnxNodeDesc { node_id = 1, op_type = "QuantizeLinear", opset = 19, is_quantized = true, has_scale = true, has_zero_point = true },
     ]
-    let onnx_bad List[OnnxNodeDesc] = [
-        OnnxNodeDesc { node_id = 0, op_type = "QuantizeLinear", opset = 19, is_quantized = true, has_scale = true, has_zero_point = false },
+    let onnx_bad List[interop.OnnxNodeDesc] = [
+        interop.OnnxNodeDesc { node_id = 0, op_type = "QuantizeLinear", opset = 19, is_quantized = true, has_scale = true, has_zero_point = false },
     ]
-    let onnx_ok = match onnx_validate_graph(onnx_good, 13, 21) { Ok(c) => c == 2, Err(_) => false } &&
-        match onnx_validate_graph(onnx_bad, 13, 21) { Ok(_) => false, Err(_) => true }
+    let onnx_ok = match interop.onnx_validate_graph(onnx_good, 13, 21) { Ok(c) => c == 2, Err(_) => false } &&
+        match interop.onnx_validate_graph(onnx_bad, 13, 21) { Ok(_) => false, Err(_) => true }
     let s3_ok = vjp_fd_ok && vjp_reg_ok && st1 && st2 && ckpt_ok && dl_ok && st_ok && onnx_ok
 
     // =========================================================================
@@ -6804,27 +6808,27 @@ pub fn main() Int {
     // =========================================================================
     // Rank 0 processed 3 samples (avg grad [2.0, 4.0]), Rank 1 processed 1 sample (avg grad [6.0, 0.0])
     // Weighted global grad MUST equal [(3*2 + 1*6)/4, (3*4 + 1*0)/4] = [3.0, 3.0]!
-    let dp_ok_ranks List[RankGrad] = [
-        RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
-        RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = false, device_lost = false },
+    let dp_ok_ranks List[train.RankGrad] = [
+        train.RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
+        train.RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = false, device_lost = false },
     ]
-    let dp_ovf_ranks List[RankGrad] = [
-        RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
-        RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = true, device_lost = false },
+    let dp_ovf_ranks List[train.RankGrad] = [
+        train.RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
+        train.RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = true, device_lost = false },
     ]
-    let dp_fail_ranks List[RankGrad] = [
-        RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
-        RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = false, device_lost = true },
+    let dp_fail_ranks List[train.RankGrad] = [
+        train.RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
+        train.RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = false, device_lost = true },
     ]
-    let dp_sync_ok = match dp_allreduce_weighted(dp_ok_ranks) {
-        Synced(g, total) => total == 4 && approx_eq_tol(g[0], 3.0, 0.0000000001, 0.0) && approx_eq_tol(g[1], 3.0, 0.0000000001, 0.0)
+    let dp_sync_ok = match train.dp_allreduce_weighted(dp_ok_ranks) {
+        Synced(g, total) => total == 4 && numerics.approx_eq_tol(g[0], 3.0, 0.0000000001, 0.0) && numerics.approx_eq_tol(g[1], 3.0, 0.0000000001, 0.0)
         _ => false
     }
-    let dp_ovf_ok = match dp_allreduce_weighted(dp_ovf_ranks) {
+    let dp_ovf_ok = match train.dp_allreduce_weighted(dp_ovf_ranks) {
         AllRanksSkipOverflow => true
         _ => false
     }
-    let dp_fail_ok = match dp_allreduce_weighted(dp_fail_ranks) {
+    let dp_fail_ok = match train.dp_allreduce_weighted(dp_fail_ranks) {
         GroupAbortRecover(r, _) => r == 1
         _ => false
     }
@@ -6883,38 +6887,38 @@ fn step1_for_iterator_op_overload_and_mutable_closures() {
         .parent()
         .unwrap();
     let src = r#"
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/core/iter.taut"
-import "std/collections/map.taut"
-import "std/collections/set.taut"
-import "std/collections/deque.taut"
-import "std/collections/ordered_map.taut"
+import std.core.types
+import std.core.ops
+import std.core.iter
+import std.collections.map
+import std.collections.set
+import std.collections.deque
+import std.collections.ordered_map
 
 pub record Vec2 {
     x Int
     y Int
 }
 
-impl Add for Vec2 {
+impl ops.Add for Vec2 {
     pub pure fn add(self, other Vec2) Vec2 {
         Vec2 { x = self.x + other.x, y = self.y + other.y }
     }
 }
 
-impl Sub for Vec2 {
+impl ops.Sub for Vec2 {
     pub pure fn sub(self, other Vec2) Vec2 {
         Vec2 { x = self.x - other.x, y = self.y - other.y }
     }
 }
 
-impl Mul for Vec2 {
+impl ops.Mul for Vec2 {
     pub pure fn mul(self, other Vec2) Vec2 {
         Vec2 { x = self.x * other.x, y = self.y * other.y }
     }
 }
 
-impl Div for Vec2 {
+impl ops.Div for Vec2 {
     pub pure fn div(self, other Vec2) Vec2 {
         let dx = if other.x == 0 { 1 } else { other.x }
         let dy = if other.y == 0 { 1 } else { other.y }
@@ -6922,7 +6926,7 @@ impl Div for Vec2 {
     }
 }
 
-impl Neg for Vec2 {
+impl ops.Neg for Vec2 {
     pub pure fn neg(self) Vec2 {
         Vec2 { x = -self.x, y = -self.y }
     }
@@ -6932,7 +6936,7 @@ pub record Grid {
     cells List[Int]
 }
 
-impl Index for Grid {
+impl ops.Index for Grid {
     type Key = Int
     type Output = Int
     pub pure fn index(self, key Int) Int {
@@ -6950,7 +6954,7 @@ pub record StepIter {
     step Int
 }
 
-impl Iterator for StepIter {
+impl iter.Iterator for StepIter {
     type Item = Int
     pub pure fn next(inout self) Option[Int] {
         if self.cur >= self.limit {
@@ -6974,7 +6978,7 @@ pub fn main() Int {
         s1 += x
     }
     // s1 == 10 + 30 == 40
-    var m Map[Text, Int] = Map.new()
+    var m map.Map[Text, Int] = map.Map.new()
     m.set("a", 5)
     m.set("b", 7)
     var map_sum = 0
@@ -6984,7 +6988,7 @@ pub fn main() Int {
         }
     }
     // map_sum == 12
-    var om OrderedMap[Int, Int] = OrderedMap.new()
+    var om ordered_map.OrderedMap[Int, Int] = ordered_map.OrderedMap.new()
     om.set(3, 30)
     om.set(1, 10)
     om.set(2, 20)
@@ -6995,7 +6999,7 @@ pub fn main() Int {
         pos += 1
     }
     // sorted order: (1,10)*pos1=11, (2,20)*pos2=24, (3,30)*pos3=39 => 74
-    var st Set[Int] = Set.new()
+    var st set.Set[Int] = set.Set.new()
     st.insert(2)
     st.insert(4)
     st.insert(6)
@@ -7003,7 +7007,7 @@ pub fn main() Int {
     for v in st.iter() {
         set_sum += v
     }
-    var dq Deque[Int] = Deque.new()
+    var dq deque.Deque[Int] = deque.Deque.new()
     dq.push_back(3)
     dq.push_back(5)
     var dq_sum = 0
@@ -7110,14 +7114,15 @@ fn step2_os_fs_net_compress_timezone_e2e() {
 
     let src = format!(
         r#"
-import "std/core/types.taut"
-import "std/os/fs.taut" as fs
-import "std/os/io.taut"
-import "std/os/env.taut"
-import "std/os/process.taut"
-import "std/os/net.taut"
-import "std/time/time.taut"
-import "std/encoding/compress.taut"
+import std.core.types
+import std.os.fs
+import std.os.io
+import std.os.env
+import std.os.process
+import std.os.net
+import std.time.time
+import std.encoding.compress
+import std.text.text
 
 pub fn main() Int {{
     let base = "{tmp_base_str}"
@@ -7132,9 +7137,9 @@ pub fn main() Int {{
             let payload = text_to_bytes("ABCDEFGH")
             let w1 = match f.write(payload) {{ Ok(n) => n, Err(_) => -1 }}
             let fl = f.flush()
-            let s1 = match f.seek(2, SEEK_START) {{ Ok(p) => p, Err(_) => -1 }}
+            let s1 = match f.seek(2, fs.SEEK_START) {{ Ok(p) => p, Err(_) => -1 }}
             let chunk = f.read(4)
-            let s2 = match f.seek(-2, SEEK_END) {{ Ok(p) => p, Err(_) => -1 }}
+            let s2 = match f.seek(-2, fs.SEEK_END) {{ Ok(p) => p, Err(_) => -1 }}
             let tail = f.read(2)
             let cl = f.close()
             f_ok = w1 == 8 && fl && s1 == 2 && bytes_to_text(chunk) == "CDEF" && s2 == 6 && bytes_to_text(tail) == "GH" && cl
@@ -7148,21 +7153,21 @@ pub fn main() Int {{
     let fs_ok = mk_ok && f_ok && st.exists && st.is_file && !st.is_dir && st.size == 8 && st.mtime_ms > 0 && ren_ok && len(entries) == 1 && entries[0] == "bin_renamed.dat"
 
     // 2. Env.set + Direct non-shell Process.spawn_capture (stdout & stderr separate!)
-    let env_ok = Env.set("TAUT_STEP2_KEY", "hello_env") && match Env.get("TAUT_STEP2_KEY") {{
+    let env_ok = env.Env.set("TAUT_STEP2_KEY", "hello_env") && match env.Env.get("TAUT_STEP2_KEY") {{
         Some(v) => v == "hello_env"
         None => false
     }}
-    let cmd = Process.spawn_capture("/bin/echo", ["alpha;not_shell", "beta"])
+    let cmd = process.Process.spawn_capture("/bin/echo", ["alpha;not_shell", "beta"])
     let proc_ok = env_ok && cmd.is_ok() && cmd.stdout == "alpha;not_shell beta\n" && cmd.stderr == ""
 
     // 3. UDP loopback + DNS lookup + Unix Domain Socket loopback
     var udp_ok = false
-    match udp_bind("127.0.0.1:0") {{
+    match net.udp_bind("127.0.0.1:0") {{
         Ok(srv) => {{
             let port = srv.local_port()
-            match udp_bind("127.0.0.1:0") {{
+            match net.udp_bind("127.0.0.1:0") {{
                 Ok(cli) => {{
-                    let sent = cli.send_to(text_to_bytes("ping-udp"), "127.0.0.1:" ++ int_to_text(port))
+                    let sent = cli.send_to(text_to_bytes("ping-udp"), "127.0.0.1:" ++ text.int_to_text(port))
                     let (recv_b, peer) = srv.recv_from(64)
                     udp_ok = sent == 8 && bytes_to_text(recv_b) == "ping-udp" && len(peer) > 0
                     cli.close()
@@ -7173,14 +7178,14 @@ pub fn main() Int {{
         }}
         Err(_) => {{}}
     }}
-    let dns = dns_lookup("localhost")
+    let dns = net.dns_lookup("localhost")
     let dns_ok = len(dns) >= 1
 
     var unix_ok = false
     let sock_path = base ++ "/ipc.sock"
-    match unix_listen(sock_path) {{
+    match net.unix_listen(sock_path) {{
         Ok(ul) => {{
-            match unix_connect(sock_path) {{
+            match net.unix_connect(sock_path) {{
                 Ok(uc) => {{
                     match ul.accept() {{
                         Ok(us) => {{
@@ -7202,22 +7207,22 @@ pub fn main() Int {{
     let net_ok = udp_ok && dns_ok && unix_ok
 
     // 4. TimeZone (IANA + US DST winter vs summer) & ZonedDateTime RFC3339
-    let wall_ok = now_unix_secs() > 1700000000
-    let tz_ny = match TimeZone.from_iana("America/New_York") {{
+    let wall_ok = time.now_unix_secs() > 1700000000
+    let tz_ny = match time.TimeZone.from_iana("America/New_York") {{
         Ok(tz) => tz
-        Err(_) => TimeZone.utc()
+        Err(_) => time.TimeZone.utc()
     }}
-    let tz_sh = match TimeZone.from_iana("Asia/Shanghai") {{
+    let tz_sh = match time.TimeZone.from_iana("Asia/Shanghai") {{
         Ok(tz) => tz
-        Err(_) => TimeZone.utc()
+        Err(_) => time.TimeZone.utc()
     }}
     // 2025-01-15T12:00:00Z (winter -> EST -05:00) vs 2025-07-15T12:00:00Z (summer -> EDT -04:00)
-    let winter_ts = datetime_to_unix_secs(DateTime {{ year = 2025, month = 1, day = 15, hour = 12, minute = 0, second = 0 }})
-    let summer_ts = datetime_to_unix_secs(DateTime {{ year = 2025, month = 7, day = 15, hour = 12, minute = 0, second = 0 }})
-    let z_win = ZonedDateTime.from_unix_secs(winter_ts, tz_ny)
-    let z_sum = ZonedDateTime.from_unix_secs(summer_ts, tz_ny)
+    let winter_ts = time.datetime_to_unix_secs(time.DateTime {{ year = 2025, month = 1, day = 15, hour = 12, minute = 0, second = 0 }})
+    let summer_ts = time.datetime_to_unix_secs(time.DateTime {{ year = 2025, month = 7, day = 15, hour = 12, minute = 0, second = 0 }})
+    let z_win = time.ZonedDateTime.from_unix_secs(winter_ts, tz_ny)
+    let z_sum = time.ZonedDateTime.from_unix_secs(summer_ts, tz_ny)
     let z_sh = z_sum.in_zone(tz_sh)
-    let parsed_ok = match ZonedDateTime.parse_rfc3339_zoned("2025-07-15T20:00:00+08:00") {{
+    let parsed_ok = match time.ZonedDateTime.parse_rfc3339_zoned("2025-07-15T20:00:00+08:00") {{
         Ok(zp) => zp.to_unix_secs() == summer_ts
         Err(_) => false
     }}
@@ -7229,28 +7234,28 @@ pub fn main() Int {{
     // 5. Pure Taut GZIP & Zlib compression + real OS `/usr/bin/gzip` roundtrip interop!
     let msg = "Taut verified compression: repeat repeat repeat repeat repeat 0123456789 0123456789!"
     let raw = text_to_bytes(msg)
-    let gz = gzip_compress(raw)
+    let gz = compress.gzip_compress(raw)
     let gz_smaller = bytes_len(gz) < bytes_len(raw)
-    let gz_rt = match gzip_decompress(gz) {{
+    let gz_rt = match compress.gzip_decompress(gz) {{
         Ok(b) => bytes_to_text(b) == msg
         Err(_) => false
     }}
-    let zl = zlib_compress(raw)
-    let zl_rt = match zlib_decompress(zl) {{
+    let zl = compress.zlib_compress(raw)
+    let zl_rt = match compress.zlib_decompress(zl) {{
         Ok(b) => bytes_to_text(b) == msg
         Err(_) => false
     }}
     // Write Taut `.gz` -> decompress with real system `gzip -dc`
     let gz_path = sub ++ "/taut_out.gz"
     let _ = fs.write_bytes(gz_path, gz)
-    let sys_gunzip = Process.spawn_capture("/usr/bin/gzip", ["-dc", gz_path])
+    let sys_gunzip = process.Process.spawn_capture("/usr/bin/gzip", ["-dc", gz_path])
     let interop_out_ok = sys_gunzip.is_ok() && sys_gunzip.stdout == msg
     // Compress a text file with real system `gzip -k -f` -> decompress with Taut `gzip_decompress`!
     let sys_plain = sub ++ "/sys_in.txt"
     let _ = fs.write(sys_plain, msg ++ msg ++ msg)
-    let sys_gzip = Process.spawn_capture("/usr/bin/gzip", ["-k", "-f", sys_plain])
+    let sys_gzip = process.Process.spawn_capture("/usr/bin/gzip", ["-k", "-f", sys_plain])
     let interop_in_ok = sys_gzip.is_ok() && match fs.read_bytes(sys_plain ++ ".gz") {{
-        Ok(sys_gz_bytes) => match gzip_decompress(sys_gz_bytes) {{
+        Ok(sys_gz_bytes) => match compress.gzip_decompress(sys_gz_bytes) {{
             Ok(dec) => bytes_to_text(dec) == (msg ++ msg ++ msg)
             Err(_) => false
         }}
@@ -7266,7 +7271,7 @@ pub fn main() Int {{
     if net_ok {{ score += 300 }}
     if tz_ok {{ score += 40 }}
     if comp_ok {{ score += 5 }}
-    println("SCORE=" ++ int_to_text(score))
+    io.println("SCORE=" ++ text.int_to_text(score))
     if score == 12345 {{ 0 }} else {{ score }}
 }}
 "#,
@@ -7486,14 +7491,14 @@ fn step5_drop_raii_and_weak_cycle_breaking() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap().parent().unwrap();
     let src = r#"
-import "std/core/ops.taut"
+import std.core.ops
 
 record Resource {
     id Int,
     log AtomicInt,
 }
 
-impl Drop for Resource {
+impl ops.Drop for Resource {
     pub fn drop(inout self) {
         let _ = atomic_fetch_add(self.log, self.id, 0)
     }
@@ -7504,7 +7509,7 @@ record Guard[T] {
     log AtomicInt,
 }
 
-impl[T] Drop for Guard[T] {
+impl[T] ops.Drop for Guard[T] {
     pub fn drop(inout self) {
         let _ = atomic_fetch_add(self.log, 1000, 0)
     }
@@ -7515,7 +7520,7 @@ enum Handle {
     Closed(AtomicInt),
 }
 
-impl Drop for Handle {
+impl ops.Drop for Handle {
     pub fn drop(inout self) {
         match self {
             Open(code, log) => {
@@ -7535,7 +7540,7 @@ record Node {
     parent Mutex[Option[Weak[Node]]],
 }
 
-impl Drop for Node {
+impl ops.Drop for Node {
     pub fn drop(inout self) {
         let _ = atomic_fetch_add(self.dropped, self.id, 0)
     }
@@ -8055,21 +8060,21 @@ fn stdlib_raii_drop_handles_auto_close_and_byte_io_zero_leaks() {
     let test_file_str = test_file.to_string_lossy().replace('\\', "/");
 
     let src = format!(
-        r#"import "std/core/ops.taut"
-import "std/os/fs.taut"
-import "std/os/net.taut"
-import "std/net/reactor.taut"
+        r#"import std.core.ops
+import std.os.fs
+import std.os.net
+import std.net.reactor
 
-fn generic_write[W ByteWriter](w W, data Bytes) Int {{
+fn generic_write[W ops.ByteWriter](w W, data Bytes) Int {{
     w.write_bytes(data)
 }}
 
-fn generic_read[R ByteReader](r R, max_bytes Int) Bytes {{
+fn generic_read[R ops.ByteReader](r R, max_bytes Int) Bytes {{
     r.read_bytes(max_bytes)
 }}
 
 fn open_and_auto_drop_file(path Text) AtomicInt {{
-    match File.open(path, "wb") {{
+    match fs.File.open(path, "wb") {{
         Ok(f) => {{
             let st = f.open_state
             let _ = generic_write(f, text_to_bytes("RAII_OK"))
@@ -8081,15 +8086,15 @@ fn open_and_auto_drop_file(path Text) AtomicInt {{
 }}
 
 fn open_and_auto_drop_sockets() (AtomicInt, AtomicInt, AtomicInt) {{
-    let st_tcp = match tcp_listen("127.0.0.1:0") {{
+    let st_tcp = match net.tcp_listen("127.0.0.1:0") {{
         Ok(l) => l.open_state
         Err(_) => atomic_new(-1)
     }}
-    let st_udp = match udp_bind("127.0.0.1:0") {{
+    let st_udp = match net.udp_bind("127.0.0.1:0") {{
         Ok(u) => u.open_state
         Err(_) => atomic_new(-1)
     }}
-    let st_rx = match reactor_open() {{
+    let st_rx = match reactor.reactor_open() {{
         Ok(r) => r.open_state
         Err(_) => atomic_new(-1)
     }}
@@ -8105,7 +8110,7 @@ pub fn main() Int {{
     }}
 
     // Read back via ByteReader + explicit idempotent close (followed by Drop at scope exit)
-    let read_ok = match File.open(path, "rb") {{
+    let read_ok = match fs.File.open(path, "rb") {{
         Ok(rf) => {{
             if !rf.is_open() {{ return -2 }}
             let got = generic_read(rf, 32)
@@ -8125,7 +8130,7 @@ pub fn main() Int {{
     if atomic_load(st_udp, 2) != 0 {{ return -6 }}
     if atomic_load(st_rx, 2) != 0 {{ return -7 }}
 
-    let _ = remove_file(path)
+    let _ = fs.remove_file(path)
     0
 }}
 "#,
@@ -8183,22 +8188,22 @@ pub fn main() Int {{
 
 #[test]
 fn multi_task_reactor_async_executor_join_select_timeout_tcp_zero_leaks() {
-    let src = r#"import "std/text/text.taut"
-import "std/os/net.taut"
-import "std/net/async_net.taut"
+    let src = r#"import std.text.text
+import std.os.net
+import std.net.async_net
 
 async fn slow_worker_with_rc(label Text, ms Int) Text {
     let tag = "slow:" ++ label
-    let _ = await async_sleep_ms(ms)
+    let _ = await async_net.async_sleep_ms(ms)
     tag
 }
 
 async fn fast_label(name Text) Text {
-    let _ = await async_sleep_ms(10)
+    let _ = await async_net.async_sleep_ms(10)
     "fast:" ++ name
 }
 
-async fn cancellable_counter(tok CancelToken) Int {
+async fn cancellable_counter(tok async_net.CancelToken) Int {
     var ticks = 0
     while !tok.is_cancelled() && ticks < 100 {
         let _ = await yield_val(0)
@@ -8211,41 +8216,41 @@ async fn cancellable_counter(tok CancelToken) Int {
 }
 
 async fn async_echo_server_task(listen_fd Int) Int {
-    let cfd = await async_accept_nb(listen_fd, 2000)
+    let cfd = await async_net.async_accept_nb(listen_fd, 2000)
     if cfd < 0 { return -1 }
-    let req = await async_tcp_read(cfd, 64, 2000)
-    let n = await async_tcp_write(cfd, req, 2000)
+    let req = await async_net.async_tcp_read(cfd, 64, 2000)
+    let n = await async_net.async_tcp_write(cfd, req, 2000)
     let _ = net_close(cfd)
     n
 }
 
 async fn async_echo_client_task(port Int) Int {
-    let _ = await async_sleep_ms(10)
-    let fd = net_tcp_connect(f"127.0.0.1:{int_to_text(port)}")
+    let _ = await async_net.async_sleep_ms(10)
+    let fd = net_tcp_connect(f"127.0.0.1:{text.int_to_text(port)}")
     if fd < 0 { return -2 }
-    let _ = await async_tcp_write(fd, text_to_bytes("ASYNC_REACTOR_OK"), 2000)
-    let resp = await async_tcp_read(fd, 64, 2000)
+    let _ = await async_net.async_tcp_write(fd, text_to_bytes("ASYNC_REACTOR_OK"), 2000)
+    let resp = await async_net.async_tcp_read(fd, 64, 2000)
     let _ = net_close(fd)
     if bytes_to_text(resp) == "ASYNC_REACTOR_OK" { bytes_len(resp) } else { -3 }
 }
 
 pub fn main() Int {
-    let exec = match AsyncExecutor.new() {
+    let exec = match async_net.AsyncExecutor.new() {
         Ok(e) => e
         Err(_) => { return -10 }
     }
 
     // 1. Concurrent TCP echo server + client + non-blocking timers on ONE AsyncExecutor!
-    let listener = match tcp_listen("127.0.0.1:0") {
+    let listener = match net.tcp_listen("127.0.0.1:0") {
         Ok(l) => l
         Err(_) => { return -11 }
     }
     let port = listener.local_port()
-    let tok = CancelToken.new()
+    let tok = async_net.CancelToken.new()
     let results = exec.run_all([
         async_task(async_echo_server_task(listener.fd)),
         async_task(async_echo_client_task(port)),
-        async_task(async_sleep_ms(15)),
+        async_task(async_net.async_sleep_ms(15)),
         async_task(cancellable_counter(tok)),
     ])
     if len(results) != 4 { return -12 }
@@ -8256,7 +8261,7 @@ pub fn main() Int {
     // 2. Heterogeneous join2[Text, Int] (RC + scalar!)
     let (lbl, ms) = exec.join2(
         async_task(fast_label("taut")),
-        async_task(async_sleep_ms(12)),
+        async_task(async_net.async_sleep_ms(12)),
     )
     if lbl != "fast:taut" || ms != 12 {
         return -14
@@ -8275,7 +8280,7 @@ pub fn main() Int {
     }
 
     // 4. select2 where fast Text future wins over slow Int timer
-    match exec.select2(async_task(fast_label("win")), async_task(async_sleep_ms(5000))) {
+    match exec.select2(async_task(fast_label("win")), async_task(async_net.async_sleep_ms(5000))) {
         Ok(s) => {
             if s != "fast:win" { return -17 }
         }
@@ -8704,22 +8709,22 @@ fn lease_fence_mir_modelcheck_and_compiled_counterexample_replay() {
     let replay_src = format!(
         "{base_without_main}
 pub fn main() Int {{
-    let r_epoch = replay(init_no_epoch(), {ce_no_epoch_lit})
+    let r_epoch = ops.replay(init_no_epoch(), {ce_no_epoch_lit})
     let hit_stale = match r_epoch {{
         Ok(st) => if !no_stale_commit(st) && st.stale_write {{ 100 }} else {{ 1 }}
         Err(_) => 2
     }}
-    let r_run = replay(init_no_run(), {ce_no_run_lit})
+    let r_run = ops.replay(init_no_run(), {ce_no_run_lit})
     let hit_term = match r_run {{
         Ok(st) => if !no_terminal_resurrection(st) && st.terminal_write {{ 10 }} else {{ 3 }}
         Err(_) => 4
     }}
-    let r_safe_1 = replay(init_safe(), {ce_no_epoch_lit})
+    let r_safe_1 = ops.replay(init_safe(), {ce_no_epoch_lit})
     let safe_blocked_1 = match r_safe_1 {{
         Err(StaleEpochFence) => 1
         _ => 0
     }}
-    let r_safe_2 = replay(init_safe(), {ce_no_run_lit})
+    let r_safe_2 = ops.replay(init_safe(), {ce_no_run_lit})
     let safe_blocked_2 = match r_safe_2 {{
         Err(TerminalRunFence) => 1000
         _ => 0
@@ -9233,7 +9238,7 @@ pub pure fn replay_reopen_bug_checksum() Int {{
 
 pub pure fn replay_generic_matches() Int {{
     let cancel_item = pack_outbox(KIND_CANCEL, 0, false, true)
-    let r = replay(
+    let r = ops.replay(
         init_eb_reopen_bug(),
         [
             CommitEffect,
@@ -9250,10 +9255,10 @@ pub pure fn replay_generic_matches() Int {{
 }}
 
 pub fn main() Int {{
-    let _ = print_int(eb_runtime_size())
-    let _ = print_int(replay_safe_checksum())
-    let _ = print_int(replay_reopen_bug_checksum())
-    let _ = print_int(replay_generic_matches())
+    let _ = print(eb_runtime_size())
+    let _ = print(replay_safe_checksum())
+    let _ = print(replay_reopen_bug_checksum())
+    let _ = print(replay_generic_matches())
     eb_runtime_size()
 }}
 "
@@ -9423,6 +9428,7 @@ fn pythonic_matmul_named_default_args_callable_ctor_and_oop_nn_jit_and_aot() {
         .parent()
         .unwrap();
     let src = r#"
+import std.gpu.tensor
 import std.nn as nn
 
 pub pure fn sub_pair(a Int, b Int = 5) Int {
@@ -9454,7 +9460,7 @@ impl Holder {
     }
 }
 
-pub pure fn verified_matmul(x Matrix[2, 3], w Matrix[3, 2]) Matrix[2, 2] {
+pub pure fn verified_matmul(x tensor.Matrix[2, 3], w tensor.Matrix[3, 2]) tensor.Matrix[2, 2] {
     x @ w
 }
 
@@ -9472,16 +9478,16 @@ pub fn main() Int {
     assert holder.eval(5) == 16
 
     // 3. Compile-time shape-verified `@` operator on `Matrix[2, 3] @ Matrix[3, 2] -> Matrix[2, 2]`
-    let a Matrix[2, 3] = tensor2d_from_data(2, 3, [
+    let a tensor.Matrix[2, 3] = tensor.tensor2d_from_data(2, 3, [
         1.0 as Float32, 2.0 as Float32, 3.0 as Float32,
         4.0 as Float32, 5.0 as Float32, 6.0 as Float32,
     ])
-    let b Matrix[3, 2] = tensor2d_from_data(3, 2, [
+    let b tensor.Matrix[3, 2] = tensor.tensor2d_from_data(3, 2, [
         7.0 as Float32, 8.0 as Float32,
         9.0 as Float32, 10.0 as Float32,
         11.0 as Float32, 12.0 as Float32,
     ])
-    let c Matrix[2, 2] = verified_matmul(a, b)
+    let c tensor.Matrix[2, 2] = verified_matmul(a, b)
     assert float_to_int(c.data[0] as Float) == 58
     assert float_to_int(c.data[3] as Float) == 154
 
@@ -9772,5 +9778,122 @@ pub fn main() Int {
         "AOT user overloaded print mismatch: stdout={} stderr={}",
         uout,
         String::from_utf8_lossy(&urun.stderr)
+    );
+}
+
+#[test]
+fn variadic_functions_and_multiarg_print_jit_aot_parity() {
+    let src = r#"
+pub pure fn total(...xs Int) Int {
+    var acc = 0
+    for x in xs {
+        acc = acc + x
+    }
+    acc
+}
+
+pub pure fn total_f(...xs Float) Float {
+    var acc = 0.0
+    for x in xs {
+        acc = acc + x
+    }
+    acc
+}
+
+pub pure fn min_i(a Int, b Int) Int
+    ensures result <= a && result <= b
+{
+    if a <= b { a } else { b }
+}
+
+pub pure fn min_i(first Int, ...rest Int) Int {
+    var best = first
+    for x in rest {
+        if x < best { best = x }
+    }
+    best
+}
+
+pub pure fn join_words(sep Text, ...words Text) Text {
+    var out = ""
+    var i = 0
+    while i < len(words) {
+        if i > 0 { out = out ++ sep }
+        out = out ++ words[i]
+        i += 1
+    }
+    out
+}
+
+pub record Accum { base Int }
+impl Accum {
+    pub pure fn add_all(self, ...xs Int) Int {
+        var acc = self.base
+        for x in xs {
+            acc = acc + x
+        }
+        acc
+    }
+}
+
+pub fn main() Int / io {
+    assert total() == 0
+    assert total(10) == 10
+    assert total(1, 2, 3, 4) == 10
+    assert float_to_int(total_f(1.5, 2.5, 3.0)) == 7
+    assert min_i(9, 3) == 3
+    assert min_i(9, 3, 7, 1, 5) == 1
+    assert join_words("-", "a", "b", "c") == "a-b-c"
+    assert join_words("-") == ""
+    let acc = Accum { base = 100 }
+    assert acc.add_all() == 100
+    assert acc.add_all(5, 6, 7) == 118
+
+    print("sum =", total(1, 2, 3, 4), "ok =", true, "f =", 2.5)
+    print("joined:", join_words("/", "std", "math"))
+    88
+}
+"#;
+    let prog = taut_syntax::parse(src).expect("parse variadic + multi-arg print test");
+    let rep = taut_verify::check_program(&prog);
+    assert!(rep.ok, "verify variadic + multi-arg print failed: {:?}", rep.diagnostics);
+
+    // 1. Cranelift JIT + Perceus leak check (`live_objects == 0` including packed Text/Int lists!)
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        taut_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile variadics");
+        let rv = jit.call_0("main").expect("JIT run variadics");
+        assert_eq!(rv, 88);
+        let stats = taut_rt::perceus::snapshot_stats();
+        assert_eq!(
+            stats.live_objects, 0,
+            "JIT variadics + multi-arg print leaked Perceus objects: {:?}",
+            stats
+        );
+    }
+
+    // 2. LLVM AOT -O2 + exact multi-arg stdout verification + Perceus leak check (`live_objects == 0`)
+    let aot_bin = std::env::temp_dir().join(format!("taut_variadic_print_aot_{}", std::process::id()));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &aot_bin, &opts).expect("AOT variadics");
+    let _ = fs::remove_file(&aot_bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && aot_out.contains("sum = 10 ok = true f = 2.5\n")
+            && aot_out.contains("joined: std/math\n")
+            && aot_out.contains("main() => 88")
+            && aot_out.contains("live_objects=0"),
+        "AOT variadic + multi-arg print mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
     );
 }

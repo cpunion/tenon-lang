@@ -48,7 +48,7 @@
       <div class="container">
         <p class="eyebrow">Standard Library · 21 Namespaces</p>
         <h1>Pure-Taut Standard Library</h1>
-        <p class="lead">Zero-GC modules written in Taut and verified with Perceus <code>live_objects = 0</code>. Import any module via <code>import "std/&lt;namespace&gt;/&lt;module&gt;.taut"</code> — click any module chip below to open its source.</p>
+        <p class="lead">Zero-GC modules written in Taut and verified with Perceus <code>live_objects = 0</code>. Import any module via <code>import std.&lt;namespace&gt;.&lt;module&gt;</code> (default-qualified <code>module.symbol</code>, or explicit <code>.*</code> / <code>.{Name}</code>) — click any module chip below to open its source.</p>
       </div>
     </section>
 
@@ -73,7 +73,7 @@
               <a href="https://github.com/taut-lang/taut/tree/main/std/core">4 modules &rarr;</a>
             </div>
             <h3>Core Primitives &amp; Interfaces</h3>
-            <p class="stdlib-summary"><code>Option</code>, <code>Result</code>, refined types, overloaded <code>abs</code>/<code>min</code>/<code>max</code>/<code>clamp</code>, <code>Eq</code>/<code>Ord</code>/<code>Hash</code>, <code>StateMachine</code>, and iterators.</p>
+            <p class="stdlib-summary"><code>Option</code>, <code>Result</code>, refined types (<code>Positive</code>, <code>NonNegative</code>, <code>NonNegFloat</code>), <code>Eq</code>/<code>Ord</code>/<code>Hash</code>, <code>StateMachine</code>, and iterators.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/types.taut">types</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/ops.taut">ops</a>
@@ -124,7 +124,7 @@
               <a href="https://github.com/taut-lang/taut/tree/main/std/math">6 modules &rarr;</a>
             </div>
             <h3>Numerics, FFT, LinAlg &amp; Decimal</h3>
-            <p class="stdlib-summary">Overloaded <code>abs</code>/<code>min</code>/<code>max</code>/<code>clamp</code>/<code>sqrt</code>/<code>floor</code>/<code>ceil</code>/<code>round</code>/<code>sum</code>/<code>mean</code>, radix-2 FFT, dense LinAlg, and exact decimal arithmetic.</p>
+            <p class="stdlib-summary">Overloaded &amp; variadic <code>abs</code>/<code>min</code>/<code>max</code>/<code>clamp</code>/<code>sqrt</code>/<code>floor</code>/<code>ceil</code>/<code>round</code>/<code>sum</code>/<code>mean</code>, radix-2 FFT, dense LinAlg, and exact decimal arithmetic.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/math.taut">math</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/sqrt.taut">sqrt</a>

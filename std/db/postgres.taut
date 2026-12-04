@@ -5,9 +5,9 @@
 //   3. Wire Protocol v3.0 Simple + Extended Query (`Parse`, `Bind`, `Describe`, `Execute`, `Sync`)
 //   4. Live TCP `PgClient` with parameterized SQL-injection-safe queries & `with_tx` transactions
 
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.core.ops
+import std.text.text
+import std.text.builder
 
 pub record PgFrame {
     tag      Int
@@ -150,7 +150,7 @@ pub pure fn sha256_bytes(raw Bytes) Bytes {
 pub pure fn bytes_to_hex(data Bytes) Text {
     let hex = "0123456789abcdef"
     let n = bytes_len(data)
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < n {
         let b = bytes_get(data, i) as Int
@@ -231,7 +231,7 @@ pub pure fn pbkdf2_hmac_sha256(password Text, salt Bytes, iterations Int) Bytes 
 pub pure fn pg_base64_encode(data Bytes) Text {
     let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     let n = bytes_len(data)
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < n {
         let b0 = bytes_get(data, i) as Int
@@ -871,7 +871,7 @@ pub fn pg_negotiate_ssl(fd Int) Result[Bool, Text] {
     }
 }
 
-impl Drop for PgClient {
+impl ops.Drop for PgClient {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
             let _ = net_write(self.fd, pg_encode_terminate())

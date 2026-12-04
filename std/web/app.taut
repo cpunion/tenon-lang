@@ -4,9 +4,9 @@
 // path-traversal-safe static file serving, refined-type JSON extraction,
 // and the multi-worker `kqueue`/`epoll` Keep-Alive HTTP/1.1 engine.
 
-import "std/net/http.taut"
-import "std/web/router.taut"
-import "std/web/middleware.taut"
+import std.net.http
+import std.web.router
+import std.web.middleware
 
 // First-class typed HTTP/WebSocket/SSE route attributes (scanned at compile time by `routes_of()`).
 pub attr get(path Text)
@@ -20,20 +20,20 @@ pub attr sse(path Text)
 pub record RouteEntry {
     method  Text
     path    Text
-    handler Handler
+    handler middleware.Handler
 }
 
 pub record WebApp {
     routes       List[RouteEntry]
-    radix        RadixRouter
-    middlewares  List[Middleware]
+    radix        router.RadixRouter
+    middlewares  List[middleware.Middleware]
     openapi_json Text
 }
 
 pub pure fn web_app_new() WebApp {
     WebApp {
         routes = []
-        radix = radix_router_new()
+        radix = router.radix_router_new()
         middlewares = []
         openapi_json = ""
     }
@@ -55,18 +55,18 @@ pub pure fn static_path_is_safe(rel_path Text) Bool {
 }
 
 /// Path-traversal-safe static asset response builder using an injectable file loader (`loader(full_path)`).
-pub pure fn serve_static_with(root_dir Text, rel_path Text, loader fn(Text) Option[Text]) HttpResponse {
+pub pure fn serve_static_with(root_dir Text, rel_path Text, loader fn(Text) Option[Text]) http.HttpResponse {
     if !static_path_is_safe(rel_path) {
-        return http_bad_request("invalid static file path")
+        return http.http_bad_request("invalid static file path")
     }
     match loader(root_dir ++ "/" ++ rel_path) {
-        Some(content) => http_response(200, infer_mime_type(rel_path), content)
-        None => http_not_found("static file not found")
+        Some(content) => http.http_response(200, infer_mime_type(rel_path), content)
+        None => http.http_not_found("static file not found")
     }
 }
 
 impl WebApp {
-    pub pure fn route(self, method Text, path Text, handler Handler) WebApp {
+    pub pure fn route(self, method Text, path Text, handler middleware.Handler) WebApp {
         let idx = len(self.routes)
         var rs = self.routes
         rs = push(rs, RouteEntry { method = method, path = path, handler = handler })
@@ -79,19 +79,19 @@ impl WebApp {
         }
     }
 
-    pub pure fn get(self, path Text, handler Handler) WebApp {
+    pub pure fn get(self, path Text, handler middleware.Handler) WebApp {
         self.route("GET", path, handler)
     }
 
-    pub pure fn post(self, path Text, handler Handler) WebApp {
+    pub pure fn post(self, path Text, handler middleware.Handler) WebApp {
         self.route("POST", path, handler)
     }
 
-    pub pure fn put(self, path Text, handler Handler) WebApp {
+    pub pure fn put(self, path Text, handler middleware.Handler) WebApp {
         self.route("PUT", path, handler)
     }
 
-    pub pure fn delete(self, path Text, handler Handler) WebApp {
+    pub pure fn delete(self, path Text, handler middleware.Handler) WebApp {
         self.route("DELETE", path, handler)
     }
 
@@ -102,12 +102,12 @@ impl WebApp {
         self.get(pat, |ctx| {
             match ctx.param("file") {
                 Some(rel) => serve_static_with(dir, rel, loader)
-                None => http_not_found("missing file path")
+                None => http.http_not_found("missing file path")
             }
         })
     }
 
-    pub pure fn use_mw(self, mw Middleware) WebApp {
+    pub pure fn use_mw(self, mw middleware.Middleware) WebApp {
         var mws = self.middlewares
         mws = push(mws, mw)
         WebApp {
@@ -128,37 +128,37 @@ impl WebApp {
     }
 
     /// O(depth) Radix Trie dispatch with OpenAPI auto-mount and RFC-compliant 405 Method Not Allowed.
-    pub pure fn dispatch_core(self, ctx Context) HttpResponse {
+    pub pure fn dispatch_core(self, ctx router.Context) http.HttpResponse {
         if len(self.openapi_json) > 0 && ctx.req.method == "GET" && ctx.req.path == "/openapi.json" {
-            return http_json(200, self.openapi_json)
+            return http.http_json(200, self.openapi_json)
         }
         let hit = self.radix.lookup(ctx.req.method, ctx.req.path)
         if hit.route_idx >= 0 && hit.route_idx < len(self.routes) {
             let rt = self.routes[hit.route_idx]
-            let bound = Context { req = ctx.req, params = hit.params }
+            let bound = router.Context { req = ctx.req, params = hit.params }
             let h = rt.handler
             return h(bound)
         }
         if hit.matched_other_m {
-            http_json(405, "{\"error\":\"method not allowed\"}")
+            http.http_json(405, "{\"error\":\"method not allowed\"}")
         } else {
-            http_not_found("route not found")
+            http.http_not_found("route not found")
         }
     }
 
-    pub pure fn into_handler(self) fn(HttpRequest) HttpResponse {
+    pub pure fn into_handler(self) fn(http.HttpRequest) http.HttpResponse {
         let app = self
-        let core Handler = |ctx| app.dispatch_core(ctx)
-        let pipeline = compose_middlewares(app.middlewares, core)
+        let core middleware.Handler = |ctx| app.dispatch_core(ctx)
+        let pipeline = middleware.compose_middlewares(app.middlewares, core)
         |req| {
-            let ctx = Context { req = req, params = [] }
+            let ctx = router.Context { req = req, params = [] }
             pipeline(ctx)
         }
     }
 
     pub fn serve(self, addr Text, workers Int, port_out AtomicInt, stop AtomicInt) Int {
         let h = self.into_handler()
-        http_serve_reactor(addr, workers, port_out, stop, h)
+        http.http_serve_reactor(addr, workers, port_out, stop, h)
     }
 }
 

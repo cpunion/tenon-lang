@@ -17,6 +17,7 @@ pub use checker::{
     CastVerdict, CheckReport, Diagnostic, ProofRecord, ProofTier, check_program,
     check_type_subsumption, emit_repro_test_from_diagnostics,
 };
+pub use checker_builtins::{BuiltinTier, builtin_tier, core_builtin_names};
 pub use db::{
     IncrementalDb, QueryStats, check_program_cached_on_disk, program_full_hash,
     program_signature_hash,
@@ -1863,7 +1864,7 @@ pub fn apply_eff[T, U, effect E](x T, f fn(T) U / E) U / E {
 }
 
 pub fn log_val(x Int) Int / io {
-    let _ = print_int(x)
+    let _ = print(x)
     x
 }
 
@@ -1881,7 +1882,7 @@ pub fn impure_caller(v Int) Int / io {
         // Negative control: calling `/ io` inside `pure fn` MUST fail with E0610
         let eff_bad = r#"
 pub fn log_val(x Int) Int / io {
-    let _ = print_int(x)
+    let _ = print(x)
     x
 }
 
@@ -8365,6 +8366,7 @@ pure fn paired_against_incomplete_base() Bool { true }
                 source_files: Vec::new(),
                 file_packages: Vec::new(),
                 test_file_ids: Vec::new(),
+                file_visibility: Vec::new(),
                 build_config: std::collections::BTreeMap::new(),
                 comptime_items: Vec::new(),
             };
@@ -8629,7 +8631,7 @@ pub fn main() Int {
                 "impure side-effecting call inside ghost field update",
                 r#"
 pub fn impure_side_effect() Bool {
-    let _ = print_int(1)
+    let _ = print(1)
     true
 }
 pub fn bad_impure_ghost_write(s Ledger) Ledger {
@@ -8732,6 +8734,7 @@ pub fn bad_runtime_assert(s Ledger) Int {
                     source_files: Vec::new(),
                     file_packages: Vec::new(),
                     test_file_ids: Vec::new(),
+                    file_visibility: Vec::new(),
                     build_config: std::collections::BTreeMap::new(),
                     comptime_items: Vec::new(),
                 };
@@ -9262,8 +9265,8 @@ pub pure fn bad() Int {
                 "E0205",
             ),
             (
-                "builtin print rejects wrong arity",
-                "pub fn bad() { print(1, 2) }\n",
+                "builtin print rejects zero args",
+                "pub fn bad() { print() }\n",
                 "E0202",
             ),
         ] {
@@ -9277,5 +9280,238 @@ pub pure fn bad() Int {
                 r.diagnostics
             );
         }
+    }
+
+    #[test]
+    fn strict_qualified_imports_variadic_functions_and_minimal_builtins() {
+        // 1. Core global builtins stay intentionally minimal (<= 12) and math helpers stay out of builtins.
+        let core = core_builtin_names();
+        assert!(
+            core.len() <= 12,
+            "expected <= 12 core builtins, got {} ({:?})",
+            core.len(),
+            core
+        );
+        for non_builtin in [
+            "min", "max", "round", "floor", "ceil", "abs", "clamp", "sqrt", "sum", "print_int",
+        ] {
+            assert!(
+                builtin_tier(non_builtin).is_none(),
+                "`{}` must live in std.math / library modules, not global builtins",
+                non_builtin
+            );
+        }
+
+        // 2. Variadic functions, methods, overload priority, multi-arg print, and per-element Z3 refinement proofs!
+        let variadic_ok = r#"
+pub type Positive = Int where self > 0
+
+pub pure fn total(...xs Int) Int {
+    var acc = 0
+    for x in xs {
+        acc = acc + x
+    }
+    acc
+}
+
+pub pure fn min_i(a Int, b Int) Int
+    ensures result <= a && result <= b
+{
+    if a <= b { a } else { b }
+}
+
+pub pure fn min_i(first Int, ...rest Int) Int {
+    var best = first
+    for x in rest {
+        if x < best { best = x }
+    }
+    best
+}
+
+pub pure fn pos_sum(...xs Positive) Int {
+    var acc = 0
+    for x in xs {
+        acc = acc + x
+    }
+    acc
+}
+
+pub record Adder { base Int }
+impl Adder {
+    pub pure fn add_all(self, ...xs Int) Int {
+        var acc = self.base
+        for x in xs {
+            acc = acc + x
+        }
+        acc
+    }
+}
+
+pub fn demo() Int / io {
+    let a = total()
+    let b = total(1, 2, 3, 4)
+    let m2 = min_i(10, 4)
+    let m4 = min_i(10, 4, 9, 2)
+    let ps = pos_sum(1, 2, 3)
+    let adder = Adder { base = 100 }
+    let m = adder.add_all(5, 6)
+    print("results =", a, b, m2, m4, ps, m, true, 3.5)
+    a + b + m2 + m4 + ps + m
+}
+"#;
+        let rep = check_program(&parse(variadic_ok).unwrap());
+        assert!(
+            rep.ok,
+            "variadic functions + multi-arg print must verify cleanly, got: {:?}",
+            rep.diagnostics
+        );
+
+        // 3. Negative controls for variadics:
+        //    (a) Refinement check MUST fire on EVERY variadic element (2nd arg `0` violates `Positive`!)
+        let bad_ref = r#"
+pub type Positive = Int where self > 0
+pub pure fn pos_sum(...xs Positive) Int { len(xs) }
+pub pure fn bad() Int { pos_sum(1, 0, 3) }
+"#;
+        let r_ref = check_program(&parse(bad_ref).unwrap());
+        assert!(
+            !r_ref.ok && r_ref.diagnostics.iter().any(|d| d.code == "E0410"),
+            "variadic element violating Positive refinement must fail with E0410, got: {:?}",
+            r_ref.diagnostics
+        );
+
+        //    (b) Variadic with leading required parameter rejects 0 args
+        let bad_arity = r#"
+pub pure fn min_i(first Int, ...rest Int) Int { first }
+pub pure fn bad() Int { min_i() }
+"#;
+        let r_arity = check_program(&parse(bad_arity).unwrap());
+        assert!(
+            !r_arity.ok && r_arity.diagnostics.iter().any(|d| d.code == "E0202"),
+            "min_i() with required first arg must fail with E0202, got: {:?}",
+            r_arity.diagnostics
+        );
+
+        //    (c) Variadic rejects mismatched element type
+        let bad_elem = r#"
+pub pure fn total(...xs Int) Int { len(xs) }
+pub pure fn bad() Int { total(1, "nope", 3) }
+"#;
+        let r_elem = check_program(&parse(bad_elem).unwrap());
+        assert!(
+            !r_elem.ok && r_elem.diagnostics.iter().any(|d| d.code == "E0205"),
+            "variadic mismatched element type must fail with E0205, got: {:?}",
+            r_elem.diagnostics
+        );
+
+        //    (d) Global `min` / `max` / `round` / `print_int` are NOT global builtins
+        for call_src in [
+            "pub pure fn bad() Int { min(1, 2) }",
+            "pub pure fn bad() Int { max(1, 2) }",
+            "pub pure fn bad() Float { round(3.7) }",
+            "pub fn bad() { print_int(1) }",
+        ] {
+            let r = check_program(&parse(call_src).unwrap());
+            assert!(
+                !r.ok && r.diagnostics.iter().any(|d| d.code == "E0201"),
+                "`{}` must fail with E0201 (not a global builtin), got: {:?}",
+                call_src,
+                r.diagnostics
+            );
+        }
+
+        // 4. Strict default-qualified dotted imports (`import mod` -> `mod.sym` only; `E0108` on unqualified; `E0109` on legacy string path!)
+        let tmp = std::env::temp_dir().join(format!("taut_strict_import_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("helpers.taut"),
+            r#"pub type Positive = Int where self > 0
+pub pure fn double_pos(x Positive) Positive { x + x }
+pub const BASE Positive = 10
+"#,
+        )
+        .unwrap();
+
+        // (a) Qualified access passes!
+        let ok_qual = tmp.join("ok_qual.taut");
+        std::fs::write(
+            &ok_qual,
+            r#"import helpers
+pub pure fn run() helpers.Positive {
+    let x helpers.Positive = helpers.BASE
+    helpers.double_pos(x)
+}
+"#,
+        )
+        .unwrap();
+        let prog_qual = taut_syntax::load_package(&ok_qual, taut_syntax::LoadMode::Production).unwrap();
+        let r_qual = check_program(&prog_qual);
+        assert!(r_qual.ok, "qualified import must pass: {:?}", r_qual.diagnostics);
+
+        // (b) Alias, selective `{...}`, and glob `.*` all pass!
+        let ok_forms = tmp.join("ok_forms.taut");
+        std::fs::write(
+            &ok_forms,
+            r#"import helpers as h
+pub pure fn a() h.Positive { h.double_pos(h.BASE) }
+"#,
+        )
+        .unwrap();
+        let r_alias = check_program(&taut_syntax::load_package(&ok_forms, taut_syntax::LoadMode::Production).unwrap());
+        assert!(r_alias.ok, "aliased import must pass: {:?}", r_alias.diagnostics);
+
+        let ok_sel = tmp.join("ok_sel.taut");
+        std::fs::write(
+            &ok_sel,
+            r#"import helpers.{Positive, double_pos}
+pub pure fn a(x Positive) Positive { double_pos(x) }
+"#,
+        )
+        .unwrap();
+        let r_sel = check_program(&taut_syntax::load_package(&ok_sel, taut_syntax::LoadMode::Production).unwrap());
+        assert!(r_sel.ok, "selective import must pass: {:?}", r_sel.diagnostics);
+
+        let ok_glob = tmp.join("ok_glob.taut");
+        std::fs::write(
+            &ok_glob,
+            r#"import helpers.*
+pub pure fn a() Positive { double_pos(BASE) }
+"#,
+        )
+        .unwrap();
+        let r_glob = check_program(&taut_syntax::load_package(&ok_glob, taut_syntax::LoadMode::Production).unwrap());
+        assert!(r_glob.ok, "glob import must pass: {:?}", r_glob.diagnostics);
+
+        // (c) Unqualified access with `import helpers` MUST FAIL with E0108 (both fn AND type AND const)!
+        for (label, body) in [
+            ("unqualified fn", "import helpers\npub pure fn bad() Int { double_pos(1) }\n"),
+            ("unqualified type", "import helpers\npub pure fn bad(x Positive) Int { x }\n"),
+            ("unqualified const", "import helpers\npub pure fn bad() Int { BASE }\n"),
+            ("non-selected item", "import helpers.{Positive}\npub pure fn bad(x Positive) Int { double_pos(x) }\n"),
+        ] {
+            let f = tmp.join(format!("bad_{}.taut", label.replace(' ', "_")));
+            std::fs::write(&f, body).unwrap();
+            let prog = taut_syntax::load_package(&f, taut_syntax::LoadMode::Production).unwrap();
+            let rep = check_program(&prog);
+            assert!(
+                !rep.ok && rep.diagnostics.iter().any(|d| d.code == "E0108"),
+                "strict import case `{}` must fail with E0108, got: {:?}",
+                label,
+                rep.diagnostics
+            );
+        }
+
+        // (d) Legacy string-path import `import "helpers.taut"` MUST FAIL with E0109!
+        let bad_legacy = tmp.join("bad_legacy.taut");
+        std::fs::write(&bad_legacy, "import \"helpers.taut\"\npub pure fn bad() Int { 1 }\n").unwrap();
+        let err_legacy = taut_syntax::load_package(&bad_legacy, taut_syntax::LoadMode::Production).unwrap_err();
+        assert!(
+            err_legacy.contains("E0109"),
+            "legacy string-path import must fail with E0109, got: {}",
+            err_legacy
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

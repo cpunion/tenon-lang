@@ -4,7 +4,7 @@
 // `dlopen("libcuda.so.1")` + `dlopen("libnvrtc.so")` / `nvcc` JIT. Enforces zero VRAM leaks at
 // compile time using Taut's `@linear` typestate verifier!
 
-import "std/core/types.taut"
+import std.core.types
 
 @c_src("cuda_shim.c")
 extern "C" {

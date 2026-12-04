@@ -1,8 +1,8 @@
 // std/net/ws.taut — Pure Taut RFC 6455 WebSocket (SHA-1 + Base64 + Frame Codec + Upgrade)
 // Zero external dependencies; Perceus RC leak-free (`live_objects == 0`).
 
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.text.text
+import std.text.builder
 
 pub const WS_OP_CONT   Int = 0
 pub const WS_OP_TEXT   Int = 1
@@ -133,7 +133,7 @@ pub pure fn sha1_digest(msg Text) Bytes {
 pub pure fn base64_encode(data Bytes) Text {
     let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     let n = bytes_len(data)
-    var b = TextBuilder.new()
+    var b = builder.TextBuilder.new()
     var i = 0
     while i < n {
         let b0 = bytes_get(data, i) as Int

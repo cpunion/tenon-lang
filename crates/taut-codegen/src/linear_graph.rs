@@ -2,6 +2,52 @@
 use std::path::Path;
 use taut_syntax::*;
 
+fn strip_type_module_prefix(ty: &mut TypeExpr) {
+    match ty {
+        TypeExpr::Named { name, args, .. } => {
+            if let Some((_, short)) = name.rsplit_once('.') {
+                *name = short.to_string();
+            }
+            for a in args {
+                strip_type_module_prefix(a);
+            }
+        }
+        TypeExpr::Dyn {
+            interface, args, ..
+        } => {
+            if let Some((_, short)) = interface.rsplit_once('.') {
+                *interface = short.to_string();
+            }
+            for a in args {
+                strip_type_module_prefix(a);
+            }
+        }
+        TypeExpr::Tuple(es, _) => {
+            for e in es {
+                strip_type_module_prefix(e);
+            }
+        }
+        TypeExpr::Fn { params, ret, .. } => {
+            for p in params {
+                strip_type_module_prefix(p);
+            }
+            if let Some(r) = ret {
+                strip_type_module_prefix(r);
+            }
+        }
+        TypeExpr::Array { elem, .. } => strip_type_module_prefix(elem),
+    }
+}
+
+fn strip_fn_type_module_prefixes(decl: &mut FnDecl) {
+    for p in &mut decl.params {
+        strip_type_module_prefix(&mut p.ty);
+    }
+    if let Some(ret) = &mut decl.ret_ty {
+        strip_type_module_prefix(ret);
+    }
+}
+
 fn std_function(p: &Program, name: &str, file: &str, source: &str) -> bool {
     let mut decls = p.items.iter().filter_map(|i| match i {
         Item::Fn(f) if f.name == name => Some(f),
@@ -13,10 +59,13 @@ fn std_function(p: &Program, name: &str, file: &str, source: &str) -> bool {
             .get(f.span.file_id as usize)
             .is_some_and(|path| Path::new(path).ends_with(file))
         && parse_with_file_id(source, f.span.file_id).is_ok_and(|reference| {
-            reference
-                .items
-                .iter()
-                .any(|item| matches!(item, Item::Fn(decl) if decl == f))
+            reference.items.into_iter().any(|item| match item {
+                Item::Fn(mut decl) => {
+                    strip_fn_type_module_prefixes(&mut decl);
+                    &decl == f
+                }
+                _ => false,
+            })
         })
 }
 
@@ -228,7 +277,7 @@ mod tests {
             (
                 src.replace(
                     "tensor2d_add_relu(tmp",
-                    "print_int(1); tensor2d_add_relu(tmp",
+                    "print(1); tensor2d_add_relu(tmp",
                 ),
                 false,
             ),

@@ -4,18 +4,18 @@
 //   - O(log n + k) pruned `range(lo, hi)` queries and O(n) sorted `to_list()`
 //   - Set algebra: `union_with`, `intersection`, `difference`.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/core/iter.taut"
-import "std/collections/ordered_map.taut"
+import std.core.types
+import std.core.ops
+import std.core.iter
+import std.collections.ordered_map
 
-pub record OrderedSet[T Ord] {
-    inner OrderedMap[T, Bool]
+pub record OrderedSet[T ops.Ord] {
+    inner ordered_map.OrderedMap[T, Bool]
 }
 
-impl[T Ord] OrderedSet[T] {
+impl[T ops.Ord] OrderedSet[T] {
     pub pure fn new() OrderedSet[T] {
-        OrderedSet { inner = OrderedMap[T, Bool].new() }
+        OrderedSet { inner = ordered_map.OrderedMap[T, Bool].new() }
     }
 
     pub pure fn from_list(xs List[T]) OrderedSet[T] {
@@ -29,7 +29,7 @@ impl[T Ord] OrderedSet[T] {
         s
     }
 
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         self.inner.len()
     }
 
@@ -136,11 +136,11 @@ impl[T Ord] OrderedSet[T] {
 }
 
 /// Lazy O(log n)-space sorted iterator over `OrderedSet[T]`.
-pub record OrderedSetIter[T Ord] {
-    inner OrderedMapIter[T, Bool]
+pub record OrderedSetIter[T ops.Ord] {
+    inner ordered_map.OrderedMapIter[T, Bool]
 }
 
-impl[T Ord] Iterator for OrderedSetIter[T] {
+impl[T ops.Ord] iter.Iterator for OrderedSetIter[T] {
     type Item = T
 
     pub pure fn next(inout self) Option[T] {

@@ -585,7 +585,7 @@ pub pure fn clamp_percent(x Int) Percent {
 
 pub fn main() Int {
     let p Percent = clamp_percent(42)
-    print_int(p)
+    print(p)
     p
 }
 "#;

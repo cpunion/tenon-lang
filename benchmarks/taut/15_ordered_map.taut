@@ -1,20 +1,20 @@
 // Benchmark 15 (Taut): 100,000-op Flat-Arena AVL `OrderedMap[Int, Int]` (`std/collections/ordered_map.taut`)
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/ordered_map.taut"
-import "std/random/rng.taut"
+import std.core.types
+import std.core.ops
+import std.collections.ordered_map
+import std.random.rng as rngmod
 
 pub fn main() Int {
     let n = 50000
-    var rng = Rng.from_seed(314159265)
+    var rng = rngmod.Rng.from_seed(314159265)
     var keys = list_filled(n, 0)
     var i = 0
     while i < n {
         keys[i] = rng.next_int() & 1048575
         i += 1
     }
-    var m = OrderedMap[Int, Int].new()
+    var m = ordered_map.OrderedMap[Int, Int].new()
     i = 0
     while i < n {
         m.set(keys[i], i * 3 + 1)

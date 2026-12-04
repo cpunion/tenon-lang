@@ -4,9 +4,9 @@
 //   - Dense Symmetric Positive-Definite Cholesky factorization (`cholesky_solve`)
 //   - Independent LAPACK-style scaled backward residual `||Ax - b||_inf / (||A||_inf * ||x||_inf + ||b||_inf)`
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/math/sqrt.taut"
+import std.core.types
+import std.text.text
+import std.math.sqrt
 
 pub record SolveResult {
     x                List[Float]
@@ -30,7 +30,7 @@ pub pure fn vec_norm_inf(v List[Float]) Float {
     m
 }
 
-pub pure fn mat_norm_inf(a List[Float], rows NonNegative, cols NonNegative) Float {
+pub pure fn mat_norm_inf(a List[Float], rows types.NonNegative, cols types.NonNegative) Float {
     var best = 0.0
     var r = 0
     while r < rows {
@@ -46,7 +46,7 @@ pub pure fn mat_norm_inf(a List[Float], rows NonNegative, cols NonNegative) Floa
     best
 }
 
-pub pure fn matvec_f64(a List[Float], x List[Float], rows NonNegative, cols NonNegative) List[Float] {
+pub pure fn matvec_f64(a List[Float], x List[Float], rows types.NonNegative, cols types.NonNegative) List[Float] {
     var out List[Float] = list_filled(rows, 0.0)
     var r = 0
     while r < rows {
@@ -63,7 +63,7 @@ pub pure fn matvec_f64(a List[Float], x List[Float], rows NonNegative, cols NonN
 }
 
 /// Computes independent LAPACK scaled residual `||Ax - b||_inf / (||A||_inf * ||x||_inf + ||b||_inf)`.
-pub pure fn solve_scaled_residual(a List[Float], x List[Float], b List[Float], n Positive) (Float, Float) {
+pub pure fn solve_scaled_residual(a List[Float], x List[Float], b List[Float], n types.Positive) (Float, Float) {
     let ax = matvec_f64(a, x, n, n)
     var max_r = 0.0
     var i = 0
@@ -81,7 +81,7 @@ pub pure fn solve_scaled_residual(a List[Float], x List[Float], b List[Float], n
 
 /// Solves dense linear system `A x = b` (`n x n`) via Gaussian elimination with partial pivoting
 /// plus one step of iterative refinement. Fails closed on singular/rank-deficient matrices.
-pub pure fn lu_solve(a List[Float], b List[Float], n Positive) Result[SolveResult, Text] {
+pub pure fn lu_solve(a List[Float], b List[Float], n types.Positive) Result[SolveResult, Text] {
     if len(a) != n * n {
         return Err("lu_solve: matrix A length must equal n * n")
     }
@@ -112,7 +112,7 @@ pub pure fn lu_solve(a List[Float], b List[Float], n Positive) Result[SolveResul
             r += 1
         }
         if !is_finite(piv_abs) || piv_abs < 0.00000000000001 {
-            return Err("lu_solve: singular or nearly singular matrix at column " ++ int_to_text(col))
+            return Err("lu_solve: singular or nearly singular matrix at column " ++ text.int_to_text(col))
         }
         if piv_abs < min_piv {
             min_piv = piv_abs
@@ -219,7 +219,7 @@ pub pure fn lu_solve(a List[Float], b List[Float], n Positive) Result[SolveResul
 
 /// Solves symmetric positive-definite system `A x = b` via Cholesky `A = L L^T`.
 /// Rejects non-positive-definite or asymmetric matrices with explicit row diagnostics.
-pub pure fn cholesky_solve(a List[Float], b List[Float], n Positive) Result[SolveResult, Text] {
+pub pure fn cholesky_solve(a List[Float], b List[Float], n types.Positive) Result[SolveResult, Text] {
     if len(a) != n * n || len(b) != n {
         return Err("cholesky_solve: invalid matrix/vector dimensions")
     }
@@ -231,7 +231,7 @@ pub pure fn cholesky_solve(a List[Float], b List[Float], n Positive) Result[Solv
         while j <= i {
             var sum = a[i * n + j]
             if i != j && abs_f(a[i * n + j] - a[j * n + i]) > 0.0000000001 {
-                return Err("cholesky_solve: matrix is not symmetric at (" ++ int_to_text(i) ++ "," ++ int_to_text(j) ++ ")")
+                return Err("cholesky_solve: matrix is not symmetric at (" ++ text.int_to_text(i) ++ "," ++ text.int_to_text(j) ++ ")")
             }
             var k = 0
             while k < j {
@@ -240,9 +240,9 @@ pub pure fn cholesky_solve(a List[Float], b List[Float], n Positive) Result[Solv
             }
             if i == j {
                 if !is_finite(sum) || sum <= 0.00000000000001 {
-                    return Err("cholesky_solve: matrix is not positive definite at row " ++ int_to_text(i))
+                    return Err("cholesky_solve: matrix is not positive definite at row " ++ text.int_to_text(i))
                 }
-                let diag = sqrt_nonnegative_float(sum)
+                let diag = sqrt.sqrt_nonnegative_float(sum)
                 if diag < min_piv { min_piv = diag }
                 l[i * n + j] = diag
             } else {

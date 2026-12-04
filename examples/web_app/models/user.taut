@@ -1,6 +1,6 @@
 // Domain models with Taut refinement types + automatic JSON / JsonSchema derivation!
-import "std/core/types.taut"
-import "std/encoding/json.taut"
+import std.core.types
+import std.encoding.json
 
 pub type UserId = Int where self > 0
 pub type UserAge = Int where 0 <= self && self <= 150

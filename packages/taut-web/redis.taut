@@ -1,9 +1,9 @@
 // packages/taut-web/redis.taut — Pure-Taut Redis RESP2/RESP3 Wire Codec & Client Helpers
 // Zero external dependencies, deterministic Perceus RC (live=0).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
 
 pub enum RespValue {
     RespSimple(Text)
@@ -16,22 +16,22 @@ pub enum RespValue {
 
 pub record RespParsed {
     value RespValue
-    next  NonNegative
+    next  types.NonNegative
 }
 
 /// Encodes a Redis command array in RESP wire format (`*N\r\n$len\r\narg\r\n...`).
 pub pure fn resp_encode_command(args List[Text]) Text
     requires len(args) > 0
 {
-    var b = TextBuilder.new()
+    var b = builder.TextBuilder.new()
     b.push("*")
-    b.push(int_to_text(len(args)))
+    b.push(text.int_to_text(len(args)))
     b.push("\r\n")
     var i = 0
     while i < len(args) {
         let arg = args[i]
         b.push("$")
-        b.push(int_to_text(len(arg)))
+        b.push(text.int_to_text(len(arg)))
         b.push("\r\n")
         b.push(arg)
         b.push("\r\n")
@@ -43,11 +43,11 @@ pub pure fn resp_encode_command(args List[Text]) Text
 pub pure fn resp_cmd_ping() Text { resp_encode_command(["PING"]) }
 pub pure fn resp_cmd_get(key Text) Text { resp_encode_command(["GET", key]) }
 pub pure fn resp_cmd_set(key Text, val Text) Text { resp_encode_command(["SET", key, val]) }
-pub pure fn resp_cmd_expire(key Text, ttl_secs Positive) Text {
-    resp_encode_command(["EXPIRE", key, int_to_text(ttl_secs)])
+pub pure fn resp_cmd_expire(key Text, ttl_secs types.Positive) Text {
+    resp_encode_command(["EXPIRE", key, text.int_to_text(ttl_secs)])
 }
 
-pure fn _resp_find_crlf(src Text, pos NonNegative) Int {
+pure fn _resp_find_crlf(src Text, pos types.NonNegative) Int {
     let n = len(src)
     var i = pos
     while i + 1 < n {
@@ -80,7 +80,7 @@ pure fn _resp_parse_int(s Text) Result[Int, Text] {
 }
 
 /// Decodes one RESP2/RESP3 value starting at `pos` in `src`.
-pub pure fn resp_decode_at(src Text, pos NonNegative) Result[RespParsed, Text] {
+pub pure fn resp_decode_at(src Text, pos types.NonNegative) Result[RespParsed, Text] {
     let n = len(src)
     if pos >= n {
         return Err("resp: unexpected EOF")
@@ -91,7 +91,7 @@ pub pure fn resp_decode_at(src Text, pos NonNegative) Result[RespParsed, Text] {
         return Err("resp: missing CRLF")
     }
     let line = str_slice(src, pos + 1, crlf)
-    let after = clamp_non_neg(crlf + 2)
+    let after = types.clamp_non_neg(crlf + 2)
     // '+' simple string
     if tag == 43 {
         return Ok(RespParsed { value = RespSimple(line), next = after })
@@ -119,7 +119,7 @@ pub pure fn resp_decode_at(src Text, pos NonNegative) Result[RespParsed, Text] {
             return Err("resp: truncated bulk string")
         }
         let body = str_slice(src, after, after + blen)
-        return Ok(RespParsed { value = RespBulk(body), next = clamp_non_neg(after + blen + 2) })
+        return Ok(RespParsed { value = RespBulk(body), next = types.clamp_non_neg(after + blen + 2) })
     }
     // '*' array
     if tag == 42 {

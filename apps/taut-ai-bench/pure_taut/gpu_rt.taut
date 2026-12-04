@@ -1,8 +1,8 @@
 // apps/taut-ai-bench/pure_taut/gpu_rt.taut
 // Clean Taut Bindings for the Generic Metal HAL (`std/gpu/metal/metal_hal.m`) + Taut `@kernel` MSL Pipelines
 
-import "std/core/types.taut"
-import "../kernels/ai_kernels.taut"
+import std.core.types
+import kernels.ai_kernels
 
 @c_src("../../../std/gpu/metal/metal_hal.m")
 @link(framework = "Metal")

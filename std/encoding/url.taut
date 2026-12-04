@@ -1,7 +1,7 @@
 // std/encoding/url.taut — Pure Taut RFC 3986 URL Percent-Encoding & Query String Codec
 
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.text.text
+import std.text.builder
 
 pure fn is_unreserved_url_byte(b Int) Bool {
     (b >= 65 && b <= 90) ||
@@ -23,7 +23,7 @@ pure fn hex_nibble(c Int) Int {
 
 /// RFC 3986 percent-encodes arbitrary UTF-8 `Text` (keeps `A-Z a-z 0-9 - . _ ~`).
 pub pure fn url_encode(s Text) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < len(s) {
         let b = byte_at(s, i) & 255
@@ -42,7 +42,7 @@ pub pure fn url_encode(s Text) Text {
 /// Decodes RFC 3986 `%XX` sequences (and `+` as space when `plus_as_space` is true).
 pub pure fn url_decode(s Text, plus_as_space Bool) Result[Text, Text] {
     let n = len(s)
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < n {
         let c = byte_at(s, i)
@@ -104,7 +104,7 @@ pub pure fn query_parse(q Text) Result[List[QueryPair], Text] {
 
 /// Encodes `List[QueryPair]` into RFC 3986 query string.
 pub pure fn query_encode(pairs List[QueryPair]) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < len(pairs) {
         if i > 0 {

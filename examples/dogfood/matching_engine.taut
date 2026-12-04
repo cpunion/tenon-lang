@@ -8,9 +8,9 @@
 //  - `@fip` zero-net-alloc in-place order fill + `@no_heap_alloc` risk fee math
 //  - Real SQLite3 trade ledger (`std/db/sqlite.taut`) with refinement-derived `CHECK(...)` constraints
 
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/db/sqlite.taut"
+import std.core.ops
+import std.text.text
+import std.db.sqlite
 
 pub type Range[LO Int, HI Int] = Int where self >= LO && self <= HI
 pub type Price    = Range[1, 1000000]
@@ -125,17 +125,17 @@ pub fn main() Int {
     assert book_sum == 5100
 
     // 3. Persist verified trades into real SQLite3 with refinement `CHECK(...)` constraints
-    let db = match sqlite_open(":memory:") {
+    let db = match sqlite.sqlite_open(":memory:") {
         Ok(d) => d
         Err(_) => { return -1 }
     }
-    let ddl = sql_create_table_ddl(
+    let ddl = sqlite.sql_create_table_ddl(
         "fills",
         ["id INTEGER PRIMARY KEY", "price INTEGER NOT NULL", "qty INTEGER NOT NULL", "fee INTEGER NOT NULL"],
         ["price >= 1 AND price <= 1000000", "qty >= 1 AND qty <= 100000"]
     )
     let _ = db.exec(ddl)
-    let ins_sql = "INSERT INTO fills(id, price, qty, fee) VALUES (1, " ++ int_to_text(o1.price) ++ ", " ++ int_to_text(o1.qty) ++ ", " ++ int_to_text(fee) ++ ");"
+    let ins_sql = "INSERT INTO fills(id, price, qty, fee) VALUES (1, " ++ text.int_to_text(o1.price) ++ ", " ++ text.int_to_text(o1.qty) ++ ", " ++ text.int_to_text(fee) ++ ");"
     let _ = db.exec(ins_sql)
     // Verify SQLite enforces the exact same refinement invariant at the storage boundary:
     let bad_rejected = match db.exec("INSERT INTO fills(id, price, qty, fee) VALUES (2, 0, 10, 0);") {

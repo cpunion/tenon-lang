@@ -402,6 +402,10 @@ int64_t taut_rt_print_int(int64_t v) { return v; }
 int64_t taut_rt_print_float(int64_t bits) { (void)bits; return 0; }
 int64_t taut_rt_print_bool(int64_t v) { (void)v; return 0; }
 int64_t taut_rt_print_text(int64_t s) { (void)s; return 0; }
+int64_t taut_rt_print_int_part(int64_t v) { return v; }
+int64_t taut_rt_print_float_part(int64_t bits) { (void)bits; return 0; }
+int64_t taut_rt_print_bool_part(int64_t v) { (void)v; return 0; }
+int64_t taut_rt_print_text_part(int64_t s) { (void)s; return 0; }
 int64_t taut_arena_enter(void) { return (int64_t)g_tn_heap_off; }
 void taut_arena_exit(int64_t mark) {
     if (mark >= 0 && (size_t)mark <= g_tn_heap_off) g_tn_heap_off = (size_t)mark;

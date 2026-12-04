@@ -1,13 +1,13 @@
 // packages/taut-desktop/webview_bridge.taut — Verified Native GUI + WebView Hybrid IPC Bridge
 // Standalone ecosystem package (extractable to independent Git repo per ADR-0008).
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/encoding/json.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.core.ops
+import std.encoding.json
+import std.text.text
 
 /// Comptime IPC payload safety limit (1 MiB) enforced on every WebView <-> Native message.
-pub const MAX_IPC_PAYLOAD_BYTES Positive = comptime { 1048576 }
+pub const MAX_IPC_PAYLOAD_BYTES types.Positive = comptime { 1048576 }
 
 /// GPU/OS-ready native window descriptor with statically verified positive dimensions.
 @repr(C)
@@ -29,8 +29,8 @@ pub attr ipc_cmd(name Text)
 /// Verified WebView shell configuration.
 pub record WebViewConfig {
     title     Text
-    width     Positive
-    height    Positive
+    width     types.Positive
+    height    types.Positive
     resizable Bool
     devtools  Bool
 }
@@ -38,7 +38,7 @@ pub record WebViewConfig {
 /// Typed JSON-RPC request envelope sent from WebView JS -> Taut Native Backend.
 @derive(ToJson, FromJson, JsonSchema)
 pub record IpcRequest {
-    id      Positive
+    id      types.Positive
     cmd     Text
     payload Text
 }
@@ -46,7 +46,7 @@ pub record IpcRequest {
 /// Typed JSON-RPC response envelope sent from Taut Native Backend -> WebView JS.
 @derive(ToJson, FromJson, JsonSchema)
 pub record IpcResponse {
-    id     Positive
+    id     types.Positive
     ok     Bool
     result Text
     error  Text
@@ -72,7 +72,7 @@ impl DesktopState {
     }
 }
 
-impl StateMachine for DesktopState {
+impl ops.StateMachine for DesktopState {
     type Event = DesktopAction
     type Rejection = Text
 
@@ -114,7 +114,7 @@ impl StateMachine for DesktopState {
 pub pure fn ipc_handle_increment(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
     let _ = payload
     match state.step(Increment(1)) {
-        Ok(ns) => Ok((ns, int_to_text(ns.counter)))
+        Ok(ns) => Ok((ns, text.int_to_text(ns.counter)))
         Err(e) => Err(e)
     }
 }
@@ -175,23 +175,23 @@ generate_ipc_router!()
 pub pure fn dispatch_webview_ipc(state DesktopState, raw_json Text) (DesktopState, Text) {
     if len(raw_json) > MAX_IPC_PAYLOAD_BYTES {
         let resp = IpcResponse { id = 1, ok = false, result = "", error = "IPC payload exceeds 1 MiB limit" }
-        return (state, json_encode(resp))
+        return (state, json.json_encode(resp))
     }
-    match json_decode[IpcRequest](raw_json) {
+    match json.json_decode[IpcRequest](raw_json) {
         Err(e) => {
             let resp = IpcResponse { id = 1, ok = false, result = "", error = "invalid IPC envelope: " ++ e.message }
-            (state, json_encode(resp))
+            (state, json.json_encode(resp))
         }
         Ok(req) => {
             match dispatch_registered_ipc(state, req.cmd, req.payload) {
                 Ok(pair) => {
                     let (ns, out) = pair
                     let resp = IpcResponse { id = req.id, ok = true, result = out, error = "" }
-                    (ns, json_encode(resp))
+                    (ns, json.json_encode(resp))
                 }
                 Err(e) => {
                     let resp = IpcResponse { id = req.id, ok = false, result = "", error = e }
-                    (state, json_encode(resp))
+                    (state, json.json_encode(resp))
                 }
             }
         }

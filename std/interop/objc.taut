@@ -1,6 +1,6 @@
 // std/interop/objc.taut — Apple macOS/iOS Objective-C & Swift `@objc` Dynamic Object Interop!
 
-import "std/core/types.taut"
+import std.core.types
 
 @link(framework = "Foundation")
 @c_src("objc_shim.m")

@@ -9,11 +9,11 @@
 //   #12  streaming_cache  — Automatic Liveness-Driven 64B Full-Cacheline Streaming Burst (`CachePolicy::Streaming` / `__ldcs`)
 //   #13  zero1_spmd       — Automatic ZeRO-1 Optimizer Sharding (`spmd=4`: ReduceScatter + 1/4 AdamW + AllGather, -75% opt VRAM!)
 
-import "std/core/types.taut"
-import "std/os/io.taut"
-import "std/text/text.taut"
-import "std/gpu/tensor.taut"
-import "std/gpu/metal/gpu.taut"
+import std.core.types
+import std.os.io
+import std.text.text
+import std.gpu.tensor
+import std.gpu.metal.gpu
 
 // =========================================================================
 // 5 Pure Declarative `@gpu_graph` Workloads (ZERO GPU code, exact logical dims!)
@@ -22,50 +22,50 @@ import "std/gpu/metal/gpu.taut"
 // #10A: Odd/Unaligned Dimension MatMul (1003 and 2003 are primes/non-multiples of 8!)
 @gpu_graph("tensor_dataflow")
 pub pure fn odd_gemm_1003(
-    a Matrix[512, 1003, DType = Float16],
-    b Matrix[1003, 2003, DType = Float16],
-) Matrix[512, 2003, DType = Float16] {
-    tg_matmul(a, b)
+    a tensor.Matrix[512, 1003, DType = Float16],
+    b tensor.Matrix[1003, 2003, DType = Float16],
+) tensor.Matrix[512, 2003, DType = Float16] {
+    tensor.tg_matmul(a, b)
 }
 
 // #10B: GPT-2 Exact Odd Vocabulary Cross-Entropy (`V = 50257` -> auto-padded to `50304`!)
 @gpu_graph("tensor_dataflow")
 pub pure fn gpt2_xent_50257(
-    logits  Matrix[128, 50257, DType = Float32],
-    targets Matrix[128, 1, DType = Float32],
-) Matrix[128, 50257, DType = Float32] {
-    tg_cross_entropy(logits, targets)
+    logits  tensor.Matrix[128, 50257, DType = Float32],
+    targets tensor.Matrix[128, 1, DType = Float32],
+) tensor.Matrix[128, 50257, DType = Float32] {
+    tensor.tg_cross_entropy(logits, targets)
 }
 
 // #11A: Master-Weight-Free FP16 AdamW (`8 B/param` total vs `16 B/param` FP32 -> -50% VRAM, needs Philox SR!)
 @gpu_graph("tensor_dataflow")
 pub pure fn adamw_f16_sr(
-    p Matrix[1024, 4096, DType = Float16],
-    g Matrix[1024, 4096, DType = Float16],
-    m Matrix[1024, 4096, DType = Float16],
-    v Matrix[1024, 4096, DType = Float16],
-) Matrix[1024, 4096, DType = Float16] {
-    tg_adamw_step(p, g, m, v)
+    p tensor.Matrix[1024, 4096, DType = Float16],
+    g tensor.Matrix[1024, 4096, DType = Float16],
+    m tensor.Matrix[1024, 4096, DType = Float16],
+    v tensor.Matrix[1024, 4096, DType = Float16],
+) tensor.Matrix[1024, 4096, DType = Float16] {
+    tensor.tg_adamw_step(p, g, m, v)
 }
 
 // #11B & #13: FP32 AdamW (for FP32-vs-SR-FP16 speed comparison AND ZeRO-1 `spmd=4` sharding ablation!)
 @gpu_graph("tensor_dataflow")
 pub pure fn adamw_f32_4m(
-    p Matrix[1024, 4096, DType = Float32],
-    g Matrix[1024, 4096, DType = Float32],
-    m Matrix[1024, 4096, DType = Float32],
-    v Matrix[1024, 4096, DType = Float32],
-) Matrix[1024, 4096, DType = Float32] {
-    tg_adamw_step(p, g, m, v)
+    p tensor.Matrix[1024, 4096, DType = Float32],
+    g tensor.Matrix[1024, 4096, DType = Float32],
+    m tensor.Matrix[1024, 4096, DType = Float32],
+    v tensor.Matrix[1024, 4096, DType = Float32],
+) tensor.Matrix[1024, 4096, DType = Float32] {
+    tensor.tg_adamw_step(p, g, m, v)
 }
 
 // #12: Large 64MB Single-Use Streaming Elementwise Add (`16.77M` FP32 elems = `64 MB` per tensor!)
 @gpu_graph("tensor_dataflow")
 pub pure fn stream_add_64mb(
-    a Matrix[4096, 4096, DType = Float32],
-    b Matrix[4096, 4096, DType = Float32],
-) Matrix[4096, 4096, DType = Float32] {
-    tg_add(a, b)
+    a tensor.Matrix[4096, 4096, DType = Float32],
+    b tensor.Matrix[4096, 4096, DType = Float32],
+) tensor.Matrix[4096, 4096, DType = Float32] {
+    tensor.tg_add(a, b)
 }
 
 // =========================================================================
@@ -159,9 +159,9 @@ fn max_diff_f32(a List[Float32], b List[Float32], n Int) Float {
 }
 
 fn main() Int {
-    assert(gpu_init())
-    println("=== Taut Universal Tile-IR Compiler — Stage 5 `llm.c`-Inspired 4 Default-ON Facilities Live Ablation ===")
-    println("GPU_DEVICE name=\"" ++ gpu_device_name() ++ "\" ceiling_DRAM_GBs=468.4 peak_AMX_TFLOPS=16.2 (24 passes ALL Default-ON!)")
+    assert(gpu.gpu_init())
+    io.println("=== Taut Universal Tile-IR Compiler — Stage 5 `llm.c`-Inspired 4 Default-ON Facilities Live Ablation ===")
+    io.println("GPU_DEVICE name=\"" ++ gpu.gpu_device_name() ++ "\" ceiling_DRAM_GBs=468.4 peak_AMX_TFLOPS=16.2 (24 passes ALL Default-ON!)")
 
     // Default (`all`, 24 passes ON) vs individual OFF toggles for strict scientific ablation
     let msl_def       = gpu_embedded_msl_opt("all")
@@ -182,21 +182,21 @@ fn main() Int {
     // =========================================================================
     // [1/4] Facility #10A: Automatic Logical-vs-Padded Alignment — Odd MatMul `[512, 1003] @ [1003, 2003]`
     // =========================================================================
-    println("\n--- [1/4] Facility #10A: Auto-Pad Odd-Dim MatMul (`512x1003 @ 1003x2003` -> padded `1024x2048` 128-bit AMX) ---")
+    io.println("\n--- [1/4] Facility #10A: Auto-Pad Odd-Dim MatMul (`512x1003 @ 1003x2003` -> padded `1024x2048` 128-bit AMX) ---")
     let oa = synth_f16(512 * 1003, 11, 0.08)
     let ob = synth_f16(1003 * 2003, 17, 0.08)
-    var boa = GpuBuffer.from_f16_list(oa)
-    var bob = GpuBuffer.from_f16_list(ob)
-    var boo0 = GpuBuffer.uninit(512 * 2003 * 2)
-    var boo1 = GpuBuffer.uninit(512 * 2003 * 2)
+    var boa = gpu.GpuBuffer.from_f16_list(oa)
+    var bob = gpu.GpuBuffer.from_f16_list(ob)
+    var boo0 = gpu.GpuBuffer.uninit(512 * 2003 * 2)
+    var boo1 = gpu.GpuBuffer.uninit(512 * 2003 * 2)
 
-    var p_odd0 = GpuGraphPlan.compile(msl_no_pad, pln_no_pad, "odd_gemm_1003")
+    var p_odd0 = gpu.GpuGraphPlan.compile(msl_no_pad, pln_no_pad, "odd_gemm_1003")
     let _ = p_odd0.bind_input(0, boa); let _ = p_odd0.bind_input(1, bob); let _ = p_odd0.bind_output(0, boo0)
     let odd_ms0 = p_odd0.bench_ms(4, 25)
     var oh0 List[Float16] = list_filled(512 * 2003, 0.0 as Float16)
     let _ = boo0.read_into_f16(oh0)
 
-    var p_odd1 = GpuGraphPlan.compile(msl_def, pln_def, "odd_gemm_1003")
+    var p_odd1 = gpu.GpuGraphPlan.compile(msl_def, pln_def, "odd_gemm_1003")
     let _ = p_odd1.bind_input(0, boa); let _ = p_odd1.bind_input(1, bob); let _ = p_odd1.bind_output(0, boo1)
     let odd_ms1 = p_odd1.bench_ms(4, 25)
     var oh1 List[Float16] = list_filled(512 * 2003, 0.0 as Float16)
@@ -208,7 +208,7 @@ fn main() Int {
     let odd_flops = 2.0 * 512.0 * 1003.0 * 2003.0
     let tf_odd0 = (odd_flops / (odd_ms0 / 1000.0)) / 1000000000000.0
     let tf_odd1 = (odd_flops / (odd_ms1 / 1000.0)) / 1000000000000.0
-    println(
+    io.println(
         "S5_10A_AUTOPAD_ODD_GEMM off_ms=" ++ float_to_text(odd_ms0) ++ " (" ++ float_to_text(tf_odd0) ++ "T)"
         ++ " | on_ms=" ++ float_to_text(odd_ms1) ++ " (" ++ float_to_text(tf_odd1) ++ "T)"
         ++ " speedup=" ++ float_to_text(odd_ms0 / odd_ms1) ++ "x diff=" ++ float_to_text(odd_diff) ++ " cpu_err=" ++ float_to_text(odd_cpu_err) ++ " PASS"
@@ -218,7 +218,7 @@ fn main() Int {
     // =========================================================================
     // [1B/4] Facility #10B: GPT-2 Exact Odd-Vocab Cross-Entropy (`128 x 50257` -> `50304` 128-bit `float4`!)
     // =========================================================================
-    println("\n--- [1B/4] Facility #10B: Auto-Pad GPT-2 Odd-Vocab Cross-Entropy (`128x50257` -> `50304` 128-bit float4) ---")
+    io.println("\n--- [1B/4] Facility #10B: Auto-Pad GPT-2 Odd-Vocab Cross-Entropy (`128x50257` -> `50304` 128-bit float4) ---")
     let g_rows = 128
     let g_vocab = 50257
     let g_logits = synth_f32(g_rows * g_vocab, 29, 2.0)
@@ -228,25 +228,25 @@ fn main() Int {
         g_tgts[gr] = int_to_float((gr * 389 + 7) % g_vocab) as Float32
         gr += 1
     }
-    var bgl = GpuBuffer.from_f32_list(g_logits)
-    var bgt = GpuBuffer.from_f32_list(g_tgts)
-    var bgo0 = GpuBuffer.uninit(g_rows * g_vocab * 4)
-    var bgo1 = GpuBuffer.uninit(g_rows * g_vocab * 4)
+    var bgl = gpu.GpuBuffer.from_f32_list(g_logits)
+    var bgt = gpu.GpuBuffer.from_f32_list(g_tgts)
+    var bgo0 = gpu.GpuBuffer.uninit(g_rows * g_vocab * 4)
+    var bgo1 = gpu.GpuBuffer.uninit(g_rows * g_vocab * 4)
 
-    var p_gv0 = GpuGraphPlan.compile(msl_no_pad_ce, pln_no_pad_ce, "gpt2_xent_50257")
+    var p_gv0 = gpu.GpuGraphPlan.compile(msl_no_pad_ce, pln_no_pad_ce, "gpt2_xent_50257")
     let _ = p_gv0.bind_input(0, bgl); let _ = p_gv0.bind_input(1, bgt); let _ = p_gv0.bind_output(0, bgo0)
     let gv_ms0 = p_gv0.bench_ms(4, 25)
     var gh0 List[Float32] = list_filled(g_rows * g_vocab, 0.0 as Float32)
     let _ = bgo0.read_into_f32(gh0)
 
-    var p_gv1 = GpuGraphPlan.compile(msl_def, pln_def, "gpt2_xent_50257")
+    var p_gv1 = gpu.GpuGraphPlan.compile(msl_def, pln_def, "gpt2_xent_50257")
     let _ = p_gv1.bind_input(0, bgl); let _ = p_gv1.bind_input(1, bgt); let _ = p_gv1.bind_output(0, bgo1)
     let gv_ms1 = p_gv1.bench_ms(4, 25)
     var gh1 List[Float32] = list_filled(g_rows * g_vocab, 0.0 as Float32)
     let _ = bgo1.read_into_f32(gh1)
     let gv_diff = max_diff_f32(gh0, gh1, g_rows * g_vocab)
     assert(gv_diff < 1.0e-5)
-    println(
+    io.println(
         "S5_10B_AUTOPAD_GPT2_50257 off_scalar_ms=" ++ float_to_text(gv_ms0)
         ++ " | on_pad50304_ms=" ++ float_to_text(gv_ms1)
         ++ " speedup=" ++ float_to_text(gv_ms0 / gv_ms1) ++ "x max_diff=" ++ float_to_text(gv_diff) ++ " PASS"
@@ -256,7 +256,7 @@ fn main() Int {
     // =========================================================================
     // [2/4] Facility #11: Stateless Philox Stochastic Rounding — Master-Weight-Free FP16 AdamW!
     // =========================================================================
-    println("\n--- [2/4] Facility #11: Philox Stochastic Rounding (Sub-ULP Convergence + -50% VRAM vs FP32 Master!) ---")
+    io.println("\n--- [2/4] Facility #11: Philox Stochastic Rounding (Sub-ULP Convergence + -50% VRAM vs FP32 Master!) ---")
     let n_sr = 1024 * 4096
     // Start at `p = 8.0` (stepping into `[4, 8)` where FP16 ULP = 3.906e-3, half-ULP = 1.953e-3),
     // apply normal-range gradient `g = 0.5` -> per-step AdamW delta ≈ -1.08e-3 < half-ULP!
@@ -281,11 +281,11 @@ fn main() Int {
     }
 
     // (A) RTNE (`stochastic_round = false`) — 100 steps
-    var b_rtne_p = GpuBuffer.from_f16_list(sr_p0)
-    var b_sr_g   = GpuBuffer.from_f16_list(sr_g)
-    var b_rtne_m = GpuBuffer.from_f16_list(sr_m0)
-    var b_rtne_v = GpuBuffer.from_f16_list(sr_v0)
-    var p_rtne = GpuGraphPlan.compile(msl_no_sr, pln_no_sr, "adamw_f16_sr")
+    var b_rtne_p = gpu.GpuBuffer.from_f16_list(sr_p0)
+    var b_sr_g   = gpu.GpuBuffer.from_f16_list(sr_g)
+    var b_rtne_m = gpu.GpuBuffer.from_f16_list(sr_m0)
+    var b_rtne_v = gpu.GpuBuffer.from_f16_list(sr_v0)
+    var p_rtne = gpu.GpuGraphPlan.compile(msl_no_sr, pln_no_sr, "adamw_f16_sr")
     let _ = p_rtne.bind_input(0, b_rtne_p); let _ = p_rtne.bind_input(1, b_sr_g); let _ = p_rtne.bind_input(2, b_rtne_m); let _ = p_rtne.bind_input(3, b_rtne_v)
     let _ = p_rtne.bench_ms(0, 100)
     var h_rtne List[Float16] = list_filled(n_sr, 0.0 as Float16)
@@ -296,10 +296,10 @@ fn main() Int {
     let mean_rtne = sum_rtne / 65536.0
 
     // (B) Stateless Philox Stochastic Rounding (`stochastic_round = true`) — 100 steps
-    var b_sr_p = GpuBuffer.from_f16_list(sr_p0)
-    var b_sr_m = GpuBuffer.from_f16_list(sr_m0)
-    var b_sr_v = GpuBuffer.from_f16_list(sr_v0)
-    var p_sr = GpuGraphPlan.compile(msl_def, pln_def, "adamw_f16_sr")
+    var b_sr_p = gpu.GpuBuffer.from_f16_list(sr_p0)
+    var b_sr_m = gpu.GpuBuffer.from_f16_list(sr_m0)
+    var b_sr_v = gpu.GpuBuffer.from_f16_list(sr_v0)
+    var p_sr = gpu.GpuGraphPlan.compile(msl_def, pln_def, "adamw_f16_sr")
     let _ = p_sr.bind_input(0, b_sr_p); let _ = p_sr.bind_input(1, b_sr_g); let _ = p_sr.bind_input(2, b_sr_m); let _ = p_sr.bind_input(3, b_sr_v)
     let _ = p_sr.bench_ms(0, 100)
     var h_sr List[Float16] = list_filled(n_sr, 0.0 as Float16)
@@ -315,11 +315,11 @@ fn main() Int {
     let fp32_g = synth_f32(n_sr, 43, 0.1)
     let fp32_m = synth_f32(n_sr, 47, 0.02)
     let fp32_v = synth_pos_f32(n_sr, 53, 0.001, 0.01)
-    var b32_p = GpuBuffer.from_f32_list(fp32_p)
-    var b32_g = GpuBuffer.from_f32_list(fp32_g)
-    var b32_m = GpuBuffer.from_f32_list(fp32_m)
-    var b32_v = GpuBuffer.from_f32_list(fp32_v)
-    var p_f32 = GpuGraphPlan.compile(msl_def, pln_def, "adamw_f32_4m")
+    var b32_p = gpu.GpuBuffer.from_f32_list(fp32_p)
+    var b32_g = gpu.GpuBuffer.from_f32_list(fp32_g)
+    var b32_m = gpu.GpuBuffer.from_f32_list(fp32_m)
+    var b32_v = gpu.GpuBuffer.from_f32_list(fp32_v)
+    var p_f32 = gpu.GpuGraphPlan.compile(msl_def, pln_def, "adamw_f32_4m")
     let _ = p_f32.bind_input(0, b32_p); let _ = p_f32.bind_input(1, b32_g); let _ = p_f32.bind_input(2, b32_m); let _ = p_f32.bind_input(3, b32_v)
     let f32_ms = p_f32.bench_ms(5, 40)
 
@@ -327,7 +327,7 @@ fn main() Int {
     let sr_err = abs_f(mean_sr - ref_p)
     // Verify RTNE completely stalled (error > 0.05) while Philox SR tracks exact FP64 truth cleanly (error < 0.01)!
     assert(rtne_err > 0.05 && sr_err < 0.01)
-    println(
+    io.println(
         "S5_11_STOCHASTIC_ROUND_100STEPS fp64_truth=" ++ float_to_text(ref_p)
         ++ " | RTNE_mean=" ++ float_to_text(mean_rtne) ++ " (STALLED err=" ++ float_to_text(rtne_err) ++ ")"
         ++ " | Philox_SR_mean=" ++ float_to_text(mean_sr) ++ " (err=" ++ float_to_text(sr_err) ++ ")"
@@ -340,22 +340,22 @@ fn main() Int {
     // =========================================================================
     // [3/4] Facility #12: Liveness-Driven Streaming Cache Hints (`stream_add_64mb` 16.77M FP32 = 192 MB traffic!)
     // =========================================================================
-    println("\n--- [3/4] Facility #12: Streaming Cache Hints (`stream_add_64mb` 64MB+64MB->64MB = 192MB traffic!) ---")
+    io.println("\n--- [3/4] Facility #12: Streaming Cache Hints (`stream_add_64mb` 64MB+64MB->64MB = 192MB traffic!) ---")
     let n_st = 4096 * 4096
     let sa = synth_f32(n_st, 61, 1.0)
     let sb = synth_f32(n_st, 67, 1.0)
-    var bsa = GpuBuffer.from_f32_list(sa)
-    var bsb = GpuBuffer.from_f32_list(sb)
-    var bso0 = GpuBuffer.uninit(n_st * 4)
-    var bso1 = GpuBuffer.uninit(n_st * 4)
+    var bsa = gpu.GpuBuffer.from_f32_list(sa)
+    var bsb = gpu.GpuBuffer.from_f32_list(sb)
+    var bso0 = gpu.GpuBuffer.uninit(n_st * 4)
+    var bso1 = gpu.GpuBuffer.uninit(n_st * 4)
 
-    var p_st0 = GpuGraphPlan.compile(msl_no_stream, pln_no_stream, "stream_add_64mb")
+    var p_st0 = gpu.GpuGraphPlan.compile(msl_no_stream, pln_no_stream, "stream_add_64mb")
     let _ = p_st0.bind_input(0, bsa); let _ = p_st0.bind_input(1, bsb); let _ = p_st0.bind_output(0, bso0)
     let st_ms0 = p_st0.bench_ms(5, 30)
     var sh0 List[Float32] = list_filled(n_st, 0.0 as Float32)
     let _ = bso0.read_into_f32(sh0)
 
-    var p_st1 = GpuGraphPlan.compile(msl_def, pln_def, "stream_add_64mb")
+    var p_st1 = gpu.GpuGraphPlan.compile(msl_def, pln_def, "stream_add_64mb")
     let _ = p_st1.bind_input(0, bsa); let _ = p_st1.bind_input(1, bsb); let _ = p_st1.bind_output(0, bso1)
     let st_ms1 = p_st1.bench_ms(5, 30)
     var sh1 List[Float32] = list_filled(n_st, 0.0 as Float32)
@@ -366,7 +366,7 @@ fn main() Int {
     let bytes_192 = 3.0 * (4096.0 * 4096.0 * 4.0)
     let bw_st0 = (bytes_192 / 1000000000.0) / (st_ms0 / 1000.0)
     let bw_st1 = (bytes_192 / 1000000000.0) / (st_ms1 / 1000.0)
-    println(
+    io.println(
         "S5_12_STREAMING_CACHE_64MB off_ms=" ++ float_to_text(st_ms0) ++ " (" ++ float_to_text(bw_st0) ++ " GB/s)"
         ++ " | on_64B_burst_ms=" ++ float_to_text(st_ms1) ++ " (" ++ float_to_text(bw_st1) ++ " GB/s, " ++ float_to_text((bw_st1 / 468.4) * 100.0) ++ "% DRAM)"
         ++ " speedup=" ++ float_to_text(st_ms0 / st_ms1) ++ "x diff=" ++ float_to_text(st_diff) ++ " PASS"
@@ -376,13 +376,13 @@ fn main() Int {
     // =========================================================================
     // [4/4] Facility #13: Automatic ZeRO-1 Optimizer Sharding (`spmd=4`: -75% Opt VRAM + 1/4 Local AdamW!)
     // =========================================================================
-    println("\n--- [4/4] Facility #13: Automatic ZeRO-1 Optimizer Sharding (`spmd=4` on 4.19M FP32 params) ---")
+    io.println("\n--- [4/4] Facility #13: Automatic ZeRO-1 Optimizer Sharding (`spmd=4` on 4.19M FP32 params) ---")
     // (A) Replicated DDP (`spmd=4, -zero1_spmd`): every rank updates all 4.19M params (`32 MB` m+v per rank)
-    var b_ddp_p = GpuBuffer.from_f32_list(fp32_p)
-    var b_ddp_g = GpuBuffer.from_f32_list(fp32_g)
-    var b_ddp_m = GpuBuffer.from_f32_list(fp32_m)
-    var b_ddp_v = GpuBuffer.from_f32_list(fp32_v)
-    var p_ddp = GpuGraphPlan.compile(msl_ddp4, pln_ddp4, "adamw_f32_4m")
+    var b_ddp_p = gpu.GpuBuffer.from_f32_list(fp32_p)
+    var b_ddp_g = gpu.GpuBuffer.from_f32_list(fp32_g)
+    var b_ddp_m = gpu.GpuBuffer.from_f32_list(fp32_m)
+    var b_ddp_v = gpu.GpuBuffer.from_f32_list(fp32_v)
+    var p_ddp = gpu.GpuGraphPlan.compile(msl_ddp4, pln_ddp4, "adamw_f32_4m")
     let _ = p_ddp.bind_input(0, b_ddp_p); let _ = p_ddp.bind_input(1, b_ddp_g); let _ = p_ddp.bind_input(2, b_ddp_m); let _ = p_ddp.bind_input(3, b_ddp_v)
     let _ = p_ddp.bench_ms(0, 1)
     var h_ddp List[Float32] = list_filled(n_sr, 0.0 as Float32)
@@ -390,11 +390,11 @@ fn main() Int {
     let ddp_ms = p_ddp.bench_ms(5, 40)
 
     // (B) ZeRO-1 Sharded (`spmd=4, +zero1_spmd`): rank 0 updates ONLY its 1/4 shard (`8 MB` m+v, saves `24 MB` = -75%!)
-    var b_z1_p = GpuBuffer.from_f32_list(fp32_p)
-    var b_z1_g = GpuBuffer.from_f32_list(fp32_g)
-    var b_z1_m = GpuBuffer.from_f32_list(fp32_m)
-    var b_z1_v = GpuBuffer.from_f32_list(fp32_v)
-    var p_z1 = GpuGraphPlan.compile(msl_z1_4, pln_z1_4, "adamw_f32_4m")
+    var b_z1_p = gpu.GpuBuffer.from_f32_list(fp32_p)
+    var b_z1_g = gpu.GpuBuffer.from_f32_list(fp32_g)
+    var b_z1_m = gpu.GpuBuffer.from_f32_list(fp32_m)
+    var b_z1_v = gpu.GpuBuffer.from_f32_list(fp32_v)
+    var p_z1 = gpu.GpuGraphPlan.compile(msl_z1_4, pln_z1_4, "adamw_f32_4m")
     let _ = p_z1.bind_input(0, b_z1_p); let _ = p_z1.bind_input(1, b_z1_g); let _ = p_z1.bind_input(2, b_z1_m); let _ = p_z1.bind_input(3, b_z1_v)
     let _ = p_z1.bench_ms(0, 1)
     var h_z1 List[Float32] = list_filled(n_sr, 0.0 as Float32)
@@ -404,14 +404,14 @@ fn main() Int {
     // Verify rank-0 shard (`0..1048576`) matches unsharded DDP AdamW BIT-EXACTLY!
     let z1_diff = max_diff_f32(h_ddp, h_z1, n_sr / 4)
     assert(z1_diff < 1.0e-6 && p_z1.zero1_saved_bytes() > 0)
-    println(
-        "S5_13_ZERO1_SPMD4 ddp_ms=" ++ float_to_text(ddp_ms) ++ " (opt_MB_per_rank=32, saved_MB=" ++ int_to_text(p_ddp.zero1_saved_bytes() / (1024 * 1024)) ++ ")"
-        ++ " | zero1_ms=" ++ float_to_text(z1_ms) ++ " (opt_MB_per_rank=8, saved_MB=" ++ int_to_text(p_z1.zero1_saved_bytes() / (1024 * 1024)) ++ ", -75% VRAM)"
+    io.println(
+        "S5_13_ZERO1_SPMD4 ddp_ms=" ++ float_to_text(ddp_ms) ++ " (opt_MB_per_rank=32, saved_MB=" ++ text.int_to_text(p_ddp.zero1_saved_bytes() / (1024 * 1024)) ++ ")"
+        ++ " | zero1_ms=" ++ float_to_text(z1_ms) ++ " (opt_MB_per_rank=8, saved_MB=" ++ text.int_to_text(p_z1.zero1_saved_bytes() / (1024 * 1024)) ++ ", -75% VRAM)"
         ++ " local_speedup=" ++ float_to_text(ddp_ms / z1_ms) ++ "x shard_diff=" ++ float_to_text(z1_diff) ++ " PASS"
     )
     b_ddp_p.destroy(); b_ddp_g.destroy(); b_ddp_m.destroy(); b_ddp_v.destroy(); p_ddp.destroy()
     b_z1_p.destroy(); b_z1_g.destroy(); b_z1_m.destroy(); b_z1_v.destroy(); p_z1.destroy()
 
-    println("\nALL 4 STAGE-5 `llm.c`-INSPIRED DEFAULT-ON FACILITIES VERIFIED & BENCHMARKED ON REAL HARDWARE!")
+    io.println("\nALL 4 STAGE-5 `llm.c`-INSPIRED DEFAULT-ON FACILITIES VERIFIED & BENCHMARKED ON REAL HARDWARE!")
     0
 }

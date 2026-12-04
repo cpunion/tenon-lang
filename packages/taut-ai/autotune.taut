@@ -1,24 +1,24 @@
 // packages/taut-ai/autotune.taut — Verified Kernel Auto-Tuner & Hardware Shared-Memory Budget Selector
 // Selects optimal GEMM/Attention tile dimensions constrained by backend shared memory and register budget.
 
-import "std/core/types.taut"
-import "std/math/math.taut"
+import std.core.types
+import std.math
 
-pub const SMEM_BUDGET_METAL  Positive = comptime { 32768 }
-pub const SMEM_BUDGET_CUDA   Positive = comptime { 49152 }
-pub const SMEM_BUDGET_VULKAN Positive = comptime { 32768 }
-pub const SMEM_BUDGET_CPU    Positive = comptime { 65536 }
+pub const SMEM_BUDGET_METAL  types.Positive = comptime { 32768 }
+pub const SMEM_BUDGET_CUDA   types.Positive = comptime { 49152 }
+pub const SMEM_BUDGET_VULKAN types.Positive = comptime { 32768 }
+pub const SMEM_BUDGET_CPU    types.Positive = comptime { 65536 }
 
 pub record TileConfig {
-    tile_m       Positive
-    tile_n       Positive
-    tile_k       Positive
-    vec_width    Positive
-    shared_bytes Positive
+    tile_m       types.Positive
+    tile_n       types.Positive
+    tile_k       types.Positive
+    vec_width    types.Positive
+    shared_bytes types.Positive
 }
 
 /// Computes shared-memory bytes required for double-buffered FP32 A[tm x tk] + B[tk x tn] tiles.
-pub pure fn tile_shared_bytes(tm Positive, tn Positive, tk Positive, elem_bytes Positive) Positive
+pub pure fn tile_shared_bytes(tm types.Positive, tn types.Positive, tk types.Positive, elem_bytes types.Positive) types.Positive
     ensures result == (tm * tk + tk * tn) * elem_bytes
 {
     (tm * tk + tk * tn) * elem_bytes
@@ -31,7 +31,7 @@ pub pure fn tile_arith_intensity(cfg TileConfig) Float {
     flops / bytes
 }
 
-pub pure fn backend_smem_budget(b DeviceBackend) Positive
+pub pure fn backend_smem_budget(b DeviceBackend) types.Positive
     ensures result >= 16384 && result <= 65536
 {
     match b {
@@ -46,7 +46,7 @@ pub pure fn backend_smem_budget(b DeviceBackend) Positive
 }
 
 /// Verified candidate builder guaranteeing `shared_bytes` matches exact tile geometry.
-pub pure fn make_tile_config(tm Positive, tn Positive, tk Positive, vec_w Positive) TileConfig
+pub pure fn make_tile_config(tm types.Positive, tn types.Positive, tk types.Positive, vec_w types.Positive) TileConfig
     ensures result.shared_bytes == (tm * tk + tk * tn) * 4
 {
     let sb = tile_shared_bytes(tm, tn, tk, 4)
@@ -59,7 +59,7 @@ pub pure fn make_tile_config(tm Positive, tn Positive, tk Positive, vec_w Positi
     }
 }
 
-pub pure fn select_bounded_sb(cand Positive, cur Positive, budget Positive, take Bool) Positive
+pub pure fn select_bounded_sb(cand types.Positive, cur types.Positive, budget types.Positive, take Bool) types.Positive
     requires cur <= budget && (take => cand <= budget)
     ensures result <= budget
 {
@@ -68,10 +68,10 @@ pub pure fn select_bounded_sb(cand Positive, cur Positive, budget Positive, take
 
 /// Selects the highest-intensity hardware-legal GEMM tile for `(m, n, k)` within `budget` bytes.
 pub pure fn autotune_gemm_tile_with_budget(
-    m Positive,
-    n Positive,
-    k Positive,
-    budget Positive,
+    m types.Positive,
+    n types.Positive,
+    k types.Positive,
+    budget types.Positive,
 ) TileConfig
     requires budget >= 128
     ensures result.shared_bytes <= budget
@@ -84,11 +84,11 @@ pub pure fn autotune_gemm_tile_with_budget(
         make_tile_config(8, 8, 8, 2),
         make_tile_config(4, 4, 4, 1)
     ]
-    var best_tm Positive = 4
-    var best_tn Positive = 4
-    var best_tk Positive = 4
-    var best_vec Positive = 1
-    var best_sb Positive = 128
+    var best_tm types.Positive = 4
+    var best_tn types.Positive = 4
+    var best_tk types.Positive = 4
+    var best_vec types.Positive = 1
+    var best_sb types.Positive = 128
     var best_score Int = 0
     var i = 0
     while i < len(candidates) invariant best_sb <= budget {
@@ -121,9 +121,9 @@ pub pure fn autotune_gemm_tile_with_budget(
 
 /// Convenience entry point selecting the optimal GEMM tile for `backend`.
 pub pure fn autotune_gemm_tile(
-    m Positive,
-    n Positive,
-    k Positive,
+    m types.Positive,
+    n types.Positive,
+    k types.Positive,
     backend DeviceBackend,
 ) TileConfig {
     let budget = backend_smem_budget(backend)

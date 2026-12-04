@@ -2,10 +2,10 @@
 // Taut Host Client invoking Python PyTorch MPS Workers (`py_llm_worker.py` & `py_sd_worker.py`)
 // over localhost HTTP/1.1 — measures full end-to-end IPC + Python MPS inference latency!
 
-import "std/core/types.taut"
-import "std/os/io.taut"
-import "std/os/net.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.os.io
+import std.os.net
+import std.text.text
 
 pure fn text_to_raw_bytes(s Text) Bytes {
     let n = len(s)
@@ -19,14 +19,14 @@ pure fn text_to_raw_bytes(s Text) Bytes {
 }
 
 fn http_post_json(addr Text, path Text, body Text) Result[Text, Text] {
-    let stream = match tcp_connect(addr) {
+    let stream = match net.tcp_connect(addr) {
         Ok(c) => c
-        Err(code) => { return Err("TCP connect failed (" ++ int_to_text(code) ++ ") to " ++ addr) }
+        Err(code) => { return Err("TCP connect failed (" ++ text.int_to_text(code) ++ ") to " ++ addr) }
     }
     let req = "POST " ++ path ++ " HTTP/1.1\r\n" ++
         "Host: " ++ addr ++ "\r\n" ++
         "Content-Type: application/json\r\n" ++
-        "Content-Length: " ++ int_to_text(len(body)) ++ "\r\n" ++
+        "Content-Length: " ++ text.int_to_text(len(body)) ++ "\r\n" ++
         "Connection: close\r\n\r\n" ++ body
     let _ = stream.write(text_to_raw_bytes(req))
     var resp = ""
@@ -56,7 +56,7 @@ pure fn extract_http_body(resp Text) Text {
 
 pure fn py_fmt1(v Float) Text {
     let s = float_to_int(v * 10.0 + 0.5)
-    int_to_text(s / 10) ++ "." ++ int_to_text(s % 10)
+    text.int_to_text(s / 10) ++ "." ++ text.int_to_text(s % 10)
 }
 
 pub fn main() Int {
@@ -68,39 +68,39 @@ pub fn main() Int {
     let llm_prompt = "In two concise sentences, explain why formal verification makes systems software safer."
     let sd_prompt = "A cinematic sunset over a glowing neon cyberpunk city, ultra detailed, 8k"
 
-    println("=== TAUT -> PYTHON PYTORCH MPS INTEROP CLIENT (END-TO-END HTTP IPC) ===")
+    io.println("=== TAUT -> PYTHON PYTORCH MPS INTEROP CLIENT (END-TO-END HTTP IPC) ===")
 
     // 1. Call Python MPS LLM Worker
     let t0 = time_now_ns()
     let llm_body = "{\"prompt\":\"" ++ llm_prompt ++ "\",\"max_tokens\":64}"
     let llm_res = match http_post_json(llm_addr, "/generate", llm_body) {
         Ok(r) => extract_http_body(r)
-        Err(e) => { println("LLM IPC ERROR: " ++ e); return 1 }
+        Err(e) => { io.println("LLM IPC ERROR: " ++ e); return 1 }
     }
     let llm_e2e_ms = int_to_float(time_now_ns() - t0) / 1000000.0
-    println("LLM E2E (Taut -> Python MPS -> Taut): " ++ py_fmt1(llm_e2e_ms) ++ " ms")
-    println("LLM_JSON=" ++ llm_res)
+    io.println("LLM E2E (Taut -> Python MPS -> Taut): " ++ py_fmt1(llm_e2e_ms) ++ " ms")
+    io.println("LLM_JSON=" ++ llm_res)
 
     // 2. Call Python MPS SD-Turbo Worker (1-step)
     let t1 = time_now_ns()
     let sd1_body = "{\"prompt\":\"" ++ sd_prompt ++ "\",\"steps\":1,\"seed\":42,\"out_path\":\"/tmp/py_sd_1step.png\"}"
     let sd1_res = match http_post_json(sd_addr, "/generate", sd1_body) {
         Ok(r) => extract_http_body(r)
-        Err(e) => { println("SD1 IPC ERROR: " ++ e); return 1 }
+        Err(e) => { io.println("SD1 IPC ERROR: " ++ e); return 1 }
     }
     let sd1_e2e_ms = int_to_float(time_now_ns() - t1) / 1000000.0
-    println("SD-Turbo 1-step E2E (Taut -> Python MPS -> Taut): " ++ py_fmt1(sd1_e2e_ms) ++ " ms")
-    println("SD1_JSON=" ++ sd1_res)
+    io.println("SD-Turbo 1-step E2E (Taut -> Python MPS -> Taut): " ++ py_fmt1(sd1_e2e_ms) ++ " ms")
+    io.println("SD1_JSON=" ++ sd1_res)
 
     // 3. Call Python MPS SD-Turbo Worker (4-step)
     let t2 = time_now_ns()
     let sd4_body = "{\"prompt\":\"" ++ sd_prompt ++ "\",\"steps\":4,\"seed\":42,\"out_path\":\"/tmp/py_sd_4step.png\"}"
     let sd4_res = match http_post_json(sd_addr, "/generate", sd4_body) {
         Ok(r) => extract_http_body(r)
-        Err(e) => { println("SD4 IPC ERROR: " ++ e); return 1 }
+        Err(e) => { io.println("SD4 IPC ERROR: " ++ e); return 1 }
     }
     let sd4_e2e_ms = int_to_float(time_now_ns() - t2) / 1000000.0
-    println("SD-Turbo 4-step E2E (Taut -> Python MPS -> Taut): " ++ py_fmt1(sd4_e2e_ms) ++ " ms")
-    println("SD4_JSON=" ++ sd4_res)
+    io.println("SD-Turbo 4-step E2E (Taut -> Python MPS -> Taut): " ++ py_fmt1(sd4_e2e_ms) ++ " ms")
+    io.println("SD4_JSON=" ++ sd4_res)
     0
 }

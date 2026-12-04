@@ -5,9 +5,9 @@
 //   2. Standalone WebAssembly `wasm32-unknown-unknown` + WebGL2 Browser Build (`wasm_entry.taut` + `dist/index.html`)
 //   3. Zero-leak Perceus RC (`live=0`) verified campaign & bot balance test suite (`prism_test.taut`)
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
 
 // =========================================================================
 // 1. Formally Verified Refined Types & Constants
@@ -17,7 +17,7 @@ pub type ArenaId = Int where 1 <= self && self <= 5
 pub type HealthPts = Int where 0 <= self && self <= 10
 pub type AmmoPts = Int where 0 <= self && self <= 8
 
-pub const TOTAL_ARENAS Positive = 5
+pub const TOTAL_ARENAS types.Positive = 5
 
 pub const WEAPON_FISTS   Int = 0
 pub const WEAPON_PISTOL  Int = 1
@@ -291,13 +291,13 @@ pub record PlayerState {
     invuln     Float
     recoil     Float
     flash      Float
-    combo      NonNegative
+    combo      types.NonNegative
     combo_t    Float
-    score      NonNegative
-    kills      NonNegative
-    catches    NonNegative
-    shattered  NonNegative
-    sliced     NonNegative
+    score      types.NonNegative
+    kills      types.NonNegative
+    catches    types.NonNegative
+    shattered  types.NonNegative
+    sliced     types.NonNegative
 }
 
 pub record PrismWorld {
@@ -460,11 +460,11 @@ pub pure fn make_pedestal_weapon(id Int, kind Int, x Float, y Float, z Float) Wo
 pub pure fn build_arena_world(
     seed Int,
     arena ArenaId,
-    prev_score NonNegative,
-    prev_kills NonNegative,
-    prev_catches NonNegative,
-    prev_shattered NonNegative,
-    prev_sliced NonNegative,
+    prev_score types.NonNegative,
+    prev_kills types.NonNegative,
+    prev_catches types.NonNegative,
+    prev_shattered types.NonNegative,
+    prev_sliced types.NonNegative,
     relics Int,
 ) PrismWorld {
     var half_w = 8.0
@@ -641,8 +641,8 @@ pub pure fn prism_new_world(seed Int, start_arena ArenaId) PrismWorld {
     build_arena_world(seed, start_arena, 0, 0, 0, 0, 0, 0)
 }
 
-pub pure fn prism_alive_enemies(enemies List[EnemyUnit]) NonNegative {
-    var cnt NonNegative = 0
+pub pure fn prism_alive_enemies(enemies List[EnemyUnit]) types.NonNegative {
+    var cnt types.NonNegative = 0
     var i = 0
     while i < len(enemies) {
         if enemies[i].alive { cnt += 1 }
@@ -1651,54 +1651,54 @@ pub pure fn f_q(v Float) Text {
     let whole = scaled / 100
     let frac = scaled % 100
     let pfx = if neg && scaled > 0 { "-" } else { "" }
-    let fstr = if frac < 10 { "0" ++ int_to_text(frac) } else { int_to_text(frac) }
-    pfx ++ int_to_text(whole) ++ "." ++ fstr
+    let fstr = if frac < 10 { "0" ++ text.int_to_text(frac) } else { text.int_to_text(frac) }
+    pfx ++ text.int_to_text(whole) ++ "." ++ fstr
 }
 
 pub pure fn prism_render_json(w PrismWorld) Text {
     let boxes = prism_emit_scene_boxes(w)
     let nb = len(boxes) / 12
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     tb.push("{\"phase\":")
-    tb.push(int_to_text(w.phase))
+    tb.push(text.int_to_text(w.phase))
     tb.push(",\"arena\":")
-    tb.push(int_to_text(w.arena))
+    tb.push(text.int_to_text(w.arena))
     tb.push(",\"arenaName\":\"")
     tb.push(arena_title(w.arena))
     tb.push("\",\"ts\":")
     tb.push(f_q(w.time_scale))
     tb.push(",\"hp\":")
-    tb.push(int_to_text(w.player.hp))
+    tb.push(text.int_to_text(w.player.hp))
     tb.push(",\"maxHp\":")
-    tb.push(int_to_text(w.player.max_hp))
+    tb.push(text.int_to_text(w.player.max_hp))
     tb.push(",\"shield\":")
-    tb.push(int_to_text(w.player.shield))
+    tb.push(text.int_to_text(w.player.shield))
     tb.push(",\"weapon\":\"")
     tb.push(weapon_name_en(w.player.weapon))
     tb.push("\",\"weaponId\":")
-    tb.push(int_to_text(w.player.weapon))
+    tb.push(text.int_to_text(w.player.weapon))
     tb.push(",\"ammo\":")
-    tb.push(int_to_text(w.player.ammo))
+    tb.push(text.int_to_text(w.player.ammo))
     tb.push(",\"combo\":")
-    tb.push(int_to_text(w.player.combo))
+    tb.push(text.int_to_text(w.player.combo))
     tb.push(",\"score\":")
-    tb.push(int_to_text(w.player.score))
+    tb.push(text.int_to_text(w.player.score))
     tb.push(",\"kills\":")
-    tb.push(int_to_text(w.player.kills))
+    tb.push(text.int_to_text(w.player.kills))
     tb.push(",\"aliveEnemies\":")
-    tb.push(int_to_text(prism_alive_enemies(w.enemies)))
+    tb.push(text.int_to_text(prism_alive_enemies(w.enemies)))
     tb.push(",\"shattered\":")
-    tb.push(int_to_text(w.player.shattered))
+    tb.push(text.int_to_text(w.player.shattered))
     tb.push(",\"catches\":")
-    tb.push(int_to_text(w.player.catches))
+    tb.push(text.int_to_text(w.player.catches))
     tb.push(",\"sliced\":")
-    tb.push(int_to_text(w.player.sliced))
+    tb.push(text.int_to_text(w.player.sliced))
     tb.push(",\"recoil\":")
     tb.push(f_q(w.player.recoil))
     tb.push(",\"flash\":")
     tb.push(f_q(w.player.flash))
     tb.push(",\"sfx\":")
-    tb.push(int_to_text(w.sfx_mask))
+    tb.push(text.int_to_text(w.sfx_mask))
     tb.push(",\"msg\":\"")
     tb.push(w.flash_msg)
     tb.push("\",\"cam\":[")

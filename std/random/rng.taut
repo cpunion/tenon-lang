@@ -5,7 +5,7 @@
 //   - Z3-verified range & non-negative bounds (`range_int`, `next_non_neg`)
 //   - Generic Fisher-Yates `shuffle[T]` & uniform `choose[T]` (NOTE: NOT for cryptographic secrets; use `std/crypto`).
 
-import "std/core/types.taut"
+import std.core.types
 
 pub record Rng {
     state Int
@@ -30,9 +30,9 @@ impl Rng {
 
     /// Returns a 63-bit non-negative pseudo-random integer in `[0, i64::MAX]`.
     @no_heap_alloc
-    pub pure fn next_non_neg(inout self) NonNegative {
+    pub pure fn next_non_neg(inout self) types.NonNegative {
         let raw = self.next_int() & 9223372036854775807
-        clamp_non_neg(raw)
+        types.clamp_non_neg(raw)
     }
 
     /// Returns a uniform pseudo-random boolean.
@@ -43,7 +43,7 @@ impl Rng {
 
     /// Returns a uniform integer in `[0, bound)` (rejection-sampled to eliminate modulo bias).
     @no_heap_alloc
-    pub pure fn next_bounded(inout self, bound Positive) NonNegative
+    pub pure fn next_bounded(inout self, bound types.Positive) types.NonNegative
         ensures result < bound
     {
         if bound == 1 {
@@ -56,7 +56,7 @@ impl Rng {
             x = self.next_non_neg()
         }
         let rem = x % bound
-        if rem >= 0 { clamp_non_neg(rem) } else { 0 }
+        if rem >= 0 { types.clamp_non_neg(rem) } else { 0 }
     }
 
     /// Returns a uniform integer in `[lo, hi)` (Z3-verified `lo <= result < hi`).

@@ -1,12 +1,12 @@
 // packages/taut-game/math3d.taut — GPU-Aligned `@repr(C)` 2D/3D Math & `@no_heap_alloc` Frame Hot-Path
 // Designed to build 2D & 3D engines from scratch with zero GC pauses and Metal/Vulkan/WGSL ABI layout parity.
 
-import "std/core/types.taut"
-import "std/math/math.taut"
+import std.core.types
+import std.math
 
 /// Comptime target simulation rate (60 Hz) and fixed timestep delta.
-pub const TARGET_FPS Positive = comptime { 60 }
-pub const MAX_FRAME_SUBSTEPS Positive = comptime { 8 }
+pub const TARGET_FPS types.Positive = comptime { 60 }
+pub const MAX_FRAME_SUBSTEPS types.Positive = comptime { 8 }
 
 /// 8-byte C/GPU-aligned 2D vector (exact match for WGSL `vec2<f32>` / MSL `float2`).
 @repr(C)
@@ -100,7 +100,7 @@ pub pure fn aabb3_overlaps(
 /// Fixed-timestep accumulator step count: statically verified zero-allocation and bounded
 /// by `MAX_FRAME_SUBSTEPS` to prevent spiral-of-death frame stalls!
 @no_heap_alloc
-pub pure fn fixed_timestep_steps(accum_ms Int, frame_dt_ms Int, step_ms Positive) Int
+pub pure fn fixed_timestep_steps(accum_ms Int, frame_dt_ms Int, step_ms types.Positive) Int
     requires accum_ms >= 0 && frame_dt_ms >= 0
     ensures result >= 0 && result <= MAX_FRAME_SUBSTEPS
 {
@@ -111,7 +111,7 @@ pub pure fn fixed_timestep_steps(accum_ms Int, frame_dt_ms Int, step_ms Positive
 
 /// Deterministic 2D spatial hash grid cell index (allocation-free broad-phase collision key).
 @no_heap_alloc
-pub pure fn spatial_cell_index(cx NonNegative, cy NonNegative, grid_w Positive) NonNegative
+pub pure fn spatial_cell_index(cx types.NonNegative, cy types.NonNegative, grid_w types.Positive) types.NonNegative
     requires cx < grid_w
 {
     cy * grid_w + cx
@@ -268,7 +268,7 @@ pub pure fn quat_normalize(q Quatf) Quatf {
     if n2 <= 0.0000000001 {
         return quat_identity()
     }
-    let inv = 1.0 / sqrt(clamp_non_neg(n2))
+    let inv = 1.0 / math.sqrt(types.clamp_non_neg(n2))
     Quatf {
         x = (x * inv) as Float32,
         y = (y * inv) as Float32,

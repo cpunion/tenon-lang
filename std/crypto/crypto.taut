@@ -3,8 +3,8 @@
 // SHA-1 (RFC 3174), Base64 / Base64URL (RFC 4648), constant-time comparison, and JWT HS256 (RFC 7519).
 // Zero external dependencies; Perceus RC leak-free (`live_objects == 0`).
 
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.text.text
+import std.text.builder
 
 pure fn cr_u32(x Int) Int {
     x & 4294967295
@@ -26,7 +26,7 @@ pure fn cr_hex_digit(n Int) Int {
 
 pub pure fn crypto_bytes_to_hex(data Bytes) Text {
     let n = bytes_len(data)
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < n {
         let b = bytes_get(data, i) as Int
@@ -340,7 +340,7 @@ pub pure fn crypto_pbkdf2_hmac_sha256(password Text, salt Bytes, iterations Int 
 
 pure fn b64_encode_alpha(data Bytes, alphabet Text, pad Bool) Text {
     let n = bytes_len(data)
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < n {
         let b0 = bytes_get(data, i) as Int

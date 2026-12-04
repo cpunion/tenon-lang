@@ -1,8 +1,8 @@
 // std/db/pool.taut — Thread-Safe Generic Connection Pool with RAII `PooledConn[T]` (`Drop`)
 // Guarantees every checked-out connection returns automatically on scope exit or `?` early error.
 
-import "std/core/ops.taut"
-import "std/sync/sync.taut"
+import std.core.ops
+import std.sync.sync
 
 pub record ConnPool[T] {
     idle     Channel[T]
@@ -48,7 +48,7 @@ impl[T] PooledConn[T] {
     }
 }
 
-impl[T] Drop for PooledConn[T] {
+impl[T] ops.Drop for PooledConn[T] {
     fn drop(inout self) {
         if atomic_swap(self.returned, 1, 3) == 0 {
             self.pool.release(self.conn)
@@ -60,7 +60,7 @@ impl[T] ConnPool[T] {
     pub fn acquire(self) Option[T] {
         match self.idle.recv() {
             Some(conn) => {
-                let _ = self.in_use.fetch_add(1, ORDER_SEQ_CST)
+                let _ = self.in_use.fetch_add(1, sync.ORDER_SEQ_CST)
                 Some(conn)
             }
             None => None
@@ -93,7 +93,7 @@ impl[T] ConnPool[T] {
                         })
                     }
                     // Stale connection discarded: decrement active counter without re-enqueuing.
-                    let _ = self.in_use.fetch_sub(1, ORDER_SEQ_CST)
+                    let _ = self.in_use.fetch_sub(1, sync.ORDER_SEQ_CST)
                 }
                 None => {
                     return None
@@ -105,12 +105,12 @@ impl[T] ConnPool[T] {
     }
 
     pub fn release(self, conn T) {
-        let _ = self.in_use.fetch_sub(1, ORDER_SEQ_CST)
+        let _ = self.in_use.fetch_sub(1, sync.ORDER_SEQ_CST)
         let _ = self.idle.send(conn)
     }
 
     pub fn active_count(self) Int {
-        self.in_use.load(ORDER_SEQ_CST)
+        self.in_use.load(sync.ORDER_SEQ_CST)
     }
 
     pub fn close(self) {

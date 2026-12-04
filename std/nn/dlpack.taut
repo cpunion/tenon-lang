@@ -4,7 +4,7 @@
 // `List[Float32]`, and Metal `MTLBuffer` pointers can be exchanged with PyTorch, NumPy, and Apple MLX
 // with ZERO memory copies!
 
-import "std/core/types.taut"
+import std.core.types
 
 pub const kDLCPU Int32 = 1 as Int32
 pub const kDLCUDA Int32 = 2 as Int32

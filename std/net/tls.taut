@@ -3,9 +3,9 @@
 // system CA peer verification (`SSL_VERIFY_PEER`), PEM certificate/key loading,
 // non-blocking Reactor (`SSL_ERROR_WANT_READ`/`SSL_ERROR_WANT_WRITE`), and HTTPS helpers.
 
-import "std/core/ops.taut"
-import "std/net/reactor.taut"
-import "std/net/http.taut"
+import std.core.ops
+import std.net.reactor
+import std.net.http
 
 pub const SSL_VERIFY_NONE         Int = 0
 pub const SSL_VERIFY_PEER         Int = 1
@@ -254,7 +254,7 @@ impl TlsContext {
     }
 }
 
-impl Drop for TlsContext {
+impl ops.Drop for TlsContext {
     fn drop(inout self) {
         if atomic_swap(self.open_state, 0, 3) != 0 {
             unsafe {
@@ -368,11 +368,11 @@ impl TlsStream {
                 }
                 let err = SSL_get_error(self.raw, rc) as Int
                 if err == SSL_ERROR_WANT_READ {
-                    let _ = reactor_add(rfd, self.fd, EVENT_READ, 1)
+                    let _ = reactor_add(rfd, self.fd, reactor.EVENT_READ, 1)
                     let _ = reactor_wait(rfd, timeout_ms, 8)
                     let _ = reactor_del(rfd, self.fd)
                 } else if err == SSL_ERROR_WANT_WRITE {
-                    let _ = reactor_add(rfd, self.fd, EVENT_WRITE, 1)
+                    let _ = reactor_add(rfd, self.fd, reactor.EVENT_WRITE, 1)
                     let _ = reactor_wait(rfd, timeout_ms, 8)
                     let _ = reactor_del(rfd, self.fd)
                 } else {
@@ -402,7 +402,7 @@ impl TlsStream {
     }
 }
 
-impl Drop for TlsStream {
+impl ops.Drop for TlsStream {
     fn drop(inout self) {
         if atomic_swap(self.open_state, 0, 3) != 0 {
             unsafe {
@@ -416,7 +416,7 @@ impl Drop for TlsStream {
 }
 
 /// Performs a complete HTTP/1.1 GET over TLS using `ctx` and optional SNI hostname.
-pub fn https_get_with_context(ctx TlsContext, host_port Text, sni_host Text, target Text) Result[HttpResponse, Text] {
+pub fn https_get_with_context(ctx TlsContext, host_port Text, sni_host Text, target Text) Result[http.HttpResponse, Text] {
     let fd = net_tcp_connect(host_port)
     if fd < 0 {
         return Err("TCP connect failed: " ++ host_port)
@@ -429,7 +429,7 @@ pub fn https_get_with_context(ctx TlsContext, host_port Text, sni_host Text, tar
             return Err(e)
         }
     }
-    let req_wire = encode_http_request("GET", host_port, target, [], "", false)
+    let req_wire = http.encode_http_request("GET", host_port, target, [], "", false)
     match stream.write_all(req_wire) {
         Ok(_) => {}
         Err(e) => {
@@ -445,7 +445,7 @@ pub fn https_get_with_context(ctx TlsContext, host_port Text, sni_host Text, tar
             break
         }
         buf = buf ++ chunk
-        match parse_http_response(buf) {
+        match http.parse_http_response(buf) {
             Some((res, _)) => {
                 stream.close()
                 let _ = net_close(fd)
@@ -456,14 +456,14 @@ pub fn https_get_with_context(ctx TlsContext, host_port Text, sni_host Text, tar
     }
     stream.close()
     let _ = net_close(fd)
-    match parse_http_response(buf) {
+    match http.parse_http_response(buf) {
         Some((res, _)) => Ok(res)
         None => Err("incomplete HTTPS response")
     }
 }
 
 /// Serves one HTTP/1.1 request over an accepted TLS stream.
-pub fn https_serve_stream(stream TlsStream, handler fn(HttpRequest) HttpResponse) Int {
+pub fn https_serve_stream(stream TlsStream, handler fn(http.HttpRequest) http.HttpResponse) Int {
     var buf = ""
     while true {
         let chunk = stream.read_text(8192)
@@ -471,17 +471,17 @@ pub fn https_serve_stream(stream TlsStream, handler fn(HttpRequest) HttpResponse
             return 0
         }
         buf = buf ++ chunk
-        match parse_http_request(buf) {
+        match http.parse_http_request(buf) {
             Some((req, _)) => {
                 var res = handler(req)
-                res = HttpResponse {
+                res = http.HttpResponse {
                     status = res.status
                     reason = res.reason
                     headers = res.headers
                     body = res.body
                     keep_alive = false
                 }
-                let wire = encode_http_response(res)
+                let wire = http.encode_http_response(res)
                 let _ = stream.write_all(wire)
                 return 1
             }
@@ -526,7 +526,7 @@ pub fn https_serve_loop(
     ctx TlsContext,
     shutdown ShutdownToken,
     max_requests Int,
-    handler fn(HttpRequest) HttpResponse,
+    handler fn(http.HttpRequest) http.HttpResponse,
 ) Int {
     var handled = 0
     while !shutdown.is_shutdown() {

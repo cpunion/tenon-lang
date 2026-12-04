@@ -1,10 +1,10 @@
 // Benchmark 05: 5,000x Nested JSON Parse + Field Access + Rebuild + Stringify
 // Pure-Taut `std/encoding/json.taut` (recursive-descent `JsonValue` ADT + O(n) `TextBuilder`)
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/encoding/json.taut" as json
+import std.core.types
+import std.core.ops
+import std.text.text
+import std.encoding.json
 
 pub fn main() Int {
     let sample = "{\"type\":\"response.output_item.done\",\"ok\":true,\"seq\":42,\"nums\":[10,20,30,40,50],\"item\":{\"id\":\"fc_123\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"src/main.taut\\\",\\\"content\\\":\\\"line1\\\\nline2 \\\\u4f60\\\\u597d\\\"}\"}}"
@@ -22,7 +22,7 @@ pub fn main() Int {
                     }
                     None => 0
                 }
-                var built = JsonValue.object()
+                var built = json.JsonValue.object()
                 built.put("type", JStr(t))
                 built.put("seq", JInt(seq + i))
                 built.put("pick", JInt(num2))

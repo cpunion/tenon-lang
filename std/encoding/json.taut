@@ -3,10 +3,10 @@
 // `ToJson` / `FromJson` / `JsonSchema` interfaces (powering `@derive(...)`),
 // and static generic `json.encode[T]` / `json.decode[T]`.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.core.types
+import std.core.ops
+import std.text.text
+import std.text.builder
 
 pub record JsonEntry {
     key Text
@@ -14,7 +14,7 @@ pub record JsonEntry {
 }
 
 pub record JsonError {
-    pos     NonNegative
+    pos     types.NonNegative
     message Text
 }
 
@@ -30,7 +30,7 @@ pub enum JsonValue {
 
 pub record JsonParsed {
     value JsonValue
-    next  NonNegative
+    next  types.NonNegative
 }
 
 // =========================================================================
@@ -144,7 +144,7 @@ pub pure fn json_get(v JsonValue, key Text) Option[JsonValue] {
     }
 }
 
-pub pure fn json_at(v JsonValue, idx NonNegative) Option[JsonValue] {
+pub pure fn json_at(v JsonValue, idx types.NonNegative) Option[JsonValue] {
     match v {
         JArr(items) => items.get(idx)
         JNull => None
@@ -156,7 +156,7 @@ pub pure fn json_at(v JsonValue, idx NonNegative) Option[JsonValue] {
     }
 }
 
-pub pure fn json_len(v JsonValue) NonNegative {
+pub pure fn json_len(v JsonValue) types.NonNegative {
     match v {
         JArr(items) => items.len()
         JObj(entries) => entries.len()
@@ -255,8 +255,8 @@ impl JsonValue {
     pub pure fn parse(src Text) Result[JsonValue, JsonError] { json_parse(src) }
 
     pub pure fn get(self, key Text) Option[JsonValue] { json_get(self, key) }
-    pub pure fn at(self, idx NonNegative) Option[JsonValue] { json_at(self, idx) }
-    pub pure fn len(self) NonNegative { json_len(self) }
+    pub pure fn at(self, idx types.NonNegative) Option[JsonValue] { json_at(self, idx) }
+    pub pure fn len(self) types.NonNegative { json_len(self) }
     pub pure fn is_empty(self) Bool { json_len(self) == 0 }
     pub pure fn as_str(self) Option[Text] { json_as_str(self) }
     pub pure fn as_int(self) Option[Int] { json_as_int(self) }
@@ -324,7 +324,7 @@ impl ToJson for JsonValue {
     pub pure fn to_json(self) JsonValue { self }
 }
 
-impl Display for JsonValue {
+impl ops.Display for JsonValue {
     pub pure fn display(self) Text { self.stringify() }
 }
 
@@ -332,7 +332,7 @@ impl Display for JsonValue {
 // 4. O(n) Buffered JSON Serializer (`TextBuilder`)
 // =========================================================================
 
-pub pure fn json_write_escaped(b TextBuilder, s Text) {
+pub pure fn json_write_escaped(b builder.TextBuilder, s Text) {
     let n = s.len()
     var run_start = 0
     var i = 0
@@ -356,7 +356,7 @@ pub pure fn json_write_escaped(b TextBuilder, s Text) {
                 let hi = (ch / 16) % 16
                 let lo = ch % 16
                 if hi >= 0 && hi <= 15 && lo >= 0 && lo <= 15 {
-                    b.push("\\u00" ++ hex_nibble(hi) ++ hex_nibble(lo))
+                    b.push("\\u00" ++ types.hex_nibble(hi) ++ types.hex_nibble(lo))
                 }
             }
             run_start = i + 1
@@ -372,7 +372,7 @@ pub pure fn json_write_escaped(b TextBuilder, s Text) {
     }
 }
 
-pub pure fn json_write_value(b TextBuilder, v JsonValue) {
+pub pure fn json_write_value(b builder.TextBuilder, v JsonValue) {
     match v {
         JNull => {
             b.push("null")
@@ -431,7 +431,7 @@ pub pure fn json_write_value(b TextBuilder, v JsonValue) {
 }
 
 pub pure fn json_stringify(v JsonValue) Text {
-    let b = TextBuilder.new()
+    let b = builder.TextBuilder.new()
     json_write_value(b, v)
     b.finish()
 }
@@ -440,13 +440,13 @@ pub pure fn json_stringify(v JsonValue) Text {
 // 5. Full Recursive-Descent Parser (`JsonValue.parse` / `json.parse`)
 // =========================================================================
 
-pub pure fn codepoint_to_utf8(cp NonNegative) Text {
-    let b = TextBuilder.new()
+pub pure fn codepoint_to_utf8(cp types.NonNegative) Text {
+    let b = builder.TextBuilder.new()
     json_push_codepoint_utf8(b, cp)
     b.finish()
 }
 
-pure fn json_push_codepoint_utf8(b TextBuilder, cp NonNegative) {
+pure fn json_push_codepoint_utf8(b builder.TextBuilder, cp types.NonNegative) {
     if cp < 128 {
         b.push_byte(cp)
         return
@@ -465,7 +465,7 @@ pure fn json_push_codepoint_utf8(b TextBuilder, cp NonNegative) {
 
 pure fn json_unescape_known(raw Text) Text {
     let n = raw.len()
-    let b = TextBuilder.new()
+    let b = builder.TextBuilder.new()
     var run_start = 0
     var i = 0
     while i < n {
@@ -499,12 +499,12 @@ pure fn json_unescape_known(raw Text) Text {
                 b.push_byte(12)
                 i += 2
             } else if esc == 117 && i + 5 < n {
-                let h0 = parse_hex_digit_raw(byte_at(raw, i + 2))
-                let h1 = parse_hex_digit_raw(byte_at(raw, i + 3))
-                let h2 = parse_hex_digit_raw(byte_at(raw, i + 4))
-                let h3 = parse_hex_digit_raw(byte_at(raw, i + 5))
+                let h0 = types.parse_hex_digit_raw(byte_at(raw, i + 2))
+                let h1 = types.parse_hex_digit_raw(byte_at(raw, i + 3))
+                let h2 = types.parse_hex_digit_raw(byte_at(raw, i + 4))
+                let h3 = types.parse_hex_digit_raw(byte_at(raw, i + 5))
                 if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0 {
-                    let cp = clamp_non_neg((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+                    let cp = types.clamp_non_neg((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
                     json_push_codepoint_utf8(b, cp)
                     i += 6
                 } else {
@@ -597,7 +597,7 @@ pure fn json_parse_number_cursor(src Text, n Int, inout pos Int, inout err_pos I
         neg = true
         i += 1
     }
-    if i >= n || !is_digit_byte(byte_at(src, i)) {
+    if i >= n || !types.is_digit_byte(byte_at(src, i)) {
         err_pos = start
         err_msg = "invalid JSON number"
         return JNull
@@ -616,12 +616,12 @@ pure fn json_parse_number_cursor(src Text, n Int, inout pos Int, inout err_pos I
     if i < n && byte_at(src, i) == 46 {
         is_float = true
         i += 1
-        if i >= n || !is_digit_byte(byte_at(src, i)) {
+        if i >= n || !types.is_digit_byte(byte_at(src, i)) {
             err_pos = i
             err_msg = "expected digit after '.' in JSON number"
             return JNull
         }
-        while i < n && is_digit_byte(byte_at(src, i)) {
+        while i < n && types.is_digit_byte(byte_at(src, i)) {
             i += 1
         }
     }
@@ -631,12 +631,12 @@ pure fn json_parse_number_cursor(src Text, n Int, inout pos Int, inout err_pos I
         if i < n && (byte_at(src, i) == 43 || byte_at(src, i) == 45) {
             i += 1
         }
-        if i >= n || !is_digit_byte(byte_at(src, i)) {
+        if i >= n || !types.is_digit_byte(byte_at(src, i)) {
             err_pos = i
             err_msg = "expected digit in JSON number exponent"
             return JNull
         }
-        while i < n && is_digit_byte(byte_at(src, i)) {
+        while i < n && types.is_digit_byte(byte_at(src, i)) {
             i += 1
         }
     }
@@ -775,21 +775,21 @@ pure fn json_parse_value_cursor(src Text, n Int, inout pos Int, inout err_pos In
     JNull
 }
 
-pub pure fn json_skip_ws(src Text, pos NonNegative) NonNegative {
+pub pure fn json_skip_ws(src Text, pos types.NonNegative) types.NonNegative {
     var p = pos
     json_skip_ws_cursor(src, src.len(), p)
-    clamp_non_neg(p)
+    types.clamp_non_neg(p)
 }
 
-pub pure fn json_parse_value_at(src Text, pos NonNegative) Result[JsonParsed, JsonError] {
+pub pure fn json_parse_value_at(src Text, pos types.NonNegative) Result[JsonParsed, JsonError] {
     var p = pos
     var err_pos = -1
     var err_msg = ""
     let v = json_parse_value_cursor(src, src.len(), p, err_pos, err_msg)
     if err_pos >= 0 {
-        return Err(JsonError { pos = clamp_non_neg(err_pos), message = err_msg })
+        return Err(JsonError { pos = types.clamp_non_neg(err_pos), message = err_msg })
     }
-    Ok(JsonParsed { value = v, next = clamp_non_neg(p) })
+    Ok(JsonParsed { value = v, next = types.clamp_non_neg(p) })
 }
 
 pub pure fn json_parse(src Text) Result[JsonValue, JsonError] {
@@ -799,11 +799,11 @@ pub pure fn json_parse(src Text) Result[JsonValue, JsonError] {
     var err_msg = ""
     let val = json_parse_value_cursor(src, n, pos, err_pos, err_msg)
     if err_pos >= 0 {
-        return Err(JsonError { pos = clamp_non_neg(err_pos), message = err_msg })
+        return Err(JsonError { pos = types.clamp_non_neg(err_pos), message = err_msg })
     }
     json_skip_ws_cursor(src, n, pos)
     if pos < n {
-        return Err(JsonError { pos = clamp_non_neg(pos), message = "trailing characters after JSON value" })
+        return Err(JsonError { pos = types.clamp_non_neg(pos), message = "trailing characters after JSON value" })
     }
     Ok(val)
 }
@@ -859,14 +859,14 @@ comptime fn _json_encode_expr(val_src Text, ty Text, depth Int) Text {
         return val_src
     }
     if head == "Option" && len(parts.args) == 1 {
-        let bind = "__opt_" ++ int_to_text(depth)
+        let bind = "__opt_" ++ text.int_to_text(depth)
         let inner = _json_encode_expr(bind, parts.args[0], depth + 1)
         return "match " ++ val_src ++ " { Some(" ++ bind ++ ") => " ++ inner ++ " None => JNull }"
     }
     if head == "List" && len(parts.args) == 1 {
-        let arr_v = "__arr_" ++ int_to_text(depth)
-        let src_v = "__src_" ++ int_to_text(depth)
-        let idx_v = "__i_" ++ int_to_text(depth)
+        let arr_v = "__arr_" ++ text.int_to_text(depth)
+        let src_v = "__src_" ++ text.int_to_text(depth)
+        let idx_v = "__i_" ++ text.int_to_text(depth)
         let enc_elem = _json_encode_expr(src_v ++ "[" ++ idx_v ++ "]", parts.args[0], depth + 1)
         return "{\n" ++
             "    let " ++ src_v ++ " " ++ ty ++ " = " ++ val_src ++ "\n" ++
@@ -886,7 +886,7 @@ comptime fn _json_decode_expr(jval_src Text, ty Text, label Text, depth Int) Tex
     let base = _json_resolve_base(ty)
     let parts = type_generic_parts(base)
     let head = parts.head
-    let ds = int_to_text(depth)
+    let ds = text.int_to_text(depth)
     if _json_is_int_ty(head) {
         return "match json_as_int(" ++ jval_src ++ ") { Some(__n_" ++ ds ++ ") => __n_" ++ ds ++
             " None => { return " ++ _json_err_expr("expected integer for `" ++ label ++ "`") ++ " } }"
@@ -935,7 +935,7 @@ comptime fn _json_schema_expr(ty Text, doc Text, field_pred Text, depth Int) Tex
     if head == "Option" && len(parts.args) == 1 {
         return _json_schema_expr(parts.args[0], doc, field_pred, depth)
     }
-    let v = "__sch_" ++ int_to_text(depth)
+    let v = "__sch_" ++ text.int_to_text(depth)
     var body = ""
     if _json_is_int_ty(head) {
         body = "var " ++ v ++ " = json_obj_new()\n" ++
@@ -957,10 +957,10 @@ comptime fn _json_schema_expr(ty Text, doc Text, field_pred Text, depth Int) Tex
             }
         }
         if has_min {
-            body = body ++ v ++ " = json_obj_set(" ++ v ++ ", \"minimum\", JInt(" ++ int_to_text(min_val) ++ "))\n"
+            body = body ++ v ++ " = json_obj_set(" ++ v ++ ", \"minimum\", JInt(" ++ text.int_to_text(min_val) ++ "))\n"
         }
         if has_max {
-            body = body ++ v ++ " = json_obj_set(" ++ v ++ ", \"maximum\", JInt(" ++ int_to_text(max_val) ++ "))\n"
+            body = body ++ v ++ " = json_obj_set(" ++ v ++ ", \"maximum\", JInt(" ++ text.int_to_text(max_val) ++ "))\n"
         }
     } else if _json_is_float_ty(head) {
         body = "var " ++ v ++ " = json_obj_new()\n" ++
@@ -1002,7 +1002,7 @@ pub comptime fn derive_to_json_impl(info TypeInfo) Text {
                 let key = if len(ren) > 0 { ren } else { f.name }
                 let parts = type_generic_parts(_json_resolve_base(f.ty))
                 if has_attr(f, "skip_if_none") && parts.head == "Option" && len(parts.args) == 1 {
-                    let bind = "__v_" ++ int_to_text(i)
+                    let bind = "__v_" ++ text.int_to_text(i)
                     let enc = _json_encode_expr(bind, parts.args[0], i + 1)
                     stmts = stmts ++ "        match self." ++ f.name ++ " {\n" ++
                         "            Some(" ++ bind ++ ") => { __obj = json_obj_set(__obj, " ++
@@ -1039,7 +1039,7 @@ pub comptime fn derive_to_json_impl(info TypeInfo) Text {
                     "                __o\n" ++
                     "            }\n"
             } else {
-                let bind = "__p_" ++ int_to_text(vi)
+                let bind = "__p_" ++ text.int_to_text(vi)
                 let enc = _json_encode_expr(bind, v.payload_types[0], vi + 1)
                 arms = arms ++ "            " ++ v.name ++ "(" ++ bind ++ ") => {\n" ++
                     "                var __o = json_obj_new()\n" ++
@@ -1091,7 +1091,7 @@ pub comptime fn derive_from_json_impl(info TypeInfo) Text {
             let label = info.name ++ "." ++ key
             let base = _json_resolve_base(f.ty)
             let parts = type_generic_parts(base)
-            let jv_bind = "__jf_" ++ int_to_text(i)
+            let jv_bind = "__jf_" ++ text.int_to_text(i)
             let lookup = "json_get(v, " ++ _json_quote_str(key) ++ ")"
             if parts.head == "Option" && len(parts.args) == 1 {
                 let inner_dec = _json_decode_expr(jv_bind, parts.args[0], label, i * 10 + 1)
@@ -1167,8 +1167,8 @@ pub comptime fn derive_from_json_impl(info TypeInfo) Text {
                     "            return Ok(" ++ v.name ++ ")\n" ++
                     "        }\n"
             } else {
-                let jv = "__ev_" ++ int_to_text(vi)
-                let pv = "__pv_" ++ int_to_text(vi)
+                let jv = "__ev_" ++ text.int_to_text(vi)
+                let pv = "__pv_" ++ text.int_to_text(vi)
                 let dec = _json_decode_expr(jv, v.payload_types[0], info.name ++ "." ++ v.name, vi + 1)
                 stmts = stmts ++ "        if __tag == " ++ _json_quote_str(v.name) ++ " {\n" ++
                     "            let " ++ pv ++ " = match json_get(v, \"value\") {\n" ++

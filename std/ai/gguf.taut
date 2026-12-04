@@ -4,9 +4,9 @@
 // Parses magic, version, all metadata KV pairs (`llama.*`, `tokenizer.ggml.tokens` 128k vocab),
 // and all tensor descriptors with exact aligned byte offsets into the zero-copy mmap'd GPU file!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
 
 pub const GGUF_TYPE_UINT8   Int = 0
 pub const GGUF_TYPE_INT8    Int = 1

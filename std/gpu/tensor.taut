@@ -16,8 +16,8 @@
 // All shape dimensions, backing lengths (`len(data) == R * C` / `prod(Shape)`), and element DTypes
 // are verified at compile time via L0/Z3 contracts before execution.
 
-import "std/core/types.taut"
-import "std/math/sqrt.taut"
+import std.core.types
+import std.math.sqrt
 
 /// Quantized & low-precision dependent element DType markers for declarative `@gpu_graph` tensors.
 /// The compiler automatically lowers these to hardware-optimal packed layouts per target:
@@ -50,8 +50,8 @@ pub record MatMulParams {
 /// 2D dense tensor parameterized by optional element `DType` (defaults to `Float32`).
 /// Backwards-compatible: bare `Tensor2D` resolves directly to `Tensor2D[Float32]`.
 pub record Tensor2D[DType = Float32] {
-    rows Positive
-    cols Positive
+    rows types.Positive
+    cols types.Positive
     data List[DType]
 }
 
@@ -62,7 +62,7 @@ pub type Matrix[R Int, C Int, DType = Float32] =
 
 /// General N-dimensional dense tensor parameterized by optional element `DType` (defaults to `Float32`).
 pub record NdTensor[DType = Float32] {
-    shape List[Positive]
+    shape List[types.Positive]
     data  List[DType]
 }
 
@@ -73,7 +73,7 @@ pub type Tensor[...Shape Int, DType = Float32] =
     NdTensor[DType] where len(self.shape) == len(Shape) && len(self.data) == prod(Shape)
 
 /// Variadic Dependent-Rank Shape descriptor (`Shape[4]`, `Shape[1, 1, 2, 3, 4]`).
-pub type Shape[...Dims Int] = List[Positive] where len(self) == len(Dims)
+pub type Shape[...Dims Int] = List[types.Positive] where len(self) == len(Dims)
 
 /// 3D Batched Matrix / Sequence Tensor (`[B, M, N]`, optional `DType = Float32`).
 pub type Tensor3D[B Int, M Int, N Int, DType = Float32] =
@@ -103,7 +103,7 @@ pub pure fn nd_transpose_2d[DType](
         }
         r += 1
     }
-    let out_shape List[Positive] = [cols, rows]
+    let out_shape List[types.Positive] = [cols, rows]
     NdTensor { shape = out_shape, data = out }
 }
 
@@ -146,7 +146,7 @@ pub pure fn nd_batch_matmul(
         }
         bi += 1
     }
-    let out_shape List[Positive] = [batch, m, n]
+    let out_shape List[types.Positive] = [batch, m, n]
     NdTensor { shape = out_shape, data = out }
 }
 
@@ -271,7 +271,7 @@ pub pure fn tensor2d_f16_to_f32(a Tensor2D[DType = Float16]) Tensor2D
 
 /// Verified N-dimensional tensor constructor preserving exact rank and element count.
 pub pure fn nd_tensor_from_data[DType](
-    shape List[Positive],
+    shape List[types.Positive],
     data List[DType],
 ) NdTensor[DType]
     ensures len(result.shape) == len(shape) && len(result.data) == len(data)
@@ -281,7 +281,7 @@ pub pure fn nd_tensor_from_data[DType](
 
 /// Zero-initialized N-dimensional `Float32` tensor with verified rank & element count.
 pub pure fn nd_tensor_zeros(
-    shape List[Positive],
+    shape List[types.Positive],
     total Int where 1 <= self && self <= 16777216,
 ) NdTensor
     ensures len(result.shape) == len(shape) && len(result.data) == total
@@ -293,7 +293,7 @@ pub pure fn nd_tensor_zeros(
 
 /// Zero-initialized N-dimensional `Float16` tensor (2 bytes/elem) with verified rank & element count.
 pub pure fn nd_tensor_zeros_f16(
-    shape List[Positive],
+    shape List[types.Positive],
     total Int where 1 <= self && self <= 16777216,
 ) NdTensor[DType = Float16]
     ensures len(result.shape) == len(shape) && len(result.data) == total
@@ -308,7 +308,7 @@ pub pure fn nd_tensor_zeros_f16(
 /// at compile time and rejects `Tensor[5, 5]` (`24 != 25`) with a Z3 counterexample!
 pub pure fn nd_reshape[DType](
     t NdTensor[DType],
-    new_shape List[Positive],
+    new_shape List[types.Positive],
 ) NdTensor[DType]
     ensures len(result.shape) == len(new_shape) && len(result.data) == len(t.data)
 {
@@ -518,7 +518,7 @@ pure fn _tg_gqa_attention_impl[DType](q Tensor2D[DType], k Tensor2D[DType], v Te
         let width = if dk >= 64 && dk % 64 == 0 { 64 } else { dk }
         let n_q_heads = dq / width
         let group_size = dq / dk
-        let inv_scale = 1.0 / sqrt_nonnegative_float(width as Float)
+        let inv_scale = 1.0 / sqrt.sqrt_nonnegative_float(width as Float)
         var row = 0
         while row < s invariant len(out) == count {
             var head = 0
@@ -597,7 +597,7 @@ pub pure fn tg_rmsnorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DT
                     c += 1
                 }
                 let mean_square = sum / (x.cols as Float) + 0.00001
-                inv = 1.0 / sqrt_nonnegative_float(mean_square)
+                inv = 1.0 / sqrt.sqrt_nonnegative_float(mean_square)
             } else {
                 var sum Float32 = 0.0 as Float32
                 while c < x.cols {
@@ -606,7 +606,7 @@ pub pure fn tg_rmsnorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DT
                     c += 1
                 }
                 let mean_square = sum / (x.cols as Float32) + (0.00001 as Float32)
-                let root = sqrt_nonnegative_float(mean_square as Float) as Float32
+                let root = sqrt.sqrt_nonnegative_float(mean_square as Float) as Float32
                 inv = ((1.0 as Float32) / root) as Float
             }
             c = 0
@@ -946,7 +946,7 @@ pub pure fn tg_layernorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[
                 var_sum = var_sum + d * d
                 c += 1
             }
-            let inv = 1.0 / sqrt_nonnegative_float(var_sum / (x.cols as Float) + 0.00001)
+            let inv = 1.0 / sqrt.sqrt_nonnegative_float(var_sum / (x.cols as Float) + 0.00001)
             c = 0
             while c < x.cols invariant len(out) == count {
                 let d = (x.data[start + c] as Float) - mean
@@ -1126,7 +1126,7 @@ pub pure fn tg_adamw_step[DType](
             let g_i = grad.data[i] as Float
             let m_i = 0.9 * (m.data[i] as Float) + 0.1 * g_i
             let v_i = 0.999 * (v.data[i] as Float) + 0.001 * g_i * g_i
-            let upd = p_i * 0.99999 - 0.001 * m_i / (sqrt_nonnegative_float(v_i) + 0.00000001)
+            let upd = p_i * 0.99999 - 0.001 * m_i / (sqrt.sqrt_nonnegative_float(v_i) + 0.00000001)
             out[i] = upd as DType
             i += 1
         }

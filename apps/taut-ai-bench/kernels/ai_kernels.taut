@@ -19,7 +19,7 @@
 //
 // EVERY SINGLE SHADER IS FORMALLY VERIFIED AND COMPILED DIRECTLY BY TAUT (`gpu_embedded_msl()`) TO METAL MSL!
 
-import "std/core/types.taut"
+import std.core.types
 
 @gpu_struct("std430")
 pub record GpuParams {

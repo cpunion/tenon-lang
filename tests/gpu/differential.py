@@ -53,7 +53,7 @@ def precision_cases(taut, directory):
     for ty, expected in [("Float64", [0, 1, 2, 3]), ("Float32", [0, 0, 2, 4])]:
         body = f"let x = (16777216 + lane) as {ty}; let base = 16777216 as {ty}; (x - base) as Int"
         source = directory / f"precision_{ty}.taut"
-        host = f"pub fn scalar(lane Int) Int {{ {body} }}\npub fn main() Int {{ for i in 0..4 {{ let _ = print_int(scalar(i)) }}; 0 }}"
+        host = f"pub fn scalar(lane Int) Int {{ {body} }}\npub fn main() Int {{ for i in 0..4 {{ let _ = print(scalar(i)) }}; 0 }}"
         source.write_text(host)
         binary = directory / f"host_{ty}"
         run([taut, "build", source, "-o", binary, "--opt", "O2"])
@@ -95,7 +95,7 @@ pub fn probe(inout out List[Float32]) {{
 pub fn scalar(lane Int) Int {{ {body}; {visits} }}
 pub fn main() Int {{
     var lane = 0
-    while lane < {LANES} {{ let _ = print_int(scalar(lane)); lane += 1 }}
+    while lane < {LANES} {{ let _ = print(scalar(lane)); lane += 1 }}
     0
 }}
 """

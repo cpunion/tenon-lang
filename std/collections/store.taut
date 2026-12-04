@@ -3,8 +3,8 @@
 // with zero dangling handles, O(1) lookup/insert/remove/values, zero Option boxing,
 // and immediate Perceus RC element release on BOTH `remove(h)` and `clear()`.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
+import std.core.types
+import std.core.ops
 
 @derive(Eq, Hash)
 pub record Handle {

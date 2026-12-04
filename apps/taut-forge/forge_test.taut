@@ -3,14 +3,16 @@
 // Refinement Boundary Validation (400), OpenAPI 3.1, SSE, RFC 6455 WebSocket (101), HTTP/2 HPACK,
 // Prometheus /metrics, and Live Multi-Worker TCP Loopback HTTP with `live=0`!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/sync/sync.taut"
-import "std/encoding/json.taut"
-import "std/net/http.taut"
-import "std/web/router.taut"
-import "std/web/middleware.taut"
-import "std/web/app.taut"
+import std.core.types
+import std.text.text
+import std.sync.sync
+import std.encoding.json
+import std.crypto.crypto
+import std.net.http
+import std.net.ws
+import std.web.router
+import std.web.middleware
+import std.web.app as webapp
 
 const TEST_SECRET Text = "test-forge-hs256-secret"
 
@@ -23,13 +25,13 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
     assert lim.try_acquire() == 1
     assert lim.try_acquire() == 0
     assert lim.try_acquire() == -1
-    assert lim.limited.load(ORDER_SEQ_CST) == 1
+    assert lim.limited.load(sync.ORDER_SEQ_CST) == 1
 
     // 2. HS256 JWT signing & verification + tamper rejection
     let admin_tok = forge_sign_jwt("admin", "admin", TEST_SECRET)
     let user_tok = forge_sign_jwt("alice", "user", TEST_SECRET)
-    assert match jwt_verify_hs256(admin_tok, TEST_SECRET) { Ok(p) => p.contains("\"admin\"") Err(_) => false }
-    assert match jwt_verify_hs256(admin_tok ++ "x", TEST_SECRET) { Ok(_) => false Err(_) => true }
+    assert match crypto.jwt_verify_hs256(admin_tok, TEST_SECRET) { Ok(p) => p.contains("\"admin\"") Err(_) => false }
+    assert match crypto.jwt_verify_hs256(admin_tok ++ "x", TEST_SECRET) { Ok(_) => false Err(_) => true }
 
     // 3. SQLite transactional migrations, CHECK constraints, SQL quoting, and CRUD persistence
     let store = match forge_store_open(":memory:") {
@@ -68,17 +70,17 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
     // 4. HTTP/2 HPACK probe & RFC 6455 WebSocket accept key
     let h2j = forge_h2_probe_json()
     assert h2j.contains("\"verified\":true")
-    let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    let accept = ws.ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
     assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 
     // 5. Full Live Multi-Worker TCP HTTP/1.1 Loopback Integration Test!
     let metrics = forge_metrics_new()
     let srv_lim = rate_limiter_new(6, 1)
-    let app = web_app_new()
+    let app = webapp.web_app_new()
         .with_openapi("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Taut Forge\",\"version\":\"1.0.0\"},\"paths\":{}}")
-        .get("/", |ctx| http_response(200, "text/html; charset=utf-8", forge_dashboard_html()))
+        .get("/", |ctx| http.http_response(200, "text/html; charset=utf-8", forge_dashboard_html()))
         .get("/health", |ctx| ctx.json_raw(200, "{\"status\":\"ok\"}"))
-        .get("/metrics", |ctx| http_text(200, render_prometheus_metrics(metrics, srv_lim)))
+        .get("/metrics", |ctx| http.http_text(200, render_prometheus_metrics(metrics, srv_lim)))
         .get("/api/events", |ctx| forge_sse_response("tick", ["{\"ok\":true}"]))
         .get("/ws", |ctx| forge_ws_upgrade(ctx))
         .post("/api/orders", |ctx| {
@@ -89,7 +91,7 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
             match ctx.json_body[CreateOrderReq]() {
                 Ok(req) => match store.insert_order(req, claims.sub) {
                     Ok(dto) => {
-                        let _ = metrics.orders_created.fetch_add(1, ORDER_RELAXED)
+                        let _ = metrics.orders_created.fetch_add(1, sync.ORDER_RELAXED)
                         ctx.json(201, dto)
                     }
                     Err(e) => ctx.bad_request(e)
@@ -109,32 +111,32 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
                         let oid OrderId = raw_id
                         match store.delete_order(oid) {
                             Ok(n) => if n > 0 { ctx.json_raw(200, "{\"deleted\":true}") } else { ctx.not_found("missing") }
-                            Err(e) => http_json(500, "{\"error\":\"" ++ e ++ "\"}")
+                            Err(e) => http.http_json(500, "{\"error\":\"" ++ e ++ "\"}")
                         }
                     }
                 }
                 None => ctx.bad_request("bad id")
             }
         })
-        .use_mw(cors_middleware("*"))
-        .use_mw(security_headers_middleware())
-        .use_mw(request_id_middleware())
+        .use_mw(middleware.cors_middleware("*"))
+        .use_mw(middleware.security_headers_middleware())
+        .use_mw(middleware.request_id_middleware())
         .use_mw(metrics_middleware(metrics))
         .use_mw(rate_limit_middleware(srv_lim))
 
     let port_box = atomic_new(0)
     let stop_flag = atomic_new(0)
-    let srv = thread_start(|| app.serve("127.0.0.1:0", 2, port_box, stop_flag))
+    let srv = sync.thread_start(|| app.serve("127.0.0.1:0", 2, port_box, stop_flag))
     var port = 0
     while port == 0 {
-        port = port_box.load(ORDER_SEQ_CST)
-        if port == 0 { sleep_ms(2) }
+        port = port_box.load(sync.ORDER_SEQ_CST)
+        if port == 0 { sync.sleep_ms(2) }
     }
-    let host = "127.0.0.1:" ++ int_to_text(port)
-    var conn = match http_connect(host) {
+    let host = "127.0.0.1:" ++ text.int_to_text(port)
+    var conn = match http.http_connect(host) {
         Ok(c) => c
         Err(_) => {
-            stop_flag.store(1, ORDER_SEQ_CST)
+            stop_flag.store(1, sync.ORDER_SEQ_CST)
             let _ = srv.join()
             assert false
             return
@@ -142,15 +144,15 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
     }
 
     // (a) Unauthenticated POST /api/orders -> 401 Unauthorized (token 1/6)
-    let json_hdrs = [HttpHeader { name = "Content-Type", value = "application/json" }]
+    let json_hdrs = [http.HttpHeader { name = "Content-Type", value = "application/json" }]
     match conn.send_request("POST", "/api/orders", json_hdrs, "{\"sku\":\"A\",\"price_cents\":100,\"qty\":1}", true) {
         Ok(r) => { assert r.status == 401 }
         Err(_) => { assert false }
     }
     // (b) Authenticated user POST /api/orders with valid payload -> 201 Created (token 2/6)
     let user_hdrs = [
-        HttpHeader { name = "Content-Type", value = "application/json" },
-        HttpHeader { name = "Authorization", value = "Bearer " ++ user_tok }
+        http.HttpHeader { name = "Content-Type", value = "application/json" },
+        http.HttpHeader { name = "Authorization", value = "Bearer " ++ user_tok }
     ]
     match conn.send_request("POST", "/api/orders", user_hdrs, "{\"sku\":\"FORGE-PRO\",\"price_cents\":4200,\"qty\":3}", true) {
         Ok(r) => { assert r.status == 201 && r.body.contains("\"total_cents\":12600") }
@@ -162,13 +164,13 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
         Err(_) => { assert false }
     }
     // (d) Regular user DELETE /api/orders/3 -> 403 Forbidden RBAC! (token 4/6)
-    let user_auth_hdrs = [HttpHeader { name = "Authorization", value = "Bearer " ++ user_tok }]
+    let user_auth_hdrs = [http.HttpHeader { name = "Authorization", value = "Bearer " ++ user_tok }]
     match conn.send_request("DELETE", "/api/orders/3", user_auth_hdrs, "", true) {
         Ok(r) => { assert r.status == 403 }
         Err(_) => { assert false }
     }
     // (e) Admin DELETE /api/orders/3 -> 200 OK! (token 5/6)
-    let admin_auth_hdrs = [HttpHeader { name = "Authorization", value = "Bearer " ++ admin_tok }]
+    let admin_auth_hdrs = [http.HttpHeader { name = "Authorization", value = "Bearer " ++ admin_tok }]
     match conn.send_request("DELETE", "/api/orders/3", admin_auth_hdrs, "", true) {
         Ok(r) => { assert r.status == 200 && r.body.contains("\"deleted\":true") }
         Err(_) => { assert false }
@@ -190,6 +192,6 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
     }
 
     let _ = net_close(conn.fd)
-    stop_flag.store(1, ORDER_SEQ_CST)
+    stop_flag.store(1, sync.ORDER_SEQ_CST)
     let _ = srv.join()
 }

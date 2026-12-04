@@ -12,12 +12,12 @@
 //   ./target/release/taut build --opt O3 -o /tmp/pure_taut_llama apps/taut-ai-bench/pure_taut/pure_llama.taut
 //   /tmp/pure_taut_llama
 
-import "std/core/types.taut"
-import "std/os/io.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "gpu_rt.taut"
-import "../formats/pure_gguf.taut"
+import std.core.types
+import std.os.io
+import std.text.text
+import std.text.builder
+import gpu_rt
+import formats.pure_gguf
 
 pub record LlamaLayerOffs {
     attn_norm Int
@@ -40,8 +40,8 @@ pub record LlamaLayerOffs {
 
 pub record PureLlamaModel {
     mmap_buf    Int
-    pipes       AiPipelines
-    meta        GgufModelMeta
+    pipes       gpu_rt.AiPipelines
+    meta        pure_gguf.GgufModelMeta
     embd_off    Int
     embd_ty     Int
     lm_off      Int
@@ -72,34 +72,34 @@ pub record PureLlamaModel {
 }
 
 pub fn pure_llama_load(model_path Text, max_ctx Int) Result[PureLlamaModel, Text] {
-    let pipes = match ai_compile_pipelines() {
+    let pipes = match gpu_rt.ai_compile_pipelines() {
         Ok(p) => p
         Err(e) => { return Err(e) }
     }
-    let mmap_buf = gpu_mmap_file(model_path)
+    let mmap_buf = gpu_rt.gpu_mmap_file(model_path)
     if mmap_buf == 0 {
         return Err("Failed to mmap GGUF file: " ++ model_path)
     }
-    let fsize = gpu_mmap_size(mmap_buf)
+    let fsize = gpu_rt.gpu_mmap_size(mmap_buf)
     let hdr_len = if fsize < 12582912 { fsize } else { 12582912 }
-    let hdr_bytes = gpu_mmap_read_bytes(mmap_buf, 0, hdr_len)
-    let meta = match parse_gguf_full(hdr_bytes) {
+    let hdr_bytes = gpu_rt.gpu_mmap_read_bytes(mmap_buf, 0, hdr_len)
+    let meta = match pure_gguf.parse_gguf_full(hdr_bytes) {
         Ok(m) => m
         Err(e) => {
-            gpu_buf_free(mmap_buf)
+            gpu_rt.gpu_buf_free(mmap_buf)
             return Err(e)
         }
     }
 
-    let embd_off = gguf_find_tensor_off(meta, "token_embd.weight")
-    let embd_ty = gguf_find_tensor_type(meta, "token_embd.weight")
-    let raw_lm = gguf_find_tensor_off(meta, "output.weight")
+    let embd_off = pure_gguf.gguf_find_tensor_off(meta, "token_embd.weight")
+    let embd_ty = pure_gguf.gguf_find_tensor_type(meta, "token_embd.weight")
+    let raw_lm = pure_gguf.gguf_find_tensor_off(meta, "output.weight")
     let lm_off = if raw_lm >= 0 { raw_lm } else { embd_off }
-    let lm_ty = if raw_lm >= 0 { gguf_find_tensor_type(meta, "output.weight") } else { embd_ty }
-    let out_norm = gguf_find_tensor_off(meta, "output_norm.weight")
-    let rope_freqs = gguf_find_tensor_off(meta, "rope_freqs.weight")
+    let lm_ty = if raw_lm >= 0 { pure_gguf.gguf_find_tensor_type(meta, "output.weight") } else { embd_ty }
+    let out_norm = pure_gguf.gguf_find_tensor_off(meta, "output_norm.weight")
+    let rope_freqs = pure_gguf.gguf_find_tensor_off(meta, "rope_freqs.weight")
     if embd_off < 0 || out_norm < 0 {
-        gpu_buf_free(mmap_buf)
+        gpu_rt.gpu_buf_free(mmap_buf)
         return Err("Missing token_embd.weight or output_norm.weight in GGUF")
     }
 
@@ -107,38 +107,38 @@ pub fn pure_llama_load(model_path Text, max_ctx Int) Result[PureLlamaModel, Text
     var layers List[LlamaLayerOffs] = []
     var l = 0
     while l < meta.n_layers {
-        let pfx = "blk." ++ int_to_text(l) ++ "."
-        let wq_ty = gguf_find_tensor_type(meta, pfx ++ "attn_q.weight")
-        let wk_ty = gguf_find_tensor_type(meta, pfx ++ "attn_k.weight")
-        let wv_ty = gguf_find_tensor_type(meta, pfx ++ "attn_v.weight")
-        let wo_ty = gguf_find_tensor_type(meta, pfx ++ "attn_output.weight")
-        let wgate_ty = gguf_find_tensor_type(meta, pfx ++ "ffn_gate.weight")
-        let wup_ty = gguf_find_tensor_type(meta, pfx ++ "ffn_up.weight")
-        let wdown_ty = gguf_find_tensor_type(meta, pfx ++ "ffn_down.weight")
+        let pfx = "blk." ++ text.int_to_text(l) ++ "."
+        let wq_ty = pure_gguf.gguf_find_tensor_type(meta, pfx ++ "attn_q.weight")
+        let wk_ty = pure_gguf.gguf_find_tensor_type(meta, pfx ++ "attn_k.weight")
+        let wv_ty = pure_gguf.gguf_find_tensor_type(meta, pfx ++ "attn_v.weight")
+        let wo_ty = pure_gguf.gguf_find_tensor_type(meta, pfx ++ "attn_output.weight")
+        let wgate_ty = pure_gguf.gguf_find_tensor_type(meta, pfx ++ "ffn_gate.weight")
+        let wup_ty = pure_gguf.gguf_find_tensor_type(meta, pfx ++ "ffn_up.weight")
+        let wdown_ty = pure_gguf.gguf_find_tensor_type(meta, pfx ++ "ffn_down.weight")
         if wq_ty != 8 || wk_ty != 8 || wv_ty != 8 || wo_ty != 8 || wgate_ty != 8 || wup_ty != 8 || wdown_ty != 8 {
             all_q8 = false
         }
         let lo = LlamaLayerOffs {
-            attn_norm = gguf_find_tensor_off(meta, pfx ++ "attn_norm.weight"),
-            wq        = gguf_find_tensor_off(meta, pfx ++ "attn_q.weight"),
+            attn_norm = pure_gguf.gguf_find_tensor_off(meta, pfx ++ "attn_norm.weight"),
+            wq        = pure_gguf.gguf_find_tensor_off(meta, pfx ++ "attn_q.weight"),
             wq_ty     = wq_ty,
-            wk        = gguf_find_tensor_off(meta, pfx ++ "attn_k.weight"),
+            wk        = pure_gguf.gguf_find_tensor_off(meta, pfx ++ "attn_k.weight"),
             wk_ty     = wk_ty,
-            wv        = gguf_find_tensor_off(meta, pfx ++ "attn_v.weight"),
+            wv        = pure_gguf.gguf_find_tensor_off(meta, pfx ++ "attn_v.weight"),
             wv_ty     = wv_ty,
-            wo        = gguf_find_tensor_off(meta, pfx ++ "attn_output.weight"),
+            wo        = pure_gguf.gguf_find_tensor_off(meta, pfx ++ "attn_output.weight"),
             wo_ty     = wo_ty,
-            ffn_norm  = gguf_find_tensor_off(meta, pfx ++ "ffn_norm.weight"),
-            wgate     = gguf_find_tensor_off(meta, pfx ++ "ffn_gate.weight"),
+            ffn_norm  = pure_gguf.gguf_find_tensor_off(meta, pfx ++ "ffn_norm.weight"),
+            wgate     = pure_gguf.gguf_find_tensor_off(meta, pfx ++ "ffn_gate.weight"),
             wgate_ty  = wgate_ty,
-            wup       = gguf_find_tensor_off(meta, pfx ++ "ffn_up.weight"),
+            wup       = pure_gguf.gguf_find_tensor_off(meta, pfx ++ "ffn_up.weight"),
             wup_ty    = wup_ty,
-            wdown     = gguf_find_tensor_off(meta, pfx ++ "ffn_down.weight"),
+            wdown     = pure_gguf.gguf_find_tensor_off(meta, pfx ++ "ffn_down.weight"),
             wdown_ty  = wdown_ty,
         }
         if lo.wq < 0 || lo.wdown < 0 {
-            gpu_buf_free(mmap_buf)
-            return Err("Missing layer weight in GGUF at blk." ++ int_to_text(l))
+            gpu_rt.gpu_buf_free(mmap_buf)
+            return Err("Missing layer weight in GGUF at blk." ++ text.int_to_text(l))
         }
         layers = push(layers, lo)
         l += 1
@@ -164,62 +164,62 @@ pub fn pure_llama_load(model_path Text, max_ctx Int) Result[PureLlamaModel, Text
         out_norm = out_norm,
         rope_freqs = rope_freqs,
         layers = layers,
-        b_x       = gpu_buf_alloc(max_ctx * d * 4),
-        b_xn      = gpu_buf_alloc(max_ctx * d * 4),
-        b_q       = gpu_buf_alloc(max_ctx * d * 4),
-        b_k       = gpu_buf_alloc(max_ctx * kv_dim * 4),
-        b_v       = gpu_buf_alloc(max_ctx * kv_dim * 4),
-        b_attn    = gpu_buf_alloc(max_ctx * d * 4),
-        b_gate    = gpu_buf_alloc(max_ctx * meta.d_ff * 4),
-        b_up      = gpu_buf_alloc(max_ctx * meta.d_ff * 4),
-        b_logits  = gpu_buf_alloc(meta.vocab_size * 4),
-        b_pv      = gpu_buf_alloc(256 * 4),
-        b_pi      = gpu_buf_alloc(256 * 4),
-        b_tok     = gpu_buf_alloc(16),
-        b_kcache  = gpu_buf_alloc(kv_bytes),
-        b_vcache  = gpu_buf_alloc(kv_bytes),
-        b_pids    = gpu_buf_alloc(max_ctx * 4),
-        b_split   = gpu_buf_alloc(sk_elems * 4),
-        b_act_f16 = gpu_buf_alloc(max_ctx * meta.d_ff * 2),
+        b_x       = gpu_rt.gpu_buf_alloc(max_ctx * d * 4),
+        b_xn      = gpu_rt.gpu_buf_alloc(max_ctx * d * 4),
+        b_q       = gpu_rt.gpu_buf_alloc(max_ctx * d * 4),
+        b_k       = gpu_rt.gpu_buf_alloc(max_ctx * kv_dim * 4),
+        b_v       = gpu_rt.gpu_buf_alloc(max_ctx * kv_dim * 4),
+        b_attn    = gpu_rt.gpu_buf_alloc(max_ctx * d * 4),
+        b_gate    = gpu_rt.gpu_buf_alloc(max_ctx * meta.d_ff * 4),
+        b_up      = gpu_rt.gpu_buf_alloc(max_ctx * meta.d_ff * 4),
+        b_logits  = gpu_rt.gpu_buf_alloc(meta.vocab_size * 4),
+        b_pv      = gpu_rt.gpu_buf_alloc(256 * 4),
+        b_pi      = gpu_rt.gpu_buf_alloc(256 * 4),
+        b_tok     = gpu_rt.gpu_buf_alloc(16),
+        b_kcache  = gpu_rt.gpu_buf_alloc(kv_bytes),
+        b_vcache  = gpu_rt.gpu_buf_alloc(kv_bytes),
+        b_pids    = gpu_rt.gpu_buf_alloc(max_ctx * 4),
+        b_split   = gpu_rt.gpu_buf_alloc(sk_elems * 4),
+        b_act_f16 = gpu_rt.gpu_buf_alloc(max_ctx * meta.d_ff * 2),
         max_ctx = max_ctx,
     })
 }
 
 pub fn pure_llama_free(m PureLlamaModel) {
-    gpu_buf_free(m.b_x)
-    gpu_buf_free(m.b_xn)
-    gpu_buf_free(m.b_q)
-    gpu_buf_free(m.b_k)
-    gpu_buf_free(m.b_v)
-    gpu_buf_free(m.b_attn)
-    gpu_buf_free(m.b_gate)
-    gpu_buf_free(m.b_up)
-    gpu_buf_free(m.b_logits)
-    gpu_buf_free(m.b_pv)
-    gpu_buf_free(m.b_pi)
-    gpu_buf_free(m.b_tok)
-    gpu_buf_free(m.b_kcache)
-    gpu_buf_free(m.b_vcache)
-    gpu_buf_free(m.b_pids)
-    gpu_buf_free(m.b_split)
-    gpu_buf_free(m.b_act_f16)
-    gpu_buf_free(m.mmap_buf)
+    gpu_rt.gpu_buf_free(m.b_x)
+    gpu_rt.gpu_buf_free(m.b_xn)
+    gpu_rt.gpu_buf_free(m.b_q)
+    gpu_rt.gpu_buf_free(m.b_k)
+    gpu_rt.gpu_buf_free(m.b_v)
+    gpu_rt.gpu_buf_free(m.b_attn)
+    gpu_rt.gpu_buf_free(m.b_gate)
+    gpu_rt.gpu_buf_free(m.b_up)
+    gpu_rt.gpu_buf_free(m.b_logits)
+    gpu_rt.gpu_buf_free(m.b_pv)
+    gpu_rt.gpu_buf_free(m.b_pi)
+    gpu_rt.gpu_buf_free(m.b_tok)
+    gpu_rt.gpu_buf_free(m.b_kcache)
+    gpu_rt.gpu_buf_free(m.b_vcache)
+    gpu_rt.gpu_buf_free(m.b_pids)
+    gpu_rt.gpu_buf_free(m.b_split)
+    gpu_rt.gpu_buf_free(m.b_act_f16)
+    gpu_rt.gpu_buf_free(m.mmap_buf)
 }
 
-pub fn encode_quant_embed(p AiPipelines, wbuf Int, w_off Int, w_ty Int, tok_id Int, d Int, outbuf Int) {
+pub fn encode_quant_embed(p gpu_rt.AiPipelines, wbuf Int, w_off Int, w_ty Int, tok_id Int, d Int, outbuf Int) {
     let pipe = if w_ty == 2 { p.embed_q4_0 } else if w_ty == 14 { p.embed_q6_k } else { p.embed_q8_0 }
     let _ = unsafe {
         tn_gpu_dispatch(
             pipe,
             wbuf, w_off, outbuf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
             tok_id, d, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-            ceil_div(d, 256), 1, 1, 256, 1, 1,
+            gpu_rt.ceil_div(d, 256), 1, 1, 256, 1, 1,
         )
     }
 }
 
 pub fn encode_quant_gemv(
-    p AiPipelines,
+    p gpu_rt.AiPipelines,
     wbuf Int,
     w_off Int,
     w_ty Int,
@@ -235,7 +235,7 @@ pub fn encode_quant_gemv(
                 p.q4_0_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n_rows, 8), 1, 1, 64, 1, 1,
+                gpu_rt.ceil_div(n_rows, 8), 1, 1, 64, 1, 1,
             )
         }
     } else if w_ty == 3 {
@@ -244,7 +244,7 @@ pub fn encode_quant_gemv(
                 p.q4_1_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n_rows, 8), 1, 1, 64, 1, 1,
+                gpu_rt.ceil_div(n_rows, 8), 1, 1, 64, 1, 1,
             )
         }
     } else if w_ty == 14 {
@@ -253,7 +253,7 @@ pub fn encode_quant_gemv(
                 p.q6_k_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
+                gpu_rt.ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
             )
         }
     } else {
@@ -262,7 +262,7 @@ pub fn encode_quant_gemv(
                 p.q8_0_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
+                gpu_rt.ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
             )
         }
     }
@@ -321,7 +321,7 @@ fn encode_llama_step(m PureLlamaModel, tok_id Int, pos Int, compute_logits Bool)
                 p.gqa_attn,
                 m.b_q, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.b_attn, 0, 0, 0, 0, 0, 4,
                 pos + 1, nh, nkv, hd, 0, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
-                ceil_div(nh, 4), 1, 1, 128, 1, 1,
+                gpu_rt.ceil_div(nh, 4), 1, 1, 128, 1, 1,
             )
         }
         // O projection + fused residual add directly into `b_x` (`add_out = 1`)!
@@ -343,7 +343,7 @@ fn encode_llama_step(m PureLlamaModel, tok_id Int, pos Int, compute_logits Bool)
                 p.swiglu_mul,
                 m.b_gate, 0, m.b_up, 0, m.b_gate, 0, 0, 0, 0, 0, 0, 0, 3,
                 dff, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(dff, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(dff, 256), 1, 1, 256, 1, 1,
             )
         }
         encode_quant_gemv(p, m.mmap_buf, lo.wdown, lo.wdown_ty, m.b_gate, m.b_x, d, dff, 1)
@@ -381,7 +381,7 @@ fn encode_llama_step(m PureLlamaModel, tok_id Int, pos Int, compute_logits Bool)
 }
 
 fn encode_q8_mma_sk(
-    p AiPipelines,
+    p gpu_rt.AiPipelines,
     wbuf Int,
     w_off Int,
     x_f16 Int,
@@ -393,8 +393,8 @@ fn encode_q8_mma_sk(
     add_out Int,
     k_splits Int,
 ) {
-    let gm = ceil_div(m_dim, 64)
-    let gn = ceil_div(n_dim, 16)
+    let gm = gpu_rt.ceil_div(m_dim, 64)
+    let gn = gpu_rt.ceil_div(n_dim, 16)
     let use_sk = if k_splits > 1 && (k_dim % (32 * k_splits)) == 0 { k_splits } else { 1 }
     if use_sk > 1 {
         let _ = unsafe {
@@ -408,7 +408,7 @@ fn encode_q8_mma_sk(
                 p.splitk_reduce,
                 split_buf, 0, out_f32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 m_dim * n_dim, use_sk, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(m_dim * n_dim, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(m_dim * n_dim, 256), 1, 1, 256, 1, 1,
             )
         }
     } else {
@@ -446,7 +446,7 @@ fn encode_llama_prefill(m PureLlamaModel, n_prompt Int) {
             p.embed_q8_0_batch,
             m.mmap_buf, m.embd_off, m.b_pids, 0, m.b_x, 0, 0, 0, 0, 0, 0, 0, 3,
             n_prompt, d, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-            ceil_div(n_prompt * d, 256), 1, 1, 256, 1, 1,
+            gpu_rt.ceil_div(n_prompt * d, 256), 1, 1, 256, 1, 1,
         )
     }
 
@@ -483,7 +483,7 @@ fn encode_llama_prefill(m PureLlamaModel, n_prompt Int) {
                 p.gqa_prefill_attn,
                 m.b_q, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.b_attn, 0, 0, 0, 0, 0, 4,
                 0, nh, nkv, hd, n_prompt, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
-                ceil_div(n_prompt, 4), nh, 1, 128, 1, 1,
+                gpu_rt.ceil_div(n_prompt, 4), nh, 1, 128, 1, 1,
             )
         }
         // Batched O projection + residual add into `b_x`!
@@ -506,7 +506,7 @@ fn encode_llama_prefill(m PureLlamaModel, n_prompt Int) {
                 p.swiglu_mul_f16,
                 m.b_gate, 0, m.b_up, 0, m.b_act_f16, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_prompt * dff, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(n_prompt * dff, 256), 1, 1, 256, 1, 1,
+                gpu_rt.ceil_div(n_prompt * dff, 256), 1, 1, 256, 1, 1,
             )
         }
         encode_q8_mma_sk(p, m.mmap_buf, lo.wdown, m.b_act_f16, m.b_x, m.b_split, n_prompt, d, dff, 1, 8)
@@ -526,7 +526,7 @@ fn encode_llama_prefill(m PureLlamaModel, n_prompt Int) {
             p.q8_0_gemv,
             m.mmap_buf, m.lm_off, m.b_xn, 0, m.b_logits, 0, 0, 0, 0, 0, 0, 0, 3,
             m.meta.vocab_size, d, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-            ceil_div(m.meta.vocab_size, 4), 1, 1, 128, 1, 1,
+            gpu_rt.ceil_div(m.meta.vocab_size, 4), 1, 1, 128, 1, 1,
         )
         tn_gpu_dispatch(
             p.argmax_s1,
@@ -549,7 +549,7 @@ pub fn pure_llama_generate(
     user_msg Text,
     max_tokens Int,
 ) (Text, Int, Int, Float, Float) {
-    let ptoks = gguf_encode_llama3_chat(m.meta, sys_msg, user_msg)
+    let ptoks = pure_gguf.gguf_encode_llama3_chat(m.meta, sys_msg, user_msg)
     let n_prompt = len(ptoks)
 
     // Batched Hardware-MMA Prompt Prefill in ONE single Metal CommandBuffer!
@@ -559,46 +559,46 @@ pub fn pure_llama_generate(
         pids_i32[pi] = ptoks[pi] as Int32
         pi += 1
     }
-    let t0 = gpu_now_ms()
+    let t0 = gpu_rt.gpu_now_ms()
     if m.all_q8_0 {
-        gpu_buf_write_i32(m.b_pids, 0, pids_i32)
-        let _ = gpu_cmd_begin()
+        gpu_rt.gpu_buf_write_i32(m.b_pids, 0, pids_i32)
+        let _ = gpu_rt.gpu_cmd_begin()
         encode_llama_prefill(m, n_prompt)
-        let _ = gpu_cmd_commit_wait()
+        let _ = gpu_rt.gpu_cmd_commit_wait()
     } else {
         // Multi-quant (Q4_0 / Q4_1 / Q6_K) prompt prefill in ONE single Metal CommandBuffer!
-        let _ = gpu_cmd_begin()
+        let _ = gpu_rt.gpu_cmd_begin()
         var p_idx = 0
         while p_idx < n_prompt {
             encode_llama_step(m, ptoks[p_idx], p_idx, p_idx == n_prompt - 1)
             p_idx += 1
         }
-        let _ = gpu_cmd_commit_wait()
+        let _ = gpu_rt.gpu_cmd_commit_wait()
     }
-    let first_vec = gpu_buf_read_i32(m.b_tok, 0, 1)
+    let first_vec = gpu_rt.gpu_buf_read_i32(m.b_tok, 0, 1)
     var next_tok = first_vec[0] as Int
-    let t1 = gpu_now_ms()
+    let t1 = gpu_rt.gpu_now_ms()
     let ttft_ms = t1 - t0
 
     // Autoregressive decode loop (1 CommandBuffer per token!)
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var gen = 0
     var pos = n_prompt
     while gen < max_tokens && pos < m.max_ctx {
         if next_tok == m.meta.eos_id || next_tok == 128001 || next_tok == 128009 {
             break
         }
-        tb.push(gguf_decode_token(m.meta, next_tok))
+        tb.push(pure_gguf.gguf_decode_token(m.meta, next_tok))
         gen += 1
         if gen >= max_tokens { break }
-        let _ = gpu_cmd_begin()
+        let _ = gpu_rt.gpu_cmd_begin()
         encode_llama_step(m, next_tok, pos, true)
-        let _ = gpu_cmd_commit_wait()
-        let tv = gpu_buf_read_i32(m.b_tok, 0, 1)
+        let _ = gpu_rt.gpu_cmd_commit_wait()
+        let tv = gpu_rt.gpu_buf_read_i32(m.b_tok, 0, 1)
         next_tok = tv[0] as Int
         pos += 1
     }
-    let t2 = gpu_now_ms()
+    let t2 = gpu_rt.gpu_now_ms()
     let dec_ms = t2 - t1
     let dec_tps = if dec_ms > 0.1 && gen > 1 {
         (int_to_float(gen - 1) * 1000.0) / dec_ms
@@ -610,7 +610,7 @@ pub fn pure_llama_generate(
 
 pure fn llama_fmt1(v Float) Text {
     let s = float_to_int(v * 10.0 + 0.5)
-    int_to_text(s / 10) ++ "." ++ int_to_text(s % 10)
+    text.int_to_text(s / 10) ++ "." ++ text.int_to_text(s % 10)
 }
 
 pub fn run_pure_llama_bench() Int {
@@ -624,35 +624,35 @@ pub fn run_pure_llama_bench() Int {
     }
     let sys_msg = "You are a concise and accurate computer science assistant."
 
-    let t_load0 = gpu_now_ms()
+    let t_load0 = gpu_rt.gpu_now_ms()
     let m = match pure_llama_load(model_path, 512) {
         Ok(x) => x
         Err(e) => {
-            println("LOAD ERROR: " ++ e)
+            io.println("LOAD ERROR: " ++ e)
             return 1
         }
     }
-    let load_ms = gpu_now_ms() - t_load0
+    let load_ms = gpu_rt.gpu_now_ms() - t_load0
 
     // Warmup 1 short run (compile Metal shader cache), then measure cold vs warm cleanly!
     let (reply1, np1, ng1, ttft1, tps1) = pure_llama_generate(m, sys_msg, prompt, 64)
     let (reply2, np2, ng2, ttft2, tps2) = pure_llama_generate(m, sys_msg, prompt, 64)
-    let rss = gpu_rss_mb()
+    let rss = gpu_rt.gpu_rss_mb()
 
     let qlabel = if m.all_q8_0 { "Q8_0" } else { "Q4_0" }
-    println("=== 100% PURE-TAUT LLAMA-3.2-1B-INSTRUCT (" ++ qlabel ++ " GGUF + TAUT @kernel MSL) ===")
-    println("GPU: " ++ gpu_device_name() ++ " | Layers: " ++ int_to_text(m.meta.n_layers) ++
-        " | Dim: " ++ int_to_text(m.meta.d_model) ++ " | Vocab: " ++ int_to_text(m.meta.vocab_size))
-    println("Load (mmap + GGUF parse + MSL compile): " ++ llama_fmt1(load_ms) ++ " ms | RSS: " ++ int_to_text(rss) ++ " MiB")
-    println("Run 1 (cold): prompt=" ++ int_to_text(np1) ++ " tok, gen=" ++ int_to_text(ng1) ++
+    io.println("=== 100% PURE-TAUT LLAMA-3.2-1B-INSTRUCT (" ++ qlabel ++ " GGUF + TAUT @kernel MSL) ===")
+    io.println("GPU: " ++ gpu_rt.gpu_device_name() ++ " | Layers: " ++ text.int_to_text(m.meta.n_layers) ++
+        " | Dim: " ++ text.int_to_text(m.meta.d_model) ++ " | Vocab: " ++ text.int_to_text(m.meta.vocab_size))
+    io.println("Load (mmap + GGUF parse + MSL compile): " ++ llama_fmt1(load_ms) ++ " ms | RSS: " ++ text.int_to_text(rss) ++ " MiB")
+    io.println("Run 1 (cold): prompt=" ++ text.int_to_text(np1) ++ " tok, gen=" ++ text.int_to_text(ng1) ++
         " tok, TTFT=" ++ llama_fmt1(ttft1) ++ " ms, Decode=" ++ llama_fmt1(tps1) ++ " tok/s")
-    println("Run 2 (warm): prompt=" ++ int_to_text(np2) ++ " tok, gen=" ++ int_to_text(ng2) ++
+    io.println("Run 2 (warm): prompt=" ++ text.int_to_text(np2) ++ " tok, gen=" ++ text.int_to_text(ng2) ++
         " tok, TTFT=" ++ llama_fmt1(ttft2) ++ " ms, Decode=" ++ llama_fmt1(tps2) ++ " tok/s")
-    println("OUTPUT:\n" ++ reply2)
-    println("JSON_METRIC={\"engine\":\"pure-taut\",\"model\":\"Llama-3.2-1B-" ++ qlabel ++ "\",\"load_ms\":" ++ llama_fmt1(load_ms) ++
+    io.println("OUTPUT:\n" ++ reply2)
+    io.println("JSON_METRIC={\"engine\":\"pure-taut\",\"model\":\"Llama-3.2-1B-" ++ qlabel ++ "\",\"load_ms\":" ++ llama_fmt1(load_ms) ++
         ",\"ttft_ms\":" ++ llama_fmt1(ttft2) ++ ",\"decode_tps\":" ++ llama_fmt1(tps2) ++
-        ",\"prompt_toks\":" ++ int_to_text(np2) ++ ",\"gen_toks\":" ++ int_to_text(ng2) ++
-        ",\"rss_mb\":" ++ int_to_text(rss) ++ "}")
+        ",\"prompt_toks\":" ++ text.int_to_text(np2) ++ ",\"gen_toks\":" ++ text.int_to_text(ng2) ++
+        ",\"rss_mb\":" ++ text.int_to_text(rss) ++ "}")
     pure_llama_free(m)
     0
 }

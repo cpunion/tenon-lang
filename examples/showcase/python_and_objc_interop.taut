@@ -7,16 +7,16 @@
 //      `@export` Taut methods that read Python `self` attributes and execute at native machine speed!
 //   4. Apple Foundation Objective-C / Swift `@objc` object calls AND dynamic ObjC subclassing!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/os/io.taut"
-import "std/interop/python.taut"
-import "std/interop/objc.taut"
+import std.core.types
+import std.text.text
+import std.os.io
+import std.interop.python
+import std.interop.objc
 
 // Native LLVM-compiled Taut methods injected directly onto a Python subclass!
 @export
 pub fn taut_py_fast_score(py_self Int, x Int, y Int) Int {
-    let self_obj = PyObj { handle = py_self }
+    let self_obj = python.PyObj { handle = py_self }
     let mult_obj = self_obj.attr("multiplier")
     let mult = mult_obj.to_int()
     mult_obj.drop()
@@ -25,7 +25,7 @@ pub fn taut_py_fast_score(py_self Int, x Int, y Int) Int {
 
 @export
 pub fn taut_py_fast_alpha(py_self Int, price Float, vol Float) Float {
-    let self_obj = PyObj { handle = py_self }
+    let self_obj = python.PyObj { handle = py_self }
     let scale_obj = self_obj.attr("risk_scale")
     let scale = scale_obj.to_float()
     scale_obj.drop()
@@ -40,42 +40,42 @@ pub fn taut_objc_compute_risk(objc_self Int, exposure Int) Int {
 }
 
 fn main() {
-    println("=== Taut Seamless Foreign Ecosystem Interop & Object Extension ===")
+    io.println("=== Taut Seamless Foreign Ecosystem Interop & Object Extension ===")
 
     // -------------------------------------------------------------------------
     // 1. Seamless Python 3 Ecosystem Calls (`math`, `json`, `collections`, `sys`)
     // -------------------------------------------------------------------------
-    let ok = py_init()
+    let ok = python.py_init()
     assert(ok)
 
-    let sys_mod = py_import("sys")
+    let sys_mod = python.py_import("sys")
     let py_ver = sys_mod.attr("version")
     let ver_str = py_ver.to_text()
-    println("[1] Loaded CPython dynamically (zero link flags): " ++ ver_str)
+    io.println("[1] Loaded CPython dynamically (zero link flags): " ++ ver_str)
     py_ver.drop()
     sys_mod.drop()
 
-    let math_mod = py_import("math")
-    let f144 = py_float(144.0)
+    let math_mod = python.py_import("math")
+    let f144 = python.py_float(144.0)
     let r_sqrt = math_mod.method1("sqrt", f144)
     let sqrt_val = r_sqrt.to_float()
-    println("[1] Python math.sqrt(144.0) = " ++ float_to_text(sqrt_val))
+    io.println("[1] Python math.sqrt(144.0) = " ++ float_to_text(sqrt_val))
     assert(sqrt_val > 11.99 && sqrt_val < 12.01)
     r_sqrt.drop()
     f144.drop()
     math_mod.drop()
 
-    let json_mod = py_import("json")
-    let d = py_dict_new()
-    let k1 = py_str("lang")
-    let v1 = py_str("Taut")
-    let k2 = py_str("speedup")
-    let v2 = py_int(467)
+    let json_mod = python.py_import("json")
+    let d = python.py_dict_new()
+    let k1 = python.py_str("lang")
+    let v1 = python.py_str("Taut")
+    let k2 = python.py_str("speedup")
+    let v2 = python.py_int(467)
     let _ = d.set_item(k1, v1)
     let _ = d.set_item(k2, v2)
     let jres = json_mod.method1("dumps", d)
     let jtxt = jres.to_text()
-    println("[1] Python json.dumps(dict) = " ++ jtxt)
+    io.println("[1] Python json.dumps(dict) = " ++ jtxt)
     jres.drop()
     k1.drop()
     v1.drop()
@@ -92,12 +92,12 @@ fn main() {
     buf[1] = 2.5 as Float32
     buf[2] = 3.5 as Float32
     buf[3] = 4.5 as Float32
-    let mv = py_memoryview_from_f32_list(buf, true)
-    let _ = py_set_global("taut_mv", mv)
-    let _ = py_exec("import struct; vals = list(struct.unpack('4f', taut_mv)); struct.pack_into('f', taut_mv, 8, 99.25)")
-    let py_sum_obj = py_eval("sum(vals)")
+    let mv = python.py_memoryview_from_f32_list(buf, true)
+    let _ = python.py_set_global("taut_mv", mv)
+    let _ = python.py_exec("import struct; vals = list(struct.unpack('4f', taut_mv)); struct.pack_into('f', taut_mv, 8, 99.25)")
+    let py_sum_obj = python.py_eval("sum(vals)")
     let py_sum = py_sum_obj.to_float()
-    println("[2] Zero-copy memoryview -> Python read sum=" ++ float_to_text(py_sum)
+    io.println("[2] Zero-copy memoryview -> Python read sum=" ++ float_to_text(py_sum)
         ++ ", Python mutated buf[2] in-place -> Taut sees " ++ float_to_text(buf[2] as Float))
     assert(py_sum > 11.99 && py_sum < 12.01)
     assert((buf[2] as Float) > 99.2 && (buf[2] as Float) < 99.3)
@@ -107,24 +107,24 @@ fn main() {
     // -------------------------------------------------------------------------
     // 3. BEYOND MOJO: Subclass a Python Class & Inject Native LLVM Taut Methods!
     // -------------------------------------------------------------------------
-    let _ = py_exec("class BaseStrategy:\n    def __init__(self, name, mult, risk_scale):\n        self.name = name\n        self.multiplier = mult\n        self.risk_scale = risk_scale\n    def describe(self):\n        return f'{self.name}(m={self.multiplier})'\n")
-    let base_cls = py_eval("BaseStrategy")
-    let sub_cls = py_subclass(base_cls, "TautAccelStrategy")
+    let _ = python.py_exec("class BaseStrategy:\n    def __init__(self, name, mult, risk_scale):\n        self.name = name\n        self.multiplier = mult\n        self.risk_scale = risk_scale\n    def describe(self):\n        return f'{self.name}(m={self.multiplier})'\n")
+    let base_cls = python.py_eval("BaseStrategy")
+    let sub_cls = python.py_subclass(base_cls, "TautAccelStrategy")
     let a1 = sub_cls.attach_exported_method("fast_score", "taut_py_fast_score", 3)
     let a2 = sub_cls.attach_exported_float_method("fast_alpha", "taut_py_fast_alpha", 3)
     assert(a1 && a2)
-    let _ = py_set_global("TautAccelStrategy", sub_cls)
+    let _ = python.py_set_global("TautAccelStrategy", sub_cls)
 
-    let inst = py_eval("TautAccelStrategy('BTC-Quant', 3, 0.5)")
+    let inst = python.py_eval("TautAccelStrategy('BTC-Quant', 3, 0.5)")
     assert(inst.is_instance(base_cls))
-    let desc = py_eval("TautAccelStrategy('BTC-Quant', 3, 0.5).describe()")
-    let score_obj = py_eval("TautAccelStrategy('BTC-Quant', 3, 0.5).fast_score(5, 12)")
-    let alpha_obj = py_eval("TautAccelStrategy('BTC-Quant', 3, 0.5).fast_alpha(100.0, 0.25)")
+    let desc = python.py_eval("TautAccelStrategy('BTC-Quant', 3, 0.5).describe()")
+    let score_obj = python.py_eval("TautAccelStrategy('BTC-Quant', 3, 0.5).fast_score(5, 12)")
+    let alpha_obj = python.py_eval("TautAccelStrategy('BTC-Quant', 3, 0.5).fast_alpha(100.0, 0.25)")
     let score = score_obj.to_int()
     let alpha = alpha_obj.to_float()
-    println("[3] Python subclass TautAccelStrategy(BaseStrategy): isinstance=true, describe="
+    io.println("[3] Python subclass TautAccelStrategy(BaseStrategy): isinstance=true, describe="
         ++ desc.to_text()
-        ++ ", native fast_score(5,12)=" ++ int_to_text(score)
+        ++ ", native fast_score(5,12)=" ++ text.int_to_text(score)
         ++ ", native fast_alpha(100,0.25)=" ++ float_to_text(alpha))
     assert(score == 507)
     assert(alpha > 12.49 && alpha < 12.51)
@@ -138,29 +138,29 @@ fn main() {
     // -------------------------------------------------------------------------
     // 4. Apple Foundation Objective-C / Swift `@objc` Interop & Dynamic Subclassing!
     // -------------------------------------------------------------------------
-    let ns_pi_cls = objc_class("NSProcessInfo")
+    let ns_pi_cls = objc.objc_class("NSProcessInfo")
     let pi = ns_pi_cls.send0_obj("processInfo")
     let os_ver = pi.send0_obj("operatingSystemVersionString")
-    println("[4] Apple Foundation NSProcessInfo.operatingSystemVersionString = " ++ os_ver.to_text())
+    io.println("[4] Apple Foundation NSProcessInfo.operatingSystemVersionString = " ++ os_ver.to_text())
     os_ver.drop()
     pi.drop()
 
-    let ns_s = objc_nsstring("hello apple foundation")
+    let ns_s = objc.objc_nsstring("hello apple foundation")
     let ns_up = ns_s.send0_obj("uppercaseString")
     let ns_len = ns_up.send0_int("length")
-    println("[4] Apple NSString.uppercaseString = " ++ ns_up.to_text() ++ " (len=" ++ int_to_text(ns_len) ++ ")")
+    io.println("[4] Apple NSString.uppercaseString = " ++ ns_up.to_text() ++ " (len=" ++ text.int_to_text(ns_len) ++ ")")
     assert(ns_len == 22)
     ns_up.drop()
     ns_s.drop()
 
-    let sub_objc = objc_subclass_with_method("NSObject", "TautObjcWorker", "computeRisk:", "taut_objc_compute_risk")
+    let sub_objc = objc.objc_subclass_with_method("NSObject", "TautObjcWorker", "computeRisk:", "taut_objc_compute_risk")
     let worker_raw = sub_objc.send0_obj("alloc")
     let worker = worker_raw.send0_obj("init")
     let risk = worker.send1_int("computeRisk:", 100)
-    println("[4] Dynamic ObjC subclass TautObjcWorker : NSObject -> [worker computeRisk:100] = " ++ int_to_text(risk))
+    io.println("[4] Dynamic ObjC subclass TautObjcWorker : NSObject -> [worker computeRisk:100] = " ++ text.int_to_text(risk))
     assert(risk == 742)
     worker.drop()
     worker_raw.drop()
 
-    println("=== ALL POLYGLOT IMPORT & FOREIGN SUBCLASSING CHECKS PASSED! ===")
+    io.println("=== ALL POLYGLOT IMPORT & FOREIGN SUBCLASSING CHECKS PASSED! ===")
 }

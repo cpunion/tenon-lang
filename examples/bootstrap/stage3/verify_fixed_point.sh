@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-TAUT="${ROOT}/target/release/taut"
+TAUT="${TAUT:-${ROOT}/target/release/taut}"
 SELF="${ROOT}/examples/bootstrap/stage3/taut_selfhost.taut"
 RT="${ROOT}/examples/bootstrap/stage3/stage3_rt.c"
 
@@ -39,7 +39,7 @@ pub pure fn safe_ratio(total Int, count Positive) Int {
 }
 EOF
 cat > /tmp/s4_good.taut << 'EOF'
-import "s4_math.taut"
+import s4_math
 
 pub enum Mode {
     Fast
@@ -61,7 +61,7 @@ pub fn main() Int {
         Turbo => 3
         _ => 0
     }
-    let r = safe_ratio(p.x + p.y, bonus)
+    let r = s4_math.safe_ratio(p.x + p.y, bonus)
     assert r == 42
     let _ = println("Stage-4 Native ARM64 Target (import+type+record+enum+match+assert): " ++ int_to_text(r))
     return 0

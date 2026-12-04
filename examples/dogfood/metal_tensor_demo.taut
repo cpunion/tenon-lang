@@ -7,10 +7,10 @@
 //   3. Executes `C = ReLU(A[4x4] * B[4x4] + bias)` ON REAL METAL HARDWARE using `@linear` GpuBuffer handles
 //      and asserts BIT-EXACT match against CPU `tensor2d_matmul` + `tensor2d_add_relu`!
 
-import "std/os/io.taut"
-import "std/text/text.taut"
-import "std/gpu/tensor.taut"
-import "std/gpu/metal/gpu.taut"
+import std.os.io
+import std.text.text
+import std.gpu.tensor
+import std.gpu.metal.gpu
 
 @gpu_struct("std430")
 pub record MatMulDims {
@@ -86,13 +86,13 @@ pure fn pack_u32_le_bytes(v0 Int, v1 Int, v2 Int, v3 Int) Bytes {
 }
 
 pub fn main() Int {
-    let ok_init = gpu_init()
+    let ok_init = gpu.gpu_init()
     if !ok_init {
-        println("ERROR: Metal GPU device unavailable")
+        io.println("ERROR: Metal GPU device unavailable")
         return 1
     }
-    println("=== Taut Zero-Rust Native Metal GPU Compute Demo ===")
-    println("Metal GPU Device : " ++ gpu_device_name())
+    io.println("=== Taut Zero-Rust Native Metal GPU Compute Demo ===")
+    io.println("Metal GPU Device : " ++ gpu.gpu_device_name())
 
     // Build 4x4 matrices A, B and bias (with negative values to test fused ReLU)
     let zero Float32 = 0.0 as Float32
@@ -109,11 +109,11 @@ pub fn main() Int {
     }
 
     // 1. Verified CPU Reference Execution
-    let ta = tensor2d_from_data(4, 4, a_data)
-    let tb = tensor2d_from_data(4, 4, b_data)
-    let tbias = tensor2d_from_data(4, 4, bias_data)
-    let cpu_mm = tensor2d_matmul(ta, tb)
-    let cpu_out = tensor2d_add_relu(cpu_mm, tbias)
+    let ta = tensor.tensor2d_from_data(4, 4, a_data)
+    let tb = tensor.tensor2d_from_data(4, 4, b_data)
+    let tbias = tensor.tensor2d_from_data(4, 4, bias_data)
+    let cpu_mm = tensor.tensor2d_matmul(ta, tb)
+    let cpu_out = tensor.tensor2d_add_relu(cpu_mm, tbias)
 
     // 2. Real Apple Silicon Metal GPU Execution!
     // Loads the compiler-emitted `.metal` shader (`--emit-msl`) if present at `/tmp/taut_mlp.metal`,
@@ -125,16 +125,16 @@ pub fn main() Int {
         "#include <metal_stdlib>\nusing namespace metal;\nstruct MatMulDims { uint m; uint n; uint k; uint _pad; };\nkernel void matmul_kernel(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* c [[buffer(2)]], constant MatMulDims& dims [[buffer(3)]], uint3 gid [[thread_position_in_grid]]) {\n    int row = (int)gid.y; int col = (int)gid.x;\n    if (row < (int)dims.m && col < (int)dims.n) {\n        float acc = 0.0f;\n        for (int p = 0; p < (int)dims.k; p++) acc += a[row * (int)dims.k + p] * b[p * (int)dims.n + col];\n        c[row * (int)dims.n + col] = acc;\n    }\n}\nkernel void add_bias__fused__relu_act(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]], constant uint& total [[buffer(3)]], uint3 gid [[thread_position_in_grid]]) {\n    uint i = gid.x;\n    if (i < total) { float tmp = a[i] + b[i]; out[i] = (tmp > 0.0f) ? tmp : 0.0f; }\n}\n"
     }
 
-    var pipe_mm = GpuComputePipeline.compile_msl(msl_src, "matmul_kernel")
-    var pipe_fused = GpuComputePipeline.compile_msl(msl_src, "add_bias__fused__relu_act")
+    var pipe_mm = gpu.GpuComputePipeline.compile_msl(msl_src, "matmul_kernel")
+    var pipe_fused = gpu.GpuComputePipeline.compile_msl(msl_src, "add_bias__fused__relu_act")
 
-    var buf_a = GpuBuffer.from_f32_list(a_data)
-    var buf_b = GpuBuffer.from_f32_list(b_data)
-    var buf_mm = GpuBuffer.uninit(64)
-    var buf_dims = GpuBuffer.from_bytes(pack_u32_le_bytes(4, 4, 4, 0))
-    var buf_bias = GpuBuffer.from_f32_list(bias_data)
-    var buf_out = GpuBuffer.uninit(64)
-    var buf_total = GpuBuffer.from_bytes(pack_u32_le_bytes(16, 0, 0, 0))
+    var buf_a = gpu.GpuBuffer.from_f32_list(a_data)
+    var buf_b = gpu.GpuBuffer.from_f32_list(b_data)
+    var buf_mm = gpu.GpuBuffer.uninit(64)
+    var buf_dims = gpu.GpuBuffer.from_bytes(pack_u32_le_bytes(4, 4, 4, 0))
+    var buf_bias = gpu.GpuBuffer.from_f32_list(bias_data)
+    var buf_out = gpu.GpuBuffer.uninit(64)
+    var buf_total = gpu.GpuBuffer.from_bytes(pack_u32_le_bytes(16, 0, 0, 0))
 
     let ok1 = pipe_mm.dispatch4(buf_a, buf_b, buf_mm, buf_dims, 4, 4, 1)
     let ok2 = pipe_fused.dispatch4(buf_mm, buf_bias, buf_out, buf_total, 16, 1, 1)
@@ -154,7 +154,7 @@ pub fn main() Int {
     pipe_fused.destroy()
 
     if !ok1 || !ok2 || read_bytes != 64 {
-        println("ERROR: Metal compute dispatch failed")
+        io.println("ERROR: Metal compute dispatch failed")
         return 2
     }
 
@@ -165,13 +165,13 @@ pub fn main() Int {
         let cv = float_to_int(cpu_out.data[i] as Float)
         let gv = float_to_int(gpu_out[i] as Float)
         if cv != gv {
-            println("MISMATCH at " ++ int_to_text(i) ++ ": cpu=" ++ int_to_text(cv) ++ " gpu=" ++ int_to_text(gv))
+            io.println("MISMATCH at " ++ text.int_to_text(i) ++ ": cpu=" ++ text.int_to_text(cv) ++ " gpu=" ++ text.int_to_text(gv))
             return 3
         }
         matches += 1
         i += 1
     }
-    println("Dispatched       : matmul_kernel (4x4) + fused add_bias__fused__relu_act (16 threads)")
-    println("CPU == Metal GPU : " ++ int_to_text(matches) ++ "/16 elements bit-exact! [0]=" ++ int_to_text(float_to_int(gpu_out[0] as Float)) ++ ", [1]=" ++ int_to_text(float_to_int(gpu_out[1] as Float)) ++ ", [15]=" ++ int_to_text(float_to_int(gpu_out[15] as Float)))
+    io.println("Dispatched       : matmul_kernel (4x4) + fused add_bias__fused__relu_act (16 threads)")
+    io.println("CPU == Metal GPU : " ++ text.int_to_text(matches) ++ "/16 elements bit-exact! [0]=" ++ text.int_to_text(float_to_int(gpu_out[0] as Float)) ++ ", [1]=" ++ text.int_to_text(float_to_int(gpu_out[1] as Float)) ++ ", [15]=" ++ text.int_to_text(float_to_int(gpu_out[15] as Float)))
     0
 }

@@ -8,8 +8,8 @@
 // Uses explicit little-endian IEEE-754 binary16 encoding/decoding so serialized bytes are
 // bit-identical across Cranelift JIT, LLVM AOT, and external Python/Rust HuggingFace tools.
 
-import "std/core/types.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.text.text
 
 pub union Float64Bits {
     f Float
@@ -107,7 +107,7 @@ pure fn format_int_list(xs List[Int]) Text {
     var i = 0
     while i < len(xs) {
         if i > 0 { out = out ++ "," }
-        out = out ++ int_to_text(xs[i])
+        out = out ++ text.int_to_text(xs[i])
         i += 1
     }
     out ++ "]"
@@ -134,7 +134,7 @@ pub fn safetensors_encode_f16(
         if i > 0 { header = header ++ "," }
         let nbytes = len(tensors[i]) * 2
         let end_off = cur_off + nbytes
-        header = header ++ "\"" ++ names[i] ++ "\":{\"dtype\":\"F16\",\"shape\":" ++ format_int_list(shapes[i]) ++ ",\"data_offsets\":[" ++ int_to_text(cur_off) ++ "," ++ int_to_text(end_off) ++ "]}"
+        header = header ++ "\"" ++ names[i] ++ "\":{\"dtype\":\"F16\",\"shape\":" ++ format_int_list(shapes[i]) ++ ",\"data_offsets\":[" ++ text.int_to_text(cur_off) ++ "," ++ text.int_to_text(end_off) ++ "]}"
         cur_off = end_off
         i += 1
     }

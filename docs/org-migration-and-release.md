@@ -66,7 +66,7 @@ The main repository now lives at **`https://github.com/taut-lang/taut`** (with G
 
 ## 4. Standard Library Discovery in Packaged Binaries
 
-`crates/taut-syntax/src/project.rs` (`find_std_root`) resolves `import "std/..."` automatically in this order:
+`crates/taut-syntax/src/project.rs` (`find_std_root`) resolves `import std.*` automatically in this order:
 1. `TAUT_STD_DIR` or `$TAUT_HOME/std`
 2. Nearest ancestor/CWD `std/` directory (for local development checkouts)
 3. Relative to the running `taut` executable: `<exe_dir>/std`, `<prefix>/std`, `<prefix>/share/taut/std` (Homebrew / `.deb` / `.rpm` / `install.sh` / `setup-taut`), `<prefix>/lib/taut/std`

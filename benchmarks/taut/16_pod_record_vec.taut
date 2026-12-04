@@ -1,7 +1,7 @@
 // Benchmark 16 (Taut): 500,000-element Flat Unboxed POD Record `List[Order]` (push + 5x scan/mutate)
 
-import "std/core/types.taut"
-import "std/random/rng.taut"
+import std.core.types
+import std.random.rng as rngmod
 
 pub record Order {
     id    Int
@@ -12,7 +12,7 @@ pub record Order {
 
 pub fn main() Int {
     let n = 500000
-    var rng = Rng.from_seed(7777777)
+    var rng = rngmod.Rng.from_seed(7777777)
     var xs List[Order] = []
     var i = 0
     while i < n {

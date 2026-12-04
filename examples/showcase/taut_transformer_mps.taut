@@ -14,13 +14,13 @@
 // Run:
 //   ./target/release/taut build examples/showcase/taut_transformer_mps.taut -o /tmp/taut_mps_tf && /tmp/taut_mps_tf
 
-import "std/core/types.taut"
-import "std/os/io.taut"
-import "std/text/text.taut"
-import "std/gpu/metal/gpu.taut"
-import "std/gpu/metal/mps.taut"
-import "std/nn/safetensors.taut"
-import "std/nn/gpu/transformer_mps.taut"
+import std.core.types
+import std.os.io
+import std.text.text
+import std.gpu.metal.gpu
+import std.gpu.metal.mps
+import std.nn.safetensors
+import std.nn.gpu.transformer_mps
 
 pure fn abs_f32(v Float32) Float32 {
     if v < (0.0 as Float32) { -v } else { v }
@@ -31,24 +31,24 @@ pure fn format_fixed3(v Float) Text {
     let whole = scaled / 1000
     let frac = scaled % 1000
     let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
-    int_to_text(whole) ++ "." ++ pad ++ int_to_text(frac)
+    text.int_to_text(whole) ++ "." ++ pad ++ text.int_to_text(frac)
 }
 
 fn main() Int {
-    println("==========================================================================")
-    println("  Taut Complete Llama-3 GQA Transformer — Apple Metal MPS (FP16) Engine")
-    println("==========================================================================")
+    io.println("==========================================================================")
+    io.println("  Taut Complete Llama-3 GQA Transformer — Apple Metal MPS (FP16) Engine")
+    io.println("==========================================================================")
 
-    if !gpu_init() || !mps_available() {
-        println("ERROR: Apple Metal / MPS unavailable on this host")
+    if !gpu.gpu_init() || !mps.mps_available() {
+        io.println("ERROR: Apple Metal / MPS unavailable on this host")
         return 1
     }
-    println("GPU Device : " ++ gpu_device_name() ++ " (MetalPerformanceShaders ENABLED)")
+    io.println("GPU Device : " ++ gpu.gpu_device_name() ++ " (MetalPerformanceShaders ENABLED)")
 
     // -------------------------------------------------------------------------
     // Stage 1: Exact Numerical Verification (2-Layer GQA Transformer + Safetensors)
     // -------------------------------------------------------------------------
-    let cfg_ver = TransformerConfig {
+    let cfg_ver = transformer_mps.TransformerConfig {
         vocab_size = 64,
         d_model = 64,
         n_layers = 2,
@@ -58,21 +58,21 @@ fn main() Int {
         d_ff = 128,
         max_seq_len = 64,
     }
-    let w_orig = transformer_weights_init(cfg_ver, 42)
-    let st_bytes = transformer_export_safetensors(w_orig)
-    let w_loaded = match transformer_load_safetensors(cfg_ver, st_bytes) {
+    let w_orig = transformer_mps.transformer_weights_init(cfg_ver, 42)
+    let st_bytes = transformer_mps.transformer_export_safetensors(w_orig)
+    let w_loaded = match transformer_mps.transformer_load_safetensors(cfg_ver, st_bytes) {
         Ok(wl) => wl,
         Err(e) => {
-            println("Safetensors load error: " ++ e)
+            io.println("Safetensors load error: " ++ e)
             return 1
         }
     }
-    println("[1/3] Safetensors Roundtrip : " ++ int_to_text(bytes_len(st_bytes)) ++ " bytes (12 FP16 tensors verified bit-exact)")
+    io.println("[1/3] Safetensors Roundtrip : " ++ text.int_to_text(bytes_len(st_bytes)) ++ " bytes (12 FP16 tensors verified bit-exact)")
 
     let prompt List[Int] = [3, 17, 42, 7, 29, 11]
-    let ref_logits = cpu_transformer_forward_ref(w_loaded, prompt)
+    let ref_logits = transformer_mps.cpu_transformer_forward_ref(w_loaded, prompt)
 
-    var model_ver = MpsTransformer.from_weights(w_loaded)
+    var model_ver = transformer_mps.MpsTransformer.from_weights(w_loaded)
     let mps_prefill = model_ver.forward_tokens(prompt)
 
     // Compare Apple MPS FP16 Prefill vs CPU FP32 ground truth
@@ -89,7 +89,7 @@ fn main() Int {
         }
         i += 1
     }
-    let mps_prefill_tok = argmax_f16(mps_prefill)
+    let mps_prefill_tok = transformer_mps.argmax_f16(mps_prefill)
 
     // Now reset KV-Cache and run incremental 1-token-at-a-time decode across the exact same prompt!
     model_ver.reset_kv_cache()
@@ -106,15 +106,15 @@ fn main() Int {
         if e > max_err_kv { max_err_kv = e }
         j += 1
     }
-    let mps_kv_tok = argmax_f16(step_logits)
+    let mps_kv_tok = transformer_mps.argmax_f16(step_logits)
     model_ver.destroy()
 
     let msg_err = "[2/3] MPS FP16 Verification : max|MPS_Prefill - CPU_FP32| = " ++ format_fixed3(max_err_cpu as Float) ++ ", max|MPS_KVDecode - MPS_Prefill| = " ++ format_fixed3(max_err_kv as Float)
-    println(msg_err)
+    io.println(msg_err)
     let msg_val = "      Sample Logit[best]    : CPU=" ++ format_fixed3(ref_logits[ref_best_i] as Float) ++ ", MPS_Prefill=" ++ format_fixed3(mps_prefill[ref_best_i] as Float) ++ ", MPS_KVDecode=" ++ format_fixed3(step_logits[ref_best_i] as Float)
-    println(msg_val)
-    let msg_tok = "      Top-1 Next Token Match: CPU=" ++ int_to_text(ref_best_i) ++ ", MPS_Prefill=" ++ int_to_text(mps_prefill_tok) ++ ", MPS_KVDecode=" ++ int_to_text(mps_kv_tok)
-    println(msg_tok)
+    io.println(msg_val)
+    let msg_tok = "      Top-1 Next Token Match: CPU=" ++ text.int_to_text(ref_best_i) ++ ", MPS_Prefill=" ++ text.int_to_text(mps_prefill_tok) ++ ", MPS_KVDecode=" ++ text.int_to_text(mps_kv_tok)
+    io.println(msg_tok)
     assert max_err_cpu < (0.05 as Float32)
     assert max_err_kv < (0.02 as Float32)
     assert ref_best_i == mps_prefill_tok && mps_prefill_tok == mps_kv_tok
@@ -122,7 +122,7 @@ fn main() Int {
     // -------------------------------------------------------------------------
     // Stage 2: Full-Scale 6-Layer Llama-3 GQA Transformer Benchmark on Apple M4 Max MPS!
     // -------------------------------------------------------------------------
-    let cfg_big = TransformerConfig {
+    let cfg_big = transformer_mps.TransformerConfig {
         vocab_size = 2048,
         d_model = 512,
         n_layers = 6,
@@ -132,13 +132,13 @@ fn main() Int {
         d_ff = 1536,
         max_seq_len = 128,
     }
-    let n_params = transformer_param_count(cfg_big)
+    let n_params = transformer_mps.transformer_param_count(cfg_big)
     let vram_mb = (n_params * 2) / (1024 * 1024)
-    println("[3/3] 6-Layer Llama-3 GQA   : d_model=512, n_heads=8, n_kv_heads=4, d_ff=1536, vocab=2048")
-    println("      Parameters            : " ++ int_to_text(n_params) ++ " FP16 params (~" ++ int_to_text(vram_mb) ++ " MB VRAM)")
+    io.println("[3/3] 6-Layer Llama-3 GQA   : d_model=512, n_heads=8, n_kv_heads=4, d_ff=1536, vocab=2048")
+    io.println("      Parameters            : " ++ text.int_to_text(n_params) ++ " FP16 params (~" ++ text.int_to_text(vram_mb) ++ " MB VRAM)")
 
-    let w_big = transformer_weights_init(cfg_big, 2026)
-    var llm = MpsTransformer.from_weights(w_big)
+    let w_big = transformer_mps.transformer_weights_init(cfg_big, 2026)
+    var llm = transformer_mps.MpsTransformer.from_weights(w_big)
 
     // Prepare 64-token prompt and warm up BOTH Prefill(64) and Decode(1) MPS kernel caches!
     var prefill_toks List[Int] = []
@@ -161,16 +161,16 @@ fn main() Int {
     let pre_toks_s = (64.0 * 1000000.0) / int_to_float(if pre_us > 0 { pre_us } else { 1 })
 
     // Benchmark 32-token Autoregressive KV-Cache Generation!
-    var next_tok = argmax_f16(pre_logits)
-    var gen_str = int_to_text(next_tok)
+    var next_tok = transformer_mps.argmax_f16(pre_logits)
+    var gen_str = text.int_to_text(next_tok)
     let gen_steps = 32
     let t_dec0 = time_now_ns()
     var step = 0
     while step < gen_steps {
         let step_out = llm.forward_tokens([next_tok])
-        next_tok = argmax_f16(step_out)
+        next_tok = transformer_mps.argmax_f16(step_out)
         if step < 11 {
-            gen_str = gen_str ++ " -> " ++ int_to_text(next_tok)
+            gen_str = gen_str ++ " -> " ++ text.int_to_text(next_tok)
         }
         step += 1
     }
@@ -182,11 +182,11 @@ fn main() Int {
     llm.destroy()
 
     let msg_pre = "      64-tok MPS Prefill    : " ++ format_fixed3(pre_ms) ++ " ms (" ++ format_fixed3(pre_toks_s) ++ " tok/s, " ++ format_fixed3(pre_gflops) ++ " GFLOP/s)"
-    println(msg_pre)
+    io.println(msg_pre)
     let msg_dec = "      32-tok KV-Cache Decode: " ++ format_fixed3(dec_ms_tok) ++ " ms/tok (" ++ format_fixed3(dec_toks_s) ++ " tok/s)"
-    println(msg_dec)
-    println("      Generated Token IDs   : [" ++ gen_str ++ ", ...]")
-    println("==========================================================================")
-    println("PASS: Full Apple MPS FP16 Llama-3 GQA Transformer verified & benchmarked!")
+    io.println(msg_dec)
+    io.println("      Generated Token IDs   : [" ++ gen_str ++ ", ...]")
+    io.println("==========================================================================")
+    io.println("PASS: Full Apple MPS FP16 Llama-3 GQA Transformer verified & benchmarked!")
     0
 }

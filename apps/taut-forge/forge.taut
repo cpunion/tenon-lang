@@ -10,19 +10,19 @@
 //   7. Server-Sent Events (`text/event-stream`), RFC 6455 WebSocket Upgrade (`101`), & RFC 9113 HTTP/2 HPACK Probe
 //   8. Built-in Interactive Control-Plane Dashboard (`GET /`) & Interactive OpenAPI 3.1 Explorer (`GET /docs`)
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/encoding/json.taut"
-import "std/sync/sync.taut"
-import "std/crypto/crypto.taut"
-import "std/db/sqlite.taut"
-import "std/net/http.taut"
-import "std/net/ws.taut"
-import "std/net/http2.taut"
-import "std/web/router.taut"
-import "std/web/middleware.taut"
-import "std/web/app.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import std.encoding.json
+import std.sync.sync
+import std.crypto.crypto
+import std.db.sqlite
+import std.net.http
+import std.net.ws
+import std.net.http2
+import std.web.router
+import std.web.middleware
+import std.web.app
 
 // =========================================================================
 // 1. Formally Verified Domain Types & @derive DTOs
@@ -66,7 +66,7 @@ pub record OrderDto {
     sku         Text
     price_cents PriceCents
     qty         OrderQty
-    total_cents NonNegative
+    total_cents types.NonNegative
     owner       Text
     status      Text
 }
@@ -79,16 +79,16 @@ pub record RateLimiter {
     capacity   RateCap
     tokens     AtomicInt
     last_ns    AtomicInt
-    refill_ps  Positive
+    refill_ps  types.Positive
     limited    AtomicInt
 }
 
 pub pure fn compute_refilled_tokens(
-    cur NonNegative,
-    elapsed_ms NonNegative,
-    refill_ps Positive,
+    cur types.NonNegative,
+    elapsed_ms types.NonNegative,
+    refill_ps types.Positive,
     cap RateCap,
-) NonNegative
+) types.NonNegative
     ensures result <= cap
 {
     let added = (elapsed_ms * refill_ps) / 1000
@@ -96,7 +96,7 @@ pub pure fn compute_refilled_tokens(
     if sum > cap { cap } else { sum }
 }
 
-pub fn rate_limiter_new(cap RateCap, refill_per_sec Positive) RateLimiter {
+pub fn rate_limiter_new(cap RateCap, refill_per_sec types.Positive) RateLimiter {
     RateLimiter {
         capacity = cap,
         tokens = atomic_new(cap),
@@ -110,35 +110,35 @@ impl RateLimiter {
     /// Atomically attempts to consume 1 token; returns remaining tokens (>= 0) or -1 if throttled.
     pub fn try_acquire(self) Int {
         let now = time_now_ns()
-        let prev_ns = self.last_ns.load(ORDER_SEQ_CST)
+        let prev_ns = self.last_ns.load(sync.ORDER_SEQ_CST)
         let diff_ns = now - prev_ns
         if diff_ns >= 100000000 {
-            let elapsed_ms = clamp_non_neg(diff_ns / 1000000)
-            let cur_raw = self.tokens.load(ORDER_SEQ_CST)
-            let cur_nn = clamp_non_neg(cur_raw)
+            let elapsed_ms = types.clamp_non_neg(diff_ns / 1000000)
+            let cur_raw = self.tokens.load(sync.ORDER_SEQ_CST)
+            let cur_nn = types.clamp_non_neg(cur_raw)
             let next_tok = compute_refilled_tokens(cur_nn, elapsed_ms, self.refill_ps, self.capacity)
-            if self.last_ns.cas(prev_ns, now, ORDER_SEQ_CST) {
-                self.tokens.store(next_tok, ORDER_SEQ_CST)
+            if self.last_ns.cas(prev_ns, now, sync.ORDER_SEQ_CST) {
+                self.tokens.store(next_tok, sync.ORDER_SEQ_CST)
             }
         }
         var retries = 0
         while retries < 16 {
-            let cur = self.tokens.load(ORDER_SEQ_CST)
+            let cur = self.tokens.load(sync.ORDER_SEQ_CST)
             if cur <= 0 {
-                let _ = self.limited.fetch_add(1, ORDER_SEQ_CST)
+                let _ = self.limited.fetch_add(1, sync.ORDER_SEQ_CST)
                 return -1
             }
-            if self.tokens.cas(cur, cur - 1, ORDER_SEQ_CST) {
+            if self.tokens.cas(cur, cur - 1, sync.ORDER_SEQ_CST) {
                 return cur - 1
             }
             retries += 1
         }
-        let _ = self.limited.fetch_add(1, ORDER_SEQ_CST)
+        let _ = self.limited.fetch_add(1, sync.ORDER_SEQ_CST)
         -1
     }
 }
 
-pub fn rate_limit_middleware(lim RateLimiter) Middleware {
+pub fn rate_limit_middleware(lim RateLimiter) middleware.Middleware {
     |ctx, next| {
         // Never throttle health/metrics probes
         if ctx.req.path == "/health" || ctx.req.path == "/metrics" {
@@ -146,15 +146,15 @@ pub fn rate_limit_middleware(lim RateLimiter) Middleware {
         } else {
             let rem = lim.try_acquire()
             if rem < 0 {
-                http_json(429, "{\"error\":\"rate limit exceeded\",\"retry_after_sec\":1}")
-                    .with_header("X-RateLimit-Limit", int_to_text(lim.capacity))
+                http.http_json(429, "{\"error\":\"rate limit exceeded\",\"retry_after_sec\":1}")
+                    .with_header("X-RateLimit-Limit", text.int_to_text(lim.capacity))
                     .with_header("X-RateLimit-Remaining", "0")
                     .with_header("Retry-After", "1")
             } else {
                 let res = next(ctx)
                 res
-                    .with_header("X-RateLimit-Limit", int_to_text(lim.capacity))
-                    .with_header("X-RateLimit-Remaining", int_to_text(rem))
+                    .with_header("X-RateLimit-Limit", text.int_to_text(lim.capacity))
+                    .with_header("X-RateLimit-Remaining", text.int_to_text(rem))
             }
         }
     }
@@ -179,11 +179,11 @@ pub pure fn role_level_from_name(role Text) RoleLevel {
 
 pub pure fn forge_sign_jwt(username Text, role Text, secret Text) Text {
     let lvl = role_level_from_name(role)
-    let payload = "{\"sub\":\"" ++ username ++ "\",\"role\":\"" ++ role ++ "\",\"lvl\":" ++ int_to_text(lvl) ++ "}"
-    jwt_sign_hs256(payload, secret)
+    let payload = "{\"sub\":\"" ++ username ++ "\",\"role\":\"" ++ role ++ "\",\"lvl\":" ++ text.int_to_text(lvl) ++ "}"
+    crypto.jwt_sign_hs256(payload, secret)
 }
 
-pub pure fn forge_extract_bearer(ctx Context) Option[Text] {
+pub pure fn forge_extract_bearer(ctx router.Context) Option[Text] {
     match ctx.header("Authorization") {
         Some(raw) => {
             if len(raw) > 7 && str_slice(raw, 0, 7) == "Bearer " {
@@ -202,16 +202,16 @@ pub record JwtPayloadDto {
     role Text
 }
 
-pub pure fn forge_verify_request(ctx Context, secret Text) Result[AuthClaims, Text] {
+pub pure fn forge_verify_request(ctx router.Context, secret Text) Result[AuthClaims, Text] {
     let tok = match forge_extract_bearer(ctx) {
         Some(t) => t
         None => { return Err("missing Bearer token") }
     }
-    let payload_txt = match jwt_verify_hs256(tok, secret) {
+    let payload_txt = match crypto.jwt_verify_hs256(tok, secret) {
         Ok(p) => p
         Err(e) => { return Err(e) }
     }
-    let jv = match json_parse(payload_txt) {
+    let jv = match json.json_parse(payload_txt) {
         Ok(v) => v
         Err(_) => { return Err("invalid JWT payload JSON") }
     }
@@ -222,17 +222,17 @@ pub pure fn forge_verify_request(ctx Context, secret Text) Result[AuthClaims, Te
     Ok(AuthClaims { sub = dto.sub, role = dto.role, role_lvl = role_level_from_name(dto.role) })
 }
 
-pub pure fn forge_require_role(ctx Context, secret Text, min_role RoleLevel) Result[AuthClaims, HttpResponse] {
+pub pure fn forge_require_role(ctx router.Context, secret Text, min_role RoleLevel) Result[AuthClaims, http.HttpResponse] {
     match forge_verify_request(ctx, secret) {
         Ok(claims) => {
             if claims.role_lvl < min_role {
-                Err(http_json(403, "{\"error\":\"forbidden: insufficient role\",\"role\":\"" ++ claims.role ++ "\"}"))
+                Err(http.http_json(403, "{\"error\":\"forbidden: insufficient role\",\"role\":\"" ++ claims.role ++ "\"}"))
             } else {
                 Ok(claims)
             }
         }
         Err(msg) => {
-            Err(http_json(401, "{\"error\":\"unauthorized\",\"detail\":\"" ++ msg ++ "\"}"))
+            Err(http.http_json(401, "{\"error\":\"unauthorized\",\"detail\":\"" ++ msg ++ "\"}"))
         }
     }
 }
@@ -261,47 +261,47 @@ pub fn forge_metrics_new() ForgeMetrics {
     }
 }
 
-pub fn metrics_middleware(m ForgeMetrics) Middleware {
+pub fn metrics_middleware(m ForgeMetrics) middleware.Middleware {
     |ctx, next| {
         let t0 = time_now_ns()
         let res = next(ctx)
-        let dt_us = clamp_non_neg((time_now_ns() - t0) / 1000)
-        let _ = m.requests_total.fetch_add(1, ORDER_RELAXED)
-        let _ = m.total_lat_us.fetch_add(dt_us, ORDER_RELAXED)
+        let dt_us = types.clamp_non_neg((time_now_ns() - t0) / 1000)
+        let _ = m.requests_total.fetch_add(1, sync.ORDER_RELAXED)
+        let _ = m.total_lat_us.fetch_add(dt_us, sync.ORDER_RELAXED)
         if res.status >= 400 && res.status < 500 {
-            let _ = m.errors_4xx.fetch_add(1, ORDER_RELAXED)
+            let _ = m.errors_4xx.fetch_add(1, sync.ORDER_RELAXED)
         } else if res.status >= 500 {
-            let _ = m.errors_5xx.fetch_add(1, ORDER_RELAXED)
+            let _ = m.errors_5xx.fetch_add(1, sync.ORDER_RELAXED)
         }
         res
     }
 }
 
 pub fn render_prometheus_metrics(m ForgeMetrics, lim RateLimiter) Text {
-    let reqs = m.requests_total.load(ORDER_RELAXED)
-    let e4 = m.errors_4xx.load(ORDER_RELAXED)
-    let e5 = m.errors_5xx.load(ORDER_RELAXED)
-    let oc = m.orders_created.load(ORDER_RELAXED)
-    let od = m.orders_deleted.load(ORDER_RELAXED)
-    let lat = m.total_lat_us.load(ORDER_RELAXED)
-    let rl = lim.limited.load(ORDER_RELAXED)
+    let reqs = m.requests_total.load(sync.ORDER_RELAXED)
+    let e4 = m.errors_4xx.load(sync.ORDER_RELAXED)
+    let e5 = m.errors_5xx.load(sync.ORDER_RELAXED)
+    let oc = m.orders_created.load(sync.ORDER_RELAXED)
+    let od = m.orders_deleted.load(sync.ORDER_RELAXED)
+    let lat = m.total_lat_us.load(sync.ORDER_RELAXED)
+    let rl = lim.limited.load(sync.ORDER_RELAXED)
     let avg_us = if reqs > 0 { lat / reqs } else { 0 }
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     tb.push_line("# HELP forge_http_requests_total Total HTTP requests handled by Taut Forge")
     tb.push_line("# TYPE forge_http_requests_total counter")
-    tb.push_line("forge_http_requests_total " ++ int_to_text(reqs))
+    tb.push_line("forge_http_requests_total " ++ text.int_to_text(reqs))
     tb.push_line("# TYPE forge_http_errors_4xx_total counter")
-    tb.push_line("forge_http_errors_4xx_total " ++ int_to_text(e4))
+    tb.push_line("forge_http_errors_4xx_total " ++ text.int_to_text(e4))
     tb.push_line("# TYPE forge_http_errors_5xx_total counter")
-    tb.push_line("forge_http_errors_5xx_total " ++ int_to_text(e5))
+    tb.push_line("forge_http_errors_5xx_total " ++ text.int_to_text(e5))
     tb.push_line("# TYPE forge_rate_limited_total counter")
-    tb.push_line("forge_rate_limited_total " ++ int_to_text(rl))
+    tb.push_line("forge_rate_limited_total " ++ text.int_to_text(rl))
     tb.push_line("# TYPE forge_orders_created_total counter")
-    tb.push_line("forge_orders_created_total " ++ int_to_text(oc))
+    tb.push_line("forge_orders_created_total " ++ text.int_to_text(oc))
     tb.push_line("# TYPE forge_orders_deleted_total counter")
-    tb.push_line("forge_orders_deleted_total " ++ int_to_text(od))
+    tb.push_line("forge_orders_deleted_total " ++ text.int_to_text(od))
     tb.push_line("# TYPE forge_avg_latency_us gauge")
-    tb.push_line("forge_avg_latency_us " ++ int_to_text(avg_us))
+    tb.push_line("forge_avg_latency_us " ++ text.int_to_text(avg_us))
     tb.finish()
 }
 
@@ -311,7 +311,7 @@ pub fn render_prometheus_metrics(m ForgeMetrics, lim RateLimiter) Text {
 
 /// SQL-injection-safe single-quote escaping (`'` -> `''`) and control-byte stripping.
 pub pure fn sql_quote_text(raw Text) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     tb.push("'")
     let n = len(raw)
     var i = 0
@@ -330,7 +330,7 @@ pub pure fn sql_quote_text(raw Text) Text {
 
 /// JSON-safe string escaping for SQLite-backed JSON serialization.
 pub pure fn json_escape_text(raw Text) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     let n = len(raw)
     var i = 0
     while i < n {
@@ -346,17 +346,17 @@ pub pure fn json_escape_text(raw Text) Text {
 }
 
 pub record ForgeStore {
-    db   SqliteDb
+    db   sqlite.SqliteDb
     lock Mutex[Int]
 }
 
 pub fn forge_store_open(db_path Text) Result[ForgeStore, Text] {
-    let db = match sqlite_open(db_path) {
+    let db = match sqlite.sqlite_open(db_path) {
         Ok(d) => d
         Err(e) => { return Err(e) }
     }
     // Idempotent transactional schema migrations with Taut refinement CHECK constraints!
-    let mig_table = sql_create_table_ddl(
+    let mig_table = sqlite.sql_create_table_ddl(
         "_forge_migrations",
         ["version INTEGER PRIMARY KEY", "name TEXT NOT NULL"],
         ["version >= 1"]
@@ -365,7 +365,7 @@ pub fn forge_store_open(db_path Text) Result[ForgeStore, Text] {
         Ok(n) => n
         Err(e) => { return Err(e) }
     }
-    let orders_ddl = sql_create_table_ddl(
+    let orders_ddl = sqlite.sql_create_table_ddl(
         "orders",
         [
             "id INTEGER PRIMARY KEY AUTOINCREMENT",
@@ -403,8 +403,8 @@ impl ForgeStore {
         }
         let sql = "INSERT INTO orders(sku, price_cents, qty, owner, status) VALUES (" ++
             sql_quote_text(req.sku) ++ ", " ++
-            int_to_text(req.price_cents) ++ ", " ++
-            int_to_text(req.qty) ++ ", " ++
+            text.int_to_text(req.price_cents) ++ ", " ++
+            text.int_to_text(req.qty) ++ ", " ++
             sql_quote_text(owner) ++ ", 'confirmed');"
         self.lock.lock()
         let ins = self.db.exec(sql)
@@ -419,7 +419,7 @@ impl ForgeStore {
                     Err("unexpected zero rowid")
                 } else {
                     let oid OrderId = raw_id
-                    let total NonNegative = req.price_cents * req.qty
+                    let total types.NonNegative = req.price_cents * req.qty
                     Ok(OrderDto {
                         id = oid,
                         sku = req.sku,
@@ -440,7 +440,7 @@ impl ForgeStore {
             "',\"price_cents\":' || price_cents || ',\"qty\":' || qty || " ++
             "',\"total_cents\":' || (price_cents * qty) || " ++
             "',\"owner\":\"' || replace(owner,'\"','') || '\",\"status\":\"' || status || '\"}' " ++
-            "FROM orders WHERE id = " ++ int_to_text(oid) ++ ";"
+            "FROM orders WHERE id = " ++ text.int_to_text(oid) ++ ";"
         self.lock.lock()
         let res = self.db.query_text(sql)
         self.lock.unlock()
@@ -464,7 +464,7 @@ impl ForgeStore {
     }
 
     pub fn delete_order(self, oid OrderId) Result[Int, Text] {
-        let sql = "DELETE FROM orders WHERE id = " ++ int_to_text(oid) ++ ";"
+        let sql = "DELETE FROM orders WHERE id = " ++ text.int_to_text(oid) ++ ";"
         self.lock.lock()
         let res = self.db.exec(sql)
         self.lock.unlock()
@@ -476,44 +476,44 @@ impl ForgeStore {
 // 6. SSE, WebSocket (RFC 6455), & HTTP/2 HPACK Protocol Integration
 // =========================================================================
 
-pub pure fn forge_sse_response(event_name Text, data_lines List[Text]) HttpResponse {
-    var tb = TextBuilder.new()
+pub pure fn forge_sse_response(event_name Text, data_lines List[Text]) http.HttpResponse {
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < len(data_lines) {
-        tb.push("id: " ++ int_to_text(i + 1) ++ "\n")
+        tb.push("id: " ++ text.int_to_text(i + 1) ++ "\n")
         tb.push("event: " ++ event_name ++ "\n")
         tb.push("data: " ++ data_lines[i] ++ "\n\n")
         i += 1
     }
-    http_response(200, "text/event-stream", tb.finish())
+    http.http_response(200, "text/event-stream", tb.finish())
         .with_header("Cache-Control", "no-cache")
 }
 
-pub pure fn forge_ws_upgrade(ctx Context) HttpResponse {
+pub pure fn forge_ws_upgrade(ctx router.Context) http.HttpResponse {
     match ctx.header("Sec-WebSocket-Key") {
         Some(key) => {
-            let accept = ws_accept_key(key)
-            HttpResponse {
+            let accept = ws.ws_accept_key(key)
+            http.HttpResponse {
                 status = 101,
                 reason = "Switching Protocols",
                 headers = [
-                    HttpHeader { name = "Upgrade", value = "websocket" },
-                    HttpHeader { name = "Connection", value = "Upgrade" },
-                    HttpHeader { name = "Sec-WebSocket-Accept", value = accept }
+                    http.HttpHeader { name = "Upgrade", value = "websocket" },
+                    http.HttpHeader { name = "Connection", value = "Upgrade" },
+                    http.HttpHeader { name = "Sec-WebSocket-Accept", value = accept }
                 ],
                 body = "",
                 keep_alive = true,
             }
         }
-        None => http_bad_request("missing Sec-WebSocket-Key header for WebSocket upgrade")
+        None => http.http_bad_request("missing Sec-WebSocket-Key header for WebSocket upgrade")
     }
 }
 
 /// Verified RFC 9113 HTTP/2 + RFC 7541 HPACK binary frame codec round-trip diagnostic.
 pub pure fn forge_h2_probe_json() Text {
     let payload = text_to_bytes("{\"ok\":true,\"proto\":\"h2\"}")
-    let frame = h2_encode_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, 1, payload)
-    "{\"protocol\":\"HTTP/2 (RFC 9113 + HPACK RFC 7541)\",\"frame_bytes\":" ++ int_to_text(bytes_len(frame)) ++ ",\"stream_id\":1,\"verified\":true}"
+    let frame = http2.h2_encode_frame(http2.H2_FRAME_DATA, http2.H2_FLAG_END_STREAM, 1, payload)
+    "{\"protocol\":\"HTTP/2 (RFC 9113 + HPACK RFC 7541)\",\"frame_bytes\":" ++ text.int_to_text(bytes_len(frame)) ++ ",\"stream_id\":1,\"verified\":true}"
 }
 
 // =========================================================================

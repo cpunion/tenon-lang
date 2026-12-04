@@ -4,8 +4,8 @@
 //   - Strict RFC 4648 §3.5 validation: rejects invalid characters, invalid lengths (`len % 4 == 1`),
 //     mid-stream padding, and non-zero canonical trailing pad bits.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
+import std.core.types
+import std.core.ops
 
 pure fn b64_enc_char(v Int, url_safe Bool) Int {
     if v < 26 {

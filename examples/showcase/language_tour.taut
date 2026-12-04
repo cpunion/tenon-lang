@@ -11,11 +11,11 @@
 // Then scroll to the bottom and uncomment ANY of the 4 "TRY BREAKING IT" lines to see
 // Taut catch bugs at compile time with caret highlights & Z3 counterexamples!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/encoding/json.taut"
-import "std/os/io.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.text.text
+import std.encoding.json
+import std.os.io
+import std.gpu.tensor
 
 // =========================================================================
 // 1. Refined Types & Zero-Boilerplate `@checkfree` Loops (No Bounds/Div Checks!)
@@ -40,10 +40,10 @@ pub pure fn average_score(scores List[Percentage]) Percentage
 
 /// Static NaN/Inf-freedom: bounded `FiniteFloat` proves `(a + b) / weight` never overflows or divides by zero!
 pub pure fn weighted_blend(
-    a FiniteFloat where 0.0 <= self && self <= 1000000.0,
-    b FiniteFloat where 0.0 <= self && self <= 1000000.0,
-    weight FiniteFloat where 0.001 <= self && self <= 1000000.0
-) FiniteFloat {
+    a types.FiniteFloat where 0.0 <= self && self <= 1000000.0,
+    b types.FiniteFloat where 0.0 <= self && self <= 1000000.0,
+    weight types.FiniteFloat where 0.001 <= self && self <= 1000000.0
+) types.FiniteFloat {
     (a + b) / weight
 }
 
@@ -55,8 +55,8 @@ pub pure fn weighted_blend(
 @derive(Eq, ToJson, FromJson)
 pub record Order {
     symbol Text
-    qty    Positive
-    price  Positive
+    qty    types.Positive
+    price  types.Positive
 }
 
 pub pure fn swap_ints(inout a Int, inout b Int) {
@@ -65,7 +65,7 @@ pub pure fn swap_ints(inout a Int, inout b Int) {
     b = tmp
 }
 
-pub pure fn apply_fill(inout order Order, filled Positive) Result[Order, Text] {
+pub pure fn apply_fill(inout order Order, filled types.Positive) Result[Order, Text] {
     if filled >= order.qty {
         return Err(f"fill {filled} exceeds order qty {order.qty}")
     }
@@ -125,9 +125,9 @@ pub fn tour_scale_kernel(src List[Float32], inout dst List[Float32], n UInt32) {
 }
 
 pub fn run_verified_tensor_pipeline() Int {
-    let a Matrix[2, 3] = tensor2d_from_data(2, 3, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32, 5.0 as Float32, 6.0 as Float32])
-    let b Matrix[3, 2] = tensor2d_from_data(3, 2, [7.0 as Float32, 8.0 as Float32, 9.0 as Float32, 10.0 as Float32, 11.0 as Float32, 12.0 as Float32])
-    let c Matrix[2, 2] = a @ b // Statically proved: Matrix[2, 3] @ Matrix[3, 2] -> Matrix[2, 2]!
+    let a tensor.Matrix[2, 3] = tensor.tensor2d_from_data(2, 3, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32, 5.0 as Float32, 6.0 as Float32])
+    let b tensor.Matrix[3, 2] = tensor.tensor2d_from_data(3, 2, [7.0 as Float32, 8.0 as Float32, 9.0 as Float32, 10.0 as Float32, 11.0 as Float32, 12.0 as Float32])
+    let c tensor.Matrix[2, 2] = a @ b // Statically proved: Matrix[2, 3] @ Matrix[3, 2] -> Matrix[2, 2]!
 
     // TRY BREAKING IT #2: uncomment below -> E0440 compile-time shape mismatch (2x3 @ 4x2)!
     // let bad Matrix[4, 2] = tensor2d_zeros(4, 2)
@@ -141,39 +141,39 @@ pub fn run_verified_tensor_pipeline() Int {
 // =========================================================================
 
 pub fn main() Int {
-    println("=== Welcome to the Taut Language Experience Tour ===")
+    io.println("=== Welcome to the Taut Language Experience Tour ===")
 
     // 1. Refined Types & Bounds-Check-Free Average
     let scores List[Percentage] = [92, 88, 96, 100]
     let avg = average_score(scores)
-    println(f"[1] Verified average_score([92, 88, 96, 100]) = {avg}% (0 runtime bounds/div checks)")
+    io.println(f"[1] Verified average_score([92, 88, 96, 100]) = {avg}% (0 runtime bounds/div checks)")
 
     // TRY BREAKING IT #3: uncomment below -> E0410 `150` violates `Percentage (0..=100)`!
     // let bad_pct Percentage = 150
 
     // 2. FiniteFloat NaN-Free Arithmetic
     let blended = weighted_blend(80.0, 40.0, 2.0)
-    println("[2] NaN-free weighted_blend(80.0, 40.0, 2.0)  = " ++ int_to_text(float_to_int(blended)))
+    io.println("[2] NaN-free weighted_blend(80.0, 40.0, 2.0)  = " ++ text.int_to_text(float_to_int(blended)))
 
     // 3. MVS `inout` + `@derive(ToJson, FromJson)` + Exhaustive `match`
     var ord = Order { symbol = "BTC-USD", qty = 10, price = 95000 }
     match apply_fill(ord, 3) {
-        Ok(rem) => println("[3] Order JSON after fill(3)                  = " ++ json_encode[Order](rem))
-        Err(msg) => println("[3] Fill rejected: " ++ msg)
+        Ok(rem) => io.println("[3] Order JSON after fill(3)                  = " ++ json.json_encode[Order](rem))
+        Err(msg) => io.println("[3] Fill rejected: " ++ msg)
     }
 
     // 4. `@linear` Typestate Transaction
     let committed = run_safe_transaction()
-    println(f"[4] @linear DbTransaction committed rows      = {committed} (leak/double-commit impossible)")
+    io.println(f"[4] @linear DbTransaction committed rows      = {committed} (leak/double-commit impossible)")
 
     // 5. Dependent-Shape Tensor2D Matrix Multiplication
     let c00 = run_verified_tensor_pipeline()
-    println(f"[5] Verified Tensor2D (2x3 * 3x2)[0,0]        = {c00} (compile-time shape checked)")
+    io.println(f"[5] Verified Tensor2D (2x3 * 3x2)[0,0]        = {c00} (compile-time shape checked)")
 
     // TRY BREAKING IT #4: uncomment below -> E0501 `inout` MVS Law of Exclusivity aliasing error!
     // var alias_val = 42
     // swap_ints(alias_val, alias_val)
 
-    println("=== All 5 Taut pillars verified with ZERO heap leaks! ===")
+    io.println("=== All 5 Taut pillars verified with ZERO heap leaks! ===")
     0
 }

@@ -16,9 +16,9 @@
 //      - US English flap normalization (`ɾ -> T`, `ʔ -> t`)
 //   4. Codepoint-level IPA -> Kokoro token IDs (`[0, ...ids..., 0]`) + 24 kHz PCM16 WAV encoder
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
 
 // =========================================================================
 // 1. UTF-8 Codepoint Helpers & FNV-1a Hashing
@@ -760,7 +760,7 @@ pure fn demote_stress(s Text) Text {
 /// Spells an all-caps acronym (`GPU` -> `ʤˌipˌijˈu`) matching Misaki's `get_NNP` stress convention!
 pure fn spell_acronym(lex KokoroLexicon, word Text) Option[Text] {
     let n = len(word)
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < n {
         let ch = text_slice(word, i, i + 1)
@@ -783,7 +783,7 @@ pub pure fn english_lts_fallback(word Text) Text {
     let w = to_lower_ascii(word)
     let n = len(w)
     if n == 0 { return "" }
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var stressed = false
     var i = 0
     while i < n {
@@ -1192,7 +1192,7 @@ pub pure fn kokoro_english_g2p(
         i -= 1
     }
 
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var j = 0
     while j < nt {
         tb.push(phs[j])

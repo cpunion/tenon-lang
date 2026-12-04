@@ -2,9 +2,14 @@
 // Cross-platform Pure-Taut Unit Tests for SmolVLM2 Image I/O (PPM P6, BMP 24/32-bit,
 // Bilinear Resize, SigLIP CHW Normalization) and HuggingFace `tokenizer.json` BPE Encode/Decode.
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "vlm_io.taut"
+import std.core.types
+import std.text.text
+import vlm_io
+
+pure fn vi_approx_eq(a Float, b Float, eps Float) Bool {
+    let d = a - b
+    d >= -eps && d <= eps
+}
 
 pure fn vi_push_str(inout b Bytes, s Text) {
     var i = 0
@@ -35,7 +40,7 @@ test fn test_ppm_p6_decode_and_siglip_norm() {
     raw = bytes_push(raw, 64);  raw = bytes_push(raw, 64);  raw = bytes_push(raw, 64)
     raw = bytes_push(raw, 192); raw = bytes_push(raw, 32);  raw = bytes_push(raw, 16)
 
-    let img = match decode_image_rgb(raw) {
+    let img = match vlm_io.decode_image_rgb(raw) {
         Ok(im) => im
         Err(_) => { assert(false); return }
     }
@@ -47,17 +52,17 @@ test fn test_ppm_p6_decode_and_siglip_norm() {
     assert((bytes_get(img.rgb, 2) as Int) == 255)
 
     // Exact identity fast path on resize to same dims
-    let same = resize_rgb_bilinear(img, 2, 2)
+    let same = vlm_io.resize_rgb_bilinear(img, 2, 2)
     assert(same.width == 2 && same.height == 2)
     assert((bytes_get(same.rgb, 3) as Int) == 255)
 
     // SigLIP normalization: 0 -> -1.0, 255 -> +1.0, 128 -> +0.0039215688
-    let chw = normalize_siglip_chw(img)
+    let chw = vlm_io.normalize_siglip_chw(img)
     assert(len(chw) == 12)
-    assert(approx_eq(chw[0] as Float, -1.0, 1.0e-5))           // R(0,0) = 0
-    assert(approx_eq(chw[1] as Float, 1.0, 1.0e-5))            // R(0,1) = 255
-    assert(approx_eq(chw[4] as Float, 0.0039215688, 1.0e-5))   // G(0,0) = 128
-    assert(approx_eq(chw[8] as Float, 1.0, 1.0e-5))            // B(0,0) = 255
+    assert(vi_approx_eq(chw[0] as Float, -1.0, 1.0e-5))           // R(0,0) = 0
+    assert(vi_approx_eq(chw[1] as Float, 1.0, 1.0e-5))            // R(0,1) = 255
+    assert(vi_approx_eq(chw[4] as Float, 0.0039215688, 1.0e-5))   // G(0,0) = 128
+    assert(vi_approx_eq(chw[8] as Float, 1.0, 1.0e-5))            // B(0,0) = 255
 }
 
 test fn test_bmp_24bit_bottom_up_decode_and_resize() {
@@ -88,7 +93,7 @@ test fn test_bmp_24bit_bottom_up_decode_and_resize() {
     bmp = bytes_push(bmp, 50); bmp = bytes_push(bmp, 100); bmp = bytes_push(bmp, 200)
     bmp = bytes_push(bmp, 0);  bmp = bytes_push(bmp, 0)
 
-    let img = match decode_image_rgb(bmp) {
+    let img = match vlm_io.decode_image_rgb(bmp) {
         Ok(im) => im
         Err(_) => { assert(false); return }
     }
@@ -103,7 +108,7 @@ test fn test_bmp_24bit_bottom_up_decode_and_resize() {
     assert((bytes_get(img.rgb, 8) as Int) == 30)
 
     // Resize 2x2 -> 4x4 should preserve corners smoothly
-    let up = resize_rgb_bilinear(img, 4, 4)
+    let up = vlm_io.resize_rgb_bilinear(img, 4, 4)
     assert(up.width == 4 && up.height == 4)
     assert(bytes_len(up.rgb) == 48)
     assert((bytes_get(up.rgb, 0) as Int) == 200)
@@ -133,34 +138,34 @@ test fn test_vlm_bpe_tokenizer_encode_chat_and_decode() {
     "}"
     var jb = bytes_new(0)
     vi_push_str(jb, mini_json)
-    let tok = match parse_vlm_tokenizer(jb) {
+    let tok = match vlm_io.parse_vlm_tokenizer(jb) {
         Ok(t) => t
         Err(_) => { assert(false); return }
     }
     // Plain BPE with individual digits: "hi hi 12" -> ["hi"(33), " hi"(34), " "(17), "1"(23), "2"(24)]
-    let ids = vlm_encode_text(tok, "hi hi 12")
+    let ids = vlm_io.vlm_encode_text(tok, "hi hi 12")
     assert(len(ids) == 5)
     assert(ids[0] == 33)
     assert(ids[1] == 34)
     assert(ids[2] == 17)
     assert(ids[3] == 23)
     assert(ids[4] == 24)
-    assert(vlm_decode_tokens(tok, ids, true) == "hi hi 12")
+    assert(vlm_io.vlm_decode_tokens(tok, ids, true) == "hi hi 12")
 
     // Chat template must emit: <|im_start|>(1), User(32), :(14), <fake>(49189), <global>(49152), 64*49190, <fake>(49189), hi(33), <eos>(49279), \n(18), Ass(36), i,s,t,a,n,t,:
-    let chat = vlm_encode_chat_single_image(tok, "hi")
-    assert(chat[0] == VLM_BOS_ID)
+    let chat = vlm_io.vlm_encode_chat_single_image(tok, "hi")
+    assert(chat[0] == vlm_io.VLM_BOS_ID)
     assert(chat[1] == 32)
     assert(chat[2] == 14)
-    assert(chat[3] == VLM_FAKE_IMG_ID)
-    assert(chat[4] == VLM_GLOBAL_IMG_ID)
-    assert(chat[5] == VLM_IMAGE_TOK_ID)
-    assert(chat[68] == VLM_IMAGE_TOK_ID)
-    assert(chat[69] == VLM_FAKE_IMG_ID)
+    assert(chat[3] == vlm_io.VLM_FAKE_IMG_ID)
+    assert(chat[4] == vlm_io.VLM_GLOBAL_IMG_ID)
+    assert(chat[5] == vlm_io.VLM_IMAGE_TOK_ID)
+    assert(chat[68] == vlm_io.VLM_IMAGE_TOK_ID)
+    assert(chat[69] == vlm_io.VLM_FAKE_IMG_ID)
     assert(chat[70] == 33)
-    assert(chat[71] == VLM_EOS_ID)
+    assert(chat[71] == vlm_io.VLM_EOS_ID)
     assert(chat[72] == 18)
     assert(chat[73] == 36)
     // Decoding with skip_special=true drops special tokens cleanly
-    assert(vlm_decode_tokens(tok, chat, true) == "User:hi\nAssistant:")
+    assert(vlm_io.vlm_decode_tokens(tok, chat, true) == "User:hi\nAssistant:")
 }

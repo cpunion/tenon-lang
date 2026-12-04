@@ -1,4 +1,5 @@
-import "std/gpu/runtime.taut"
+import std.gpu.runtime
+import std.gpu.tensor
 
 pub fn main() Int {
     let n = match sys_env("TAUT_MLP_SIZE") {
@@ -6,8 +7,8 @@ pub fn main() Int {
     }
     let xs List[Float32] = list_filled(n*n, 0.5 as Float32)
     let bs List[Float32] = list_filled(n, 0.25 as Float32)
-    let a = tensor2d_from_data(n,n,xs)
-    let bias = tensor2d_from_data(1,n,bs)
+    let a = tensor.tensor2d_from_data(n,n,xs)
+    let bias = tensor.tensor2d_from_data(1,n,bs)
     let cpu = sys_env("TAUT_MLP_DEVICE") == "cpu"
     let two = sys_env("TAUT_MLP_LAYERS") == "2"
     let policy = if cpu { CpuOnly } else { RequireGpu }
@@ -16,7 +17,7 @@ pub fn main() Int {
     var i = 0
     while i < 8 {
         let begin = time_now_ns()
-        let run = if two { gpu_run_mlp(a,a,bias,a,bias,policy) } else { gpu_run_linear_relu(a,a,bias,policy) }
+        let run = if two { runtime.gpu_run_mlp(a,a,bias,a,bias,policy) } else { runtime.gpu_run_linear_relu(a,a,bias,policy) }
         let elapsed = time_now_ns()-begin
         match run {
             Err(_) => { return 1 }

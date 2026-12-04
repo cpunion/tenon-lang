@@ -4,8 +4,8 @@
 // pull elements lazily one-by-one with ZERO intermediate `List` allocations and static
 // monomorphized dispatch.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
+import std.core.types
+import std.core.ops
 
 /// Core lazy iterator protocol.
 pub interface Iterator {
@@ -28,7 +28,7 @@ pub pure fn range_iter(start Int, end Int) RangeIter {
     RangeIter { cur = start, end = end, step = 1 }
 }
 
-pub pure fn range_step_iter(start Int, end Int, step NonZero) RangeIter {
+pub pure fn range_step_iter(start Int, end Int, step types.NonZero) RangeIter {
     RangeIter { cur = start, end = end, step = step }
 }
 
@@ -54,7 +54,7 @@ impl Iterator for RangeIter {
 /// Zero-copy index-cursor iterator over a `List[T]` (borrows via COW handle; zero element copies).
 pub record ListIter[T] {
     data List[T]
-    idx  NonNegative
+    idx  types.NonNegative
 }
 
 pub pure fn list_iter[T](xs List[T]) ListIter[T] {
@@ -76,7 +76,7 @@ impl[T] Iterator for ListIter[T] {
             return None
         }
         let item = self.data[self.idx]
-        let next_idx = clamp_non_neg(self.idx + 1)
+        let next_idx = types.clamp_non_neg(self.idx + 1)
         mutate self {
             self.idx = next_idx
         }
@@ -87,7 +87,7 @@ impl[T] Iterator for ListIter[T] {
 /// Zero-copy byte iterator over a `Bytes` buffer yielding `0..=255` without allocating a `List[Int]`.
 pub record BytesIter {
     data Bytes
-    idx  NonNegative
+    idx  types.NonNegative
 }
 
 pub pure fn bytes_iter(data Bytes) BytesIter {
@@ -102,7 +102,7 @@ impl Iterator for BytesIter {
             return None
         }
         let b = bytes_get(self.data, self.idx) as Int
-        let next_idx = clamp_non_neg(self.idx + 1)
+        let next_idx = types.clamp_non_neg(self.idx + 1)
         mutate self {
             self.idx = next_idx
         }
@@ -117,10 +117,10 @@ impl Iterator for BytesIter {
 /// Yields at most `remaining` items from `inner`.
 pub record TakeIter[I Iterator] {
     inner     I
-    remaining NonNegative
+    remaining types.NonNegative
 }
 
-pub pure fn take_iter[I Iterator](inner I, n NonNegative) TakeIter[I] {
+pub pure fn take_iter[I Iterator](inner I, n types.NonNegative) TakeIter[I] {
     TakeIter { inner = inner, remaining = n }
 }
 
@@ -133,7 +133,7 @@ impl[I Iterator] Iterator for TakeIter[I] {
         }
         match self.inner.next() {
             Some(v) => {
-                let next_rem = clamp_non_neg(self.remaining - 1)
+                let next_rem = types.clamp_non_neg(self.remaining - 1)
                 mutate self {
                     self.remaining = next_rem
                 }
@@ -152,10 +152,10 @@ impl[I Iterator] Iterator for TakeIter[I] {
 /// Skips the first `to_skip` items from `inner`, then yields all subsequent items.
 pub record SkipIter[I Iterator] {
     inner   I
-    to_skip NonNegative
+    to_skip types.NonNegative
 }
 
-pub pure fn skip_iter[I Iterator](inner I, n NonNegative) SkipIter[I] {
+pub pure fn skip_iter[I Iterator](inner I, n types.NonNegative) SkipIter[I] {
     SkipIter { inner = inner, to_skip = n }
 }
 
@@ -166,7 +166,7 @@ impl[I Iterator] Iterator for SkipIter[I] {
         while self.to_skip > 0 {
             match self.inner.next() {
                 Some(_) => {
-                    let next_skip = clamp_non_neg(self.to_skip - 1)
+                    let next_skip = types.clamp_non_neg(self.to_skip - 1)
                     mutate self {
                         self.to_skip = next_skip
                     }
@@ -267,7 +267,7 @@ impl[A Iterator, B Iterator] Iterator for ZipIter[A, B] {
 /// Lazily pairs each item with its 0-based index `(index, item)`.
 pub record EnumerateIter[I Iterator] {
     inner I
-    idx   NonNegative
+    idx   types.NonNegative
 }
 
 pub pure fn enumerate_iter[I Iterator](inner I) EnumerateIter[I] {
@@ -281,7 +281,7 @@ impl[I Iterator] Iterator for EnumerateIter[I] {
         match self.inner.next() {
             Some(v) => {
                 let i = self.idx
-                let next_idx = clamp_non_neg(self.idx + 1)
+                let next_idx = types.clamp_non_neg(self.idx + 1)
                 mutate self {
                     self.idx = next_idx
                 }
@@ -321,7 +321,7 @@ pub pure fn iter_collect[I Iterator](inout it I) List[I.Item] {
 }
 
 /// Counts remaining items in `it` without allocating.
-pub pure fn iter_count[I Iterator](inout it I) NonNegative {
+pub pure fn iter_count[I Iterator](inout it I) types.NonNegative {
     var n = 0
     while true {
         match it.next() {
@@ -329,7 +329,7 @@ pub pure fn iter_count[I Iterator](inout it I) NonNegative {
             None => { break }
         }
     }
-    clamp_non_neg(n)
+    types.clamp_non_neg(n)
 }
 
 /// Short-circuiting existential predicate over `it`.
@@ -378,7 +378,7 @@ pub pure fn iter_find[I Iterator](inout it I, pred fn(I.Item) Bool) Option[I.Ite
 }
 
 /// Advances `it` and returns the 0-based `n`-th item, or `None`.
-pub pure fn iter_nth[I Iterator](inout it I, n NonNegative) Option[I.Item] {
+pub pure fn iter_nth[I Iterator](inout it I, n types.NonNegative) Option[I.Item] {
     var i = 0
     while true {
         match it.next() {

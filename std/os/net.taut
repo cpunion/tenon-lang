@@ -1,7 +1,7 @@
 // Taut Standard Library — Real OS TCP, UDP, DNS & Unix Domain Sockets
 // All OS socket handles implement deterministic RAII `Drop` with idempotent double-close protection.
 
-import "std/core/ops.taut"
+import std.core.ops
 
 pub record TcpStream {
     fd         Int
@@ -61,7 +61,7 @@ impl TcpListener {
     }
 }
 
-impl Drop for TcpListener {
+impl ops.Drop for TcpListener {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
             let _ = net_close(self.fd)
@@ -97,19 +97,19 @@ impl TcpStream {
     }
 }
 
-impl ByteReader for TcpStream {
+impl ops.ByteReader for TcpStream {
     fn read_bytes(self, max_bytes Int) Bytes {
         self.read(max_bytes)
     }
 }
 
-impl ByteWriter for TcpStream {
+impl ops.ByteWriter for TcpStream {
     fn write_bytes(self, data Bytes) Int {
         self.write(data)
     }
 }
 
-impl Drop for TcpStream {
+impl ops.Drop for TcpStream {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
             let _ = net_close(self.fd)
@@ -161,7 +161,7 @@ impl UdpSocket {
     }
 }
 
-impl Drop for UdpSocket {
+impl ops.Drop for UdpSocket {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
             let _ = net_close(self.fd)
@@ -221,7 +221,7 @@ impl UnixListener {
     }
 }
 
-impl Drop for UnixListener {
+impl ops.Drop for UnixListener {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
             let _ = net_close(self.fd)
@@ -249,19 +249,19 @@ impl UnixStream {
     }
 }
 
-impl ByteReader for UnixStream {
+impl ops.ByteReader for UnixStream {
     fn read_bytes(self, max_bytes Int) Bytes {
         self.read(max_bytes)
     }
 }
 
-impl ByteWriter for UnixStream {
+impl ops.ByteWriter for UnixStream {
     fn write_bytes(self, data Bytes) Int {
         self.write(data)
     }
 }
 
-impl Drop for UnixStream {
+impl ops.Drop for UnixStream {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
             let _ = net_close(self.fd)

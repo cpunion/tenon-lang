@@ -8,7 +8,7 @@
 //   - True LRU eviction of unpinned cached blocks under memory pressure
 //   - Iteration-level Continuous Batching request lifecycle (Pending -> Prefill -> Decode -> Finished)
 
-import "std/core/types.taut"
+import std.core.types
 
 pub const KV_BLOCK_SIZE Int = 16
 
