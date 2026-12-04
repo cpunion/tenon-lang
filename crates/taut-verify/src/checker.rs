@@ -85,8 +85,16 @@ fn generic_ty(name: &str, args: Vec<TypeExpr>) -> TypeExpr {
 }
 
 pub fn check_program(program: &Program) -> CheckReport {
+    check_program_with_options(program, false, false)
+}
+
+pub(crate) fn check_program_with_options(
+    program: &Program,
+    force_serial: bool,
+    bypass_fn_cache: bool,
+) -> CheckReport {
     let mut ctx = CheckerCtx::new(program);
-    ctx.check_all(program);
+    ctx.check_all_with_options(program, force_serial, bypass_fn_cache);
 
     // Compile-time ghost field non-interference check (`E0703`):
     // ensures `ghost` record fields cannot influence production branches, loops, non-ghost writes,
@@ -299,7 +307,7 @@ impl FrontendTypeOracle {
         if !ctx.interfaces.contains_key("Eq") {
             if let Ok(prelude) = taut_syntax::parse("interface Eq { fn eq(self, other Self) Bool }") {
                 if let Some(Item::Interface(iface)) = prelude.items.into_iter().next() {
-                    ctx.interfaces.insert("Eq".into(), iface);
+                    Arc::make_mut(&mut ctx.interfaces).insert("Eq".into(), iface);
                 }
             }
         }
@@ -845,38 +853,57 @@ struct VariantInfo {
     payload_tys: Vec<TypeExpr>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ItemCheckDelta {
+    pub fip_verified_fns: BTreeSet<String>,
+    pub arena_verified_fns: BTreeSet<String>,
+    pub checkfree_verified_fns: BTreeSet<String>,
+    pub proved_safe_indices: BTreeSet<usize>,
+    pub proved_no_overflow: BTreeSet<usize>,
+    pub proved_nonzero_divs: BTreeSet<usize>,
+    pub infallible_casts: BTreeSet<usize>,
+    pub refine_cast_types: BTreeMap<usize, TypeExpr>,
+    pub non_escaping_vars: BTreeMap<String, BTreeSet<String>>,
+    pub stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
+    pub gpu_graphs: Vec<crate::gpu_graph::GpuGraphPlan>,
+    pub bf16_shader_items: BTreeSet<String>,
+    pub fn_summaries: BTreeMap<String, MirFnSummary>,
+    pub proofs: Vec<ProofRecord>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
 struct CheckerCtx {
     type_aliases: Arc<BTreeMap<String, TypeAliasDecl>>,
-    records: BTreeMap<String, RecordDecl>,
-    enums: BTreeMap<String, EnumDecl>,
-    enum_variants: BTreeMap<String, VariantInfo>,
-    bitfields: BTreeMap<String, BitfieldDecl>,
-    unions: BTreeMap<String, UnionDecl>,
-    extern_fns: BTreeMap<String, ExternFnDecl>,
-    consts: BTreeMap<String, (ConstDecl, Option<i64>, Option<f64>)>,
-    layout: LayoutEngine,
-    interfaces: BTreeMap<String, InterfaceDecl>,
-    inherent_methods: BTreeMap<(String, String), Vec<FnDecl>>,
-    interface_impls: BTreeMap<(String, String), ImplDecl>,
-    impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>>,
+    records: Arc<BTreeMap<String, RecordDecl>>,
+    enums: Arc<BTreeMap<String, EnumDecl>>,
+    enum_variants: Arc<BTreeMap<String, VariantInfo>>,
+    bitfields: Arc<BTreeMap<String, BitfieldDecl>>,
+    unions: Arc<BTreeMap<String, UnionDecl>>,
+    extern_fns: Arc<BTreeMap<String, ExternFnDecl>>,
+    consts: Arc<BTreeMap<String, (ConstDecl, Option<i64>, Option<f64>)>>,
+    layout: Arc<LayoutEngine>,
+    interfaces: Arc<BTreeMap<String, InterfaceDecl>>,
+    inherent_methods: Arc<BTreeMap<(String, String), Vec<FnDecl>>>,
+    interface_impls: Arc<BTreeMap<(String, String), ImplDecl>>,
+    impl_methods: Arc<BTreeMap<(String, String), Vec<(String, FnDecl)>>>,
     /// Associated type bindings: `(TypeName, assoc_name) -> (impl_type_params, raw_assoc_ty)`
-    type_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)>,
+    type_assoc_types: Arc<BTreeMap<(String, String), (Vec<String>, TypeExpr)>>,
     pure_fns: Arc<BTreeMap<String, FnDecl>>,
     pure_fn_overloads: Arc<BTreeMap<String, Vec<FnDecl>>>,
     smt_pure_fns: Arc<BTreeMap<String, FnDecl>>,
     smt_pure_overloads: Arc<BTreeMap<String, Vec<String>>>,
     smt_float_fns: Arc<BTreeMap<String, crate::smt::SmtSort>>,
     smt_fn_param_sorts: Arc<BTreeMap<String, Vec<crate::smt::SmtSort>>>,
-    no_heap_fns: BTreeSet<String>,
-    fip_fns: BTreeSet<String>,
+    no_heap_fns: Arc<BTreeSet<String>>,
+    fip_fns: Arc<BTreeSet<String>>,
     fip_verified_fns: BTreeSet<String>,
     arena_verified_fns: BTreeSet<String>,
     checkfree_verified_fns: BTreeSet<String>,
-    linear_records: BTreeSet<String>,
-    must_use_types: BTreeMap<String, Option<String>>,
-    all_fns: BTreeMap<String, FnDecl>,
-    fn_overloads: BTreeMap<String, Vec<FnDecl>>,
-    async_fns: BTreeSet<String>,
+    linear_records: Arc<BTreeSet<String>>,
+    must_use_types: Arc<BTreeMap<String, Option<String>>>,
+    all_fns: Arc<BTreeMap<String, FnDecl>>,
+    fn_overloads: Arc<BTreeMap<String, Vec<FnDecl>>>,
+    async_fns: Arc<BTreeSet<String>>,
     cur_type_params: BTreeSet<String>,
     cur_type_param_bounds: BTreeMap<String, Vec<String>>,
     in_unsafe: bool,
@@ -892,9 +919,9 @@ struct CheckerCtx {
     cur_outer_mutable_vars: BTreeSet<String>,
     cur_closure_mutated_vars: BTreeSet<String>,
     cur_file_id: u32,
-    file_packages: Vec<u32>,
-    test_file_ids: BTreeSet<u32>,
-    file_visibility: Vec<FileVisibility>,
+    file_packages: Arc<Vec<u32>>,
+    test_file_ids: Arc<BTreeSet<u32>>,
+    file_visibility: Arc<Vec<FileVisibility>>,
     proved_safe_indices: BTreeSet<usize>,
     proved_no_overflow: BTreeSet<usize>,
     proved_nonzero_divs: BTreeSet<usize>,
@@ -1525,35 +1552,35 @@ impl CheckerCtx {
 
         Self {
             type_aliases: type_aliases_arc,
-            records,
-            enums,
-            enum_variants,
-            bitfields,
-            unions,
-            extern_fns,
-            consts,
-            layout,
-            interfaces,
-            inherent_methods,
-            interface_impls,
-            impl_methods,
-            type_assoc_types,
+            records: Arc::new(records),
+            enums: Arc::new(enums),
+            enum_variants: Arc::new(enum_variants),
+            bitfields: Arc::new(bitfields),
+            unions: Arc::new(unions),
+            extern_fns: Arc::new(extern_fns),
+            consts: Arc::new(consts),
+            layout: Arc::new(layout),
+            interfaces: Arc::new(interfaces),
+            inherent_methods: Arc::new(inherent_methods),
+            interface_impls: Arc::new(interface_impls),
+            impl_methods: Arc::new(impl_methods),
+            type_assoc_types: Arc::new(type_assoc_types),
             pure_fns: Arc::new(pure_fns),
             pure_fn_overloads: Arc::new(pure_fn_overloads),
             smt_pure_fns: Arc::new(smt_pure_fns),
             smt_pure_overloads: Arc::new(smt_pure_overloads),
             smt_float_fns: Arc::new(known_float_fns),
             smt_fn_param_sorts: Arc::new(known_fn_param_sorts),
-            no_heap_fns,
-            fip_fns,
+            no_heap_fns: Arc::new(no_heap_fns),
+            fip_fns: Arc::new(fip_fns),
             fip_verified_fns: BTreeSet::new(),
             arena_verified_fns: BTreeSet::new(),
             checkfree_verified_fns: BTreeSet::new(),
-            linear_records,
-            must_use_types,
-            all_fns,
-            fn_overloads,
-            async_fns,
+            linear_records: Arc::new(linear_records),
+            must_use_types: Arc::new(must_use_types),
+            all_fns: Arc::new(all_fns),
+            fn_overloads: Arc::new(fn_overloads),
+            async_fns: Arc::new(async_fns),
             cur_type_params: BTreeSet::new(),
             cur_type_param_bounds: BTreeMap::new(),
             in_unsafe: false,
@@ -1569,9 +1596,9 @@ impl CheckerCtx {
             cur_outer_mutable_vars: BTreeSet::new(),
             cur_closure_mutated_vars: BTreeSet::new(),
             cur_file_id: 0,
-            file_packages: program.file_packages.clone(),
-            test_file_ids: program.test_file_ids.iter().copied().collect(),
-            file_visibility: program.file_visibility.clone(),
+            file_packages: Arc::new(program.file_packages.clone()),
+            test_file_ids: Arc::new(program.test_file_ids.iter().copied().collect()),
+            file_visibility: Arc::new(program.file_visibility.clone()),
             proved_safe_indices: BTreeSet::new(),
             proved_no_overflow: BTreeSet::new(),
             proved_nonzero_divs: BTreeSet::new(),
@@ -1585,6 +1612,110 @@ impl CheckerCtx {
             proofs: Vec::new(),
             diagnostics: init_diagnostics,
         }
+    }
+
+    /// O(1) worker fork sharing all read-only program tables via `Arc::clone` with fresh output accumulators.
+    fn fork_worker(&self) -> Self {
+        Self {
+            type_aliases: Arc::clone(&self.type_aliases),
+            records: Arc::clone(&self.records),
+            enums: Arc::clone(&self.enums),
+            enum_variants: Arc::clone(&self.enum_variants),
+            bitfields: Arc::clone(&self.bitfields),
+            unions: Arc::clone(&self.unions),
+            extern_fns: Arc::clone(&self.extern_fns),
+            consts: Arc::clone(&self.consts),
+            layout: Arc::clone(&self.layout),
+            interfaces: Arc::clone(&self.interfaces),
+            inherent_methods: Arc::clone(&self.inherent_methods),
+            interface_impls: Arc::clone(&self.interface_impls),
+            impl_methods: Arc::clone(&self.impl_methods),
+            type_assoc_types: Arc::clone(&self.type_assoc_types),
+            pure_fns: Arc::clone(&self.pure_fns),
+            pure_fn_overloads: Arc::clone(&self.pure_fn_overloads),
+            smt_pure_fns: Arc::clone(&self.smt_pure_fns),
+            smt_pure_overloads: Arc::clone(&self.smt_pure_overloads),
+            smt_float_fns: Arc::clone(&self.smt_float_fns),
+            smt_fn_param_sorts: Arc::clone(&self.smt_fn_param_sorts),
+            no_heap_fns: Arc::clone(&self.no_heap_fns),
+            fip_fns: Arc::clone(&self.fip_fns),
+            fip_verified_fns: BTreeSet::new(),
+            arena_verified_fns: BTreeSet::new(),
+            checkfree_verified_fns: BTreeSet::new(),
+            linear_records: Arc::clone(&self.linear_records),
+            must_use_types: Arc::clone(&self.must_use_types),
+            all_fns: Arc::clone(&self.all_fns),
+            fn_overloads: Arc::clone(&self.fn_overloads),
+            async_fns: Arc::clone(&self.async_fns),
+            cur_type_params: BTreeSet::new(),
+            cur_type_param_bounds: BTreeMap::new(),
+            in_unsafe: false,
+            in_ghost: false,
+            in_critical_section: None,
+            ssa_counter: 0,
+            cur_float_sorts: BTreeMap::new(),
+            cur_bool_vars: BTreeSet::new(),
+            cur_shadowed_consts: BTreeSet::new(),
+            cur_used_idents: BTreeSet::new(),
+            cur_call_ret_syms: BTreeMap::new(),
+            cur_resolved_calls: BTreeMap::new(),
+            cur_outer_mutable_vars: BTreeSet::new(),
+            cur_closure_mutated_vars: BTreeSet::new(),
+            cur_file_id: 0,
+            file_packages: Arc::clone(&self.file_packages),
+            test_file_ids: Arc::clone(&self.test_file_ids),
+            file_visibility: Arc::clone(&self.file_visibility),
+            proved_safe_indices: BTreeSet::new(),
+            proved_no_overflow: BTreeSet::new(),
+            proved_nonzero_divs: BTreeSet::new(),
+            infallible_casts: BTreeSet::new(),
+            refine_cast_types: BTreeMap::new(),
+            non_escaping_vars: BTreeMap::new(),
+            stack_promotable_vars: BTreeMap::new(),
+            gpu_graphs: Vec::new(),
+            bf16_shader_items: BTreeSet::new(),
+            fn_summaries: BTreeMap::new(),
+            proofs: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn take_delta(&mut self) -> ItemCheckDelta {
+        ItemCheckDelta {
+            fip_verified_fns: std::mem::take(&mut self.fip_verified_fns),
+            arena_verified_fns: std::mem::take(&mut self.arena_verified_fns),
+            checkfree_verified_fns: std::mem::take(&mut self.checkfree_verified_fns),
+            proved_safe_indices: std::mem::take(&mut self.proved_safe_indices),
+            proved_no_overflow: std::mem::take(&mut self.proved_no_overflow),
+            proved_nonzero_divs: std::mem::take(&mut self.proved_nonzero_divs),
+            infallible_casts: std::mem::take(&mut self.infallible_casts),
+            refine_cast_types: std::mem::take(&mut self.refine_cast_types),
+            non_escaping_vars: std::mem::take(&mut self.non_escaping_vars),
+            stack_promotable_vars: std::mem::take(&mut self.stack_promotable_vars),
+            gpu_graphs: std::mem::take(&mut self.gpu_graphs),
+            bf16_shader_items: std::mem::take(&mut self.bf16_shader_items),
+            fn_summaries: std::mem::take(&mut self.fn_summaries),
+            proofs: std::mem::take(&mut self.proofs),
+            diagnostics: std::mem::take(&mut self.diagnostics),
+        }
+    }
+
+    fn apply_delta(&mut self, d: ItemCheckDelta) {
+        self.fip_verified_fns.extend(d.fip_verified_fns);
+        self.arena_verified_fns.extend(d.arena_verified_fns);
+        self.checkfree_verified_fns.extend(d.checkfree_verified_fns);
+        self.proved_safe_indices.extend(d.proved_safe_indices);
+        self.proved_no_overflow.extend(d.proved_no_overflow);
+        self.proved_nonzero_divs.extend(d.proved_nonzero_divs);
+        self.infallible_casts.extend(d.infallible_casts);
+        self.refine_cast_types.extend(d.refine_cast_types);
+        self.non_escaping_vars.extend(d.non_escaping_vars);
+        self.stack_promotable_vars.extend(d.stack_promotable_vars);
+        self.gpu_graphs.extend(d.gpu_graphs);
+        self.bf16_shader_items.extend(d.bf16_shader_items);
+        self.fn_summaries.extend(d.fn_summaries);
+        self.proofs.extend(d.proofs);
+        self.diagnostics.extend(d.diagnostics);
     }
 
     fn same_package(&self, file_a: u32, file_b: u32) -> bool {
@@ -1801,7 +1932,25 @@ impl CheckerCtx {
         }
     }
 
+    fn may_infer_pure_int_ensures(&self, f: &FnDecl) -> bool {
+        f.is_pure
+            && f.ensures.is_empty()
+            && f.type_params.is_empty()
+            && f.ret_ty
+                .as_ref()
+                .is_some_and(|rt| self.is_int_type_name(&rt.display_name()))
+    }
+
     fn check_all(&mut self, program: &Program) {
+        self.check_all_with_options(program, false, false);
+    }
+
+    fn check_all_with_options(
+        &mut self,
+        program: &Program,
+        force_serial: bool,
+        bypass_fn_cache: bool,
+    ) {
         let mut attr_decls: BTreeMap<String, AttrDecl> = BTreeMap::new();
         for item in &program.items {
             if let Item::AttrDecl(a) = item {
@@ -1909,9 +2058,170 @@ impl CheckerCtx {
                 }
                 Item::Bitfield(bf) => self.check_bitfield_decl(bf),
                 Item::Const(c) => self.check_const_decl(c),
-                Item::Fn(f) => self.check_fn(f),
-                Item::Impl(imp) => self.check_impl(imp),
+                // Phase 1: non-generic integer-returning `pure fn`s without explicit `ensures`
+                // run sequentially so their interprocedurally inferred return intervals populate
+                // `all_fns`/`pure_fns` before Phase-2 callers inspect them.
+                Item::Fn(f) if self.may_infer_pure_int_ensures(f) => {
+                    self.check_fn(f);
+                }
                 _ => {}
+            }
+        }
+
+        // Phase 2: all remaining `Item::Fn` (including non-int/generic/ensures-annotated `pure fn`s)
+        // and `Item::Impl` items are 100% read-only on shared symbol tables -> run through
+        // per-function early-cutoff cache + multi-core parallel workers!
+        let mut phase2_items: Vec<&Item> = Vec::new();
+        for item in &program.items {
+            match item {
+                Item::Fn(f) if !self.may_infer_pure_int_ensures(f) => {
+                    phase2_items.push(item);
+                }
+                Item::Impl(_) => phase2_items.push(item),
+                _ => {}
+            }
+        }
+        if phase2_items.is_empty() {
+            return;
+        }
+
+        let recording = crate::smt::is_proof_recording();
+        let use_fn_cache = !recording && !bypass_fn_cache && !crate::db::fn_mem_cache_disabled();
+        let env_hash = if use_fn_cache {
+            Some(crate::db::compute_fn_env_hash(program, &self.all_fns))
+        } else {
+            None
+        };
+
+        let mut results: Vec<Option<(Option<String>, ItemCheckDelta)>> =
+            (0..phase2_items.len()).map(|_| None).collect();
+        let mut misses: Vec<(usize, Option<String>, &Item)> = Vec::new();
+
+        for (idx, item) in phase2_items.iter().enumerate() {
+            if let Some(ref eh) = env_hash {
+                let key = crate::db::compute_fn_item_key(eh, item, program);
+                if let Some(hit) = crate::db::load_fn_delta_cached(&key) {
+                    results[idx] = Some((None, hit));
+                    continue;
+                }
+                misses.push((idx, Some(key), *item));
+            } else {
+                misses.push((idx, None, *item));
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        let _ = force_serial;
+        #[cfg(not(target_arch = "wasm32"))]
+        let allow_parallel = !recording
+            && !force_serial
+            && std::env::var_os("TAUT_SERIAL_VERIFY").is_none()
+            && misses.len() >= 4;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if allow_parallel {
+            // Longest-Processing-Time-first (LPT) scheduling: sort by AST span size descending so
+            // heavy verification items start immediately on t=0 (zero straggler tail latency!).
+            // Merge order remains 100% deterministic because results are placed at `orig_idx`.
+            misses.sort_by(|(_, _, a), (_, _, b)| {
+                let sz = |it: &Item| match it {
+                    Item::Fn(f) => f.span.end.saturating_sub(f.span.start),
+                    Item::Impl(imp) => imp.span.end.saturating_sub(imp.span.start),
+                    _ => 0,
+                };
+                sz(b).cmp(&sz(a))
+            });
+            let trace_timing = std::env::var_os("TAUT_TRACE_TIMING").is_some();
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(misses.len());
+            if n_threads > 1 {
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let out_slots: Vec<std::sync::Mutex<Option<(Option<String>, ItemCheckDelta)>>> =
+                    (0..misses.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                let misses_ref = &misses;
+                let out_ref = &out_slots;
+                let base_ctx: &CheckerCtx = &*self;
+                std::thread::scope(|s| {
+                    for _ in 0..n_threads {
+                        let next_ref = &next_idx;
+                        s.spawn(move || {
+                            let mut worker = base_ctx.fork_worker();
+                            loop {
+                                let mi = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if mi >= misses_ref.len() {
+                                    break;
+                                }
+                                let (_, ref key_opt, item) = misses_ref[mi];
+                                let t0 = if trace_timing { Some(std::time::Instant::now()) } else { None };
+                                match item {
+                                    Item::Fn(f) => worker.check_fn(f),
+                                    Item::Impl(imp) => worker.check_impl(imp),
+                                    _ => {}
+                                }
+                                if let Some(start) = t0 {
+                                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                                    if ms >= 100.0 {
+                                        let label = match item {
+                                            Item::Fn(f) => f.name.clone(),
+                                            Item::Impl(imp) => format!("impl {}", imp.target_ty.display_name()),
+                                            _ => "item".into(),
+                                        };
+                                        eprintln!("[taut-timing] {:<40} {:8.1}ms", label, ms);
+                                    }
+                                }
+                                let delta = worker.take_delta();
+                                *out_ref[mi].lock().unwrap() = Some((key_opt.clone(), delta));
+                            }
+                        });
+                    }
+                });
+                for (mi, (orig_idx, _, _)) in misses.iter().enumerate() {
+                    if let Some((key_opt, delta)) = out_slots[mi].lock().unwrap().take() {
+                        if let Some(ref k) = key_opt {
+                            crate::db::store_fn_delta_cached(k, &delta);
+                        }
+                        results[*orig_idx] = Some((None, delta));
+                    }
+                }
+                for slot in results {
+                    if let Some((_, delta)) = slot {
+                        self.apply_delta(delta);
+                    }
+                }
+                return;
+            }
+        }
+
+        // Sequential fallback (small miss counts, WASM, `--emit-proofs`, or `TAUT_SERIAL_VERIFY=1`)
+        if use_fn_cache {
+            let mut worker = self.fork_worker();
+            for (orig_idx, key_opt, item) in misses {
+                match item {
+                    Item::Fn(f) => worker.check_fn(f),
+                    Item::Impl(imp) => worker.check_impl(imp),
+                    _ => {}
+                }
+                let delta = worker.take_delta();
+                if let Some(ref k) = key_opt {
+                    crate::db::store_fn_delta_cached(k, &delta);
+                }
+                results[orig_idx] = Some((None, delta));
+            }
+            for slot in results {
+                if let Some((_, delta)) = slot {
+                    self.apply_delta(delta);
+                }
+            }
+        } else {
+            for (_, _, item) in misses {
+                match item {
+                    Item::Fn(f) => self.check_fn(f),
+                    Item::Impl(imp) => self.check_impl(imp),
+                    _ => {}
+                }
             }
         }
     }
@@ -1982,7 +2292,7 @@ impl CheckerCtx {
         }
         if !bad {
             let mut eng = LayoutEngine::default();
-            for (k, r) in &self.records {
+            for (k, r) in self.records.iter() {
                 eng.records.insert(k.clone(), r.clone());
             }
             for (k, ta) in self.type_aliases.iter() {
@@ -5682,9 +5992,9 @@ impl CheckerCtx {
             }
             // I4: Interprocedural Pure Return Summary Inference — automatically infer `[lo, hi]`
             // return bounds for pure integer functions without explicit `ensures` so callers benefit!
-            if f.is_pure && !saw_return && f.ensures.is_empty() && f.type_params.is_empty() {
-                if let Some(rt) = &f.ret_ty {
-                    if self.is_int_type_name(&rt.display_name()) {
+            if !saw_return && self.may_infer_pure_int_ensures(f) {
+                {
+                    {
                         let abs = eval_abs_int_branch_sensitive(&env, ret_expr);
                         let has_lo = abs.interval.min > (i64::MIN as i128) / 2
                             && abs.interval.min <= i64::MAX as i128;
@@ -5722,12 +6032,12 @@ impl CheckerCtx {
                                     span: f.span,
                                 });
                             }
-                            if let Some(af) = self.all_fns.get_mut(&f.name) {
+                            if let Some(af) = Arc::make_mut(&mut self.all_fns).get_mut(&f.name) {
                                 if af.span == f.span {
                                     af.ensures.extend(inferred_ens.clone());
                                 }
                             }
-                            if let Some(ov) = self.fn_overloads.get_mut(&f.name) {
+                            if let Some(ov) = Arc::make_mut(&mut self.fn_overloads).get_mut(&f.name) {
                                 for cand in ov.iter_mut() {
                                     if cand.span == f.span {
                                         cand.ensures.extend(inferred_ens.clone());
@@ -16215,14 +16525,14 @@ impl CheckerCtx {
                             // inspect ALL methods named `field` across inherent methods, impl methods,
                             // and interfaces for BOTH `inout self` AND explicit `inout` arguments!
                             let mut candidates: Vec<&[_]> = Vec::new();
-                            for ((_, mn), fds) in &self.inherent_methods {
+                            for ((_, mn), fds) in self.inherent_methods.iter() {
                                 if mn == field {
                                     for fd in fds {
                                         candidates.push(&fd.params);
                                     }
                                 }
                             }
-                            for ((_, mn), fds) in &self.impl_methods {
+                            for ((_, mn), fds) in self.impl_methods.iter() {
                                 if mn == field {
                                     for (_, fd) in fds {
                                         candidates.push(&fd.params);

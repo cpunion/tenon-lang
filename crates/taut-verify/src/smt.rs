@@ -36,6 +36,11 @@ pub fn begin_proof_recording() {
     PROOF_RECORDER.with(|r| *r.borrow_mut() = Some(Vec::new()));
 }
 
+/// Returns `true` if proof certificate recording is currently active on this thread.
+pub fn is_proof_recording() -> bool {
+    PROOF_RECORDER.with(|r| r.borrow().is_some())
+}
+
 /// Stops recording on the current thread and returns all captured standalone SMT-LIB2 proof certificates.
 pub fn end_proof_recording() -> Vec<ExportedProofCert> {
     PROOF_RECORDER.with(|r| r.borrow_mut().take().unwrap_or_default())
@@ -501,6 +506,7 @@ pub fn solve_batch_parallel(queries: &[SmtQuery]) -> Vec<SmtOutcome> {
     }
 }
 
+#[derive(Clone)]
 pub struct SmtQuery {
     pub pure_fns: Arc<BTreeMap<String, FnDecl>>,
     pub pure_fn_overloads: Arc<BTreeMap<String, Vec<String>>>,
@@ -1560,7 +1566,9 @@ impl SmtQuery {
     pub fn render_smtlib(&self) -> Result<String, String> {
         let mut out = String::new();
         out.push_str("(set-logic ALL)\n");
-        let eff_rlimit = if self.uses_ieee_fp() {
+        let goal_uses_fp = self.uses_ieee_fp()
+            && Self::smt_expr_uses_fp(&self.goal, &self.collect_fp_symbols());
+        let eff_rlimit = if goal_uses_fp {
             self.rlimit.max(5_000_000)
         } else {
             self.rlimit
@@ -1674,9 +1682,210 @@ impl SmtQuery {
         Ok(out)
     }
 
-    /// Execute Z3 with Canonical SHA-256 VC caching (memory + `.taut-cache/vc_cache_v1.json`)
-    /// and strict Fail-Closed semantics.
+    fn is_coi_symbol(tok: &str) -> bool {
+        if tok.is_empty()
+            || tok
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+        {
+            return false;
+        }
+        !matches!(
+            tok,
+            "and"
+                | "or"
+                | "not"
+                | "xor"
+                | "=>"
+                | "="
+                | "<"
+                | "<="
+                | ">"
+                | ">="
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "div"
+                | "mod"
+                | "abs"
+                | "ite"
+                | "let"
+                | "forall"
+                | "exists"
+                | "true"
+                | "false"
+                | "Int"
+                | "Bool"
+                | "Real"
+                | "Array"
+                | "Float64"
+                | "Float32"
+                | "RoundingMode"
+                | "RNE"
+                | "RNA"
+                | "RTP"
+                | "RTN"
+                | "RTZ"
+                | "select"
+                | "store"
+                | "const"
+                | "as"
+                | "_"
+                | "to_real"
+                | "to_int"
+                | "to_fp"
+                | "fp"
+                | "fp.add"
+                | "fp.sub"
+                | "fp.mul"
+                | "fp.div"
+                | "fp.neg"
+                | "fp.abs"
+                | "fp.sqrt"
+                | "fp.lt"
+                | "fp.leq"
+                | "fp.gt"
+                | "fp.geq"
+                | "fp.eq"
+                | "fp.isNaN"
+                | "fp.isInfinite"
+                | "fp.isNormal"
+                | "fp.isSubnormal"
+                | "fp.isZero"
+                | "fp.isPositive"
+                | "fp.isNegative"
+                | "distinct"
+                | "TautSome"
+                | "TautNone"
+                | "TautOk"
+                | "TautErr"
+                | "taut_some_val"
+                | "taut_ok_val"
+                | "taut_err_val"
+        )
+    }
+
+    fn collect_fp_symbols(&self) -> BTreeSet<String> {
+        let mut fp_syms = BTreeSet::new();
+        for (name, sort) in &self.vars {
+            if sort.is_fp() {
+                fp_syms.insert(smt_ident(name));
+            }
+        }
+        for (name, sort) in self.float_fn_sorts().iter() {
+            if sort.is_fp() {
+                fp_syms.insert(smt_ident(name));
+            }
+        }
+        fp_syms
+    }
+
+    fn smt_expr_uses_fp(s: &str, fp_syms: &BTreeSet<String>) -> bool {
+        if s.contains("(fp ") || s.contains("fp.") || s.contains("to_fp") || s.contains("abs_f") {
+            return true;
+        }
+        if fp_syms.is_empty() {
+            return false;
+        }
+        let mut toks = BTreeSet::new();
+        collect_smt_tokens(s, &mut toks);
+        toks.iter().any(|t| fp_syms.contains(t))
+    }
+
+    /// Computes the transitive Cone-of-Influence (COI) subset of `self.premises` reachable from
+    /// `self.goal` via shared SMT symbols. When `drop_fp` is true, IEEE-754 floating-point
+    /// premises are excluded so pure-integer/boolean goals discharge in `QF_LIA`/`QF_NIA` instead
+    /// of `(set-logic ALL)` with FP bit-blasting.
+    ///
+    /// Soundness: every returned premise is an exact member of `self.premises` (`Γ' ⊆ Γ`), so by
+    /// monotonicity of classical logic `UNSAT(Γ' ∧ ¬φ) ⟹ UNSAT(Γ ∧ ¬φ)`. If the sliced query
+    /// does not return `Proved`, `solve()` falls back to the full `self.premises`.
+    fn cone_of_influence_premises(
+        &self,
+        drop_fp: bool,
+        fp_syms: &BTreeSet<String>,
+    ) -> Vec<String> {
+        let mut relevant = BTreeSet::new();
+        let mut goal_toks = BTreeSet::new();
+        collect_smt_tokens(&self.goal, &mut goal_toks);
+        for t in goal_toks {
+            if Self::is_coi_symbol(&t) {
+                relevant.insert(t);
+            }
+        }
+        if relevant.is_empty() {
+            return Vec::new();
+        }
+        let mut cand_toks: Vec<Option<Vec<String>>> = Vec::with_capacity(self.premises.len());
+        for p in &self.premises {
+            if drop_fp && Self::smt_expr_uses_fp(p, fp_syms) {
+                cand_toks.push(None);
+                continue;
+            }
+            let mut toks = BTreeSet::new();
+            collect_smt_tokens(p, &mut toks);
+            let syms: Vec<String> = toks.into_iter().filter(|t| Self::is_coi_symbol(t)).collect();
+            cand_toks.push(Some(syms));
+        }
+        let mut included = vec![false; self.premises.len()];
+        loop {
+            let mut changed = false;
+            for (i, syms_opt) in cand_toks.iter().enumerate() {
+                if included[i] {
+                    continue;
+                }
+                let Some(syms) = syms_opt else { continue };
+                if syms.iter().any(|t| relevant.contains(t)) {
+                    included[i] = true;
+                    for t in syms {
+                        relevant.insert(t.clone());
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.premises
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| if included[i] { Some(p.clone()) } else { None })
+            .collect()
+    }
+
+    /// Execute Z3 with Sound Monotonicity Cone-of-Influence fast path, Canonical SHA-256 VC
+    /// caching (memory + `.taut-cache/vc_cache_v1.json`), and strict Fail-Closed semantics.
     pub fn solve(&self) -> SmtOutcome {
+        // Sound Monotonicity COI + Non-FP Fast Path:
+        // If `Γ' ⊆ Γ` already proves `φ` (`UNSAT(Γ' ∧ ¬φ)`), then `Γ ⊢ φ` holds mathematically!
+        // Prevents unrelated IEEE-754 float premises or distant loop assertions from forcing
+        // `(set-logic ALL)` + `rlimit 5_000_000` FP bit-blasting on pure integer VCs.
+        if self.premises.len() > 2 {
+            let uses_fp = self.uses_ieee_fp();
+            let fp_syms = if uses_fp {
+                self.collect_fp_symbols()
+            } else {
+                BTreeSet::new()
+            };
+            let goal_uses_fp = uses_fp && Self::smt_expr_uses_fp(&self.goal, &fp_syms);
+            let drop_fp = uses_fp && !goal_uses_fp;
+            if drop_fp || self.premises.len() >= 8 {
+                let coi = self.cone_of_influence_premises(drop_fp, &fp_syms);
+                if coi.len() < self.premises.len() {
+                    let mut fast_q = self.clone();
+                    fast_q.premises = coi;
+                    if fast_q.solve_rendered() == SmtOutcome::Proved {
+                        return SmtOutcome::Proved;
+                    }
+                }
+            }
+        }
+        self.solve_rendered()
+    }
+
+    fn solve_rendered(&self) -> SmtOutcome {
         let script = match self.render_smtlib() {
             Ok(s) => s,
             Err(e) => return SmtOutcome::Unknown(format!("SMT encoding unsupported: {}", e)),
@@ -5230,5 +5439,48 @@ fn encode_ieee_enveloped_expr(
             Ok(res_v)
         }
         _ => Err("unsupported expr in IEEE rounding envelope".into()),
+    }
+}
+
+#[cfg(test)]
+mod coi_tests {
+    use super::*;
+
+    #[test]
+    fn coi_fast_path_drops_unrelated_fp_premises_soundly_and_preserves_counterexamples() {
+        let mut q = SmtQuery::new(BTreeMap::new());
+        q.declare_int("i");
+        q.declare_int("n");
+        q.declare_f64("x");
+        q.premises.push("(>= n 1)".into());
+        q.premises.push("(>= i 0)".into());
+        q.premises.push("(< i n)".into());
+        q.premises.push(
+            "(fp.gt (fp.abs x) ((_ to_fp 11 53) RNE 0.0001))".into(),
+        );
+        q.goal = "(and (>= i 0) (< i n))".into();
+        assert_eq!(q.solve(), SmtOutcome::Proved);
+
+        // Invalid goal MUST still return Counterexample (zero unsoundness!)
+        q.goal = "(> i 0)".into();
+        assert!(
+            matches!(q.solve(), SmtOutcome::Counterexample(_)),
+            "COI fast path must never falsely prove an invalid goal"
+        );
+    }
+
+    #[test]
+    fn coi_fast_path_falls_back_when_fp_premise_contradicts_branch() {
+        let mut q = SmtQuery::new(BTreeMap::new());
+        q.declare_int("i");
+        q.declare_f64("x");
+        q.premises.push("(>= i 0)".into());
+        q.premises
+            .push("(fp.gt x ((_ to_fp 11 53) RNE 1.0))".into());
+        q.premises
+            .push("(fp.lt x ((_ to_fp 11 53) RNE 0.0))".into());
+        // Contradictory FP premises imply any integer goal via Stage-2 fallback!
+        q.goal = "(< i 0)".into();
+        assert_eq!(q.solve(), SmtOutcome::Proved);
     }
 }
