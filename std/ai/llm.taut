@@ -69,6 +69,7 @@ pub record LLM {
     b_q         Int
     b_k         Int
     b_v         Int
+    b_qkv       Int
     b_attn      Int
     b_gate      Int
     b_up        Int
@@ -81,14 +82,21 @@ pub record LLM {
     b_pids      Int
     b_split     Int
     b_act_f16   Int
+    b_rope_inv  Int
     max_ctx     Int
 }
 
 fn empty_pipelines() hal.LlmPipelines {
     hal.LlmPipelines {
-        lib = 0, embed_q8_0 = 0, embed_q4_0 = 0, embed_q6_k = 0, embed_q8_0_batch = 0,
+        lib = 0, embed_q8_0 = 0, embed_q4_0 = 0, embed_q6_k = 0,
+        embed_q8_0_batch = 0, embed_q4_0_batch = 0, embed_q6_k_batch = 0,
         rmsnorm = 0, rmsnorm_f16 = 0, q8_0_gemv = 0, q4_0_gemv = 0, q4_1_gemv = 0, q6_k_gemv = 0,
-        gemv_f32 = 0, q8_0_gemm_mma = 0, splitk_reduce = 0, rope_kv = 0, rope_kv_batch = 0,
+        q4_0_gemv_qkv = 0, q8_0_gemv_qkv = 0, q4_0_gate_up_swiglu = 0, q8_0_gate_up_swiglu = 0,
+        gemv_f32 = 0, q8_0_gemm_mma = 0, q8_0_gemm_batch_mma = 0,
+        q4_0_gemm_batch_mma = 0, q4_1_gemm_batch_mma = 0,
+        q4_0_gemm_small_b = 0, q4_1_gemm_small_b = 0, q8_0_gemm_small_b = 0,
+        precompute_rope_inv = 0, rope_gqa_decode = 0, splitk_reduce = 0,
+        rope_kv = 0, rope_kv_batch = 0,
         gqa_attn = 0, gqa_prefill_attn = 0, paged_kv_scatter = 0, paged_gqa_decode = 0,
         swiglu_mul = 0, swiglu_mul_f16 = 0, add_vec = 0, argmax_s1 = 0, argmax_s2 = 0,
         moe_topk_router = 0, moe_expert_accum = 0,
@@ -111,9 +119,9 @@ fn failed_llm(msg Text) LLM {
     LLM {
         ready = false, err_msg = msg, mmap_buf = 0, pipes = empty_pipelines(), meta = empty_meta(),
         embd_off = 0, embd_ty = 0, lm_off = 0, lm_ty = 0, all_q8_0 = false, out_norm = 0,
-        rope_freqs = -1, layers = [], b_x = 0, b_xn = 0, b_q = 0, b_k = 0, b_v = 0, b_attn = 0,
+        rope_freqs = -1, layers = [], b_x = 0, b_xn = 0, b_q = 0, b_k = 0, b_v = 0, b_qkv = 0, b_attn = 0,
         b_gate = 0, b_up = 0, b_logits = 0, b_pv = 0, b_pi = 0, b_tok = 0, b_kcache = 0,
-        b_vcache = 0, b_pids = 0, b_split = 0, b_act_f16 = 0, max_ctx = 0,
+        b_vcache = 0, b_pids = 0, b_split = 0, b_act_f16 = 0, b_rope_inv = 0, max_ctx = 0,
     }
 }
 
@@ -164,7 +172,7 @@ fn encode_quant_gemv(
                 p.q6_k_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                hal.ai_ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
+                hal.ai_ceil_div(n_rows, 4), 1, 1, 64, 1, 1,
             )
         }
     } else {
@@ -173,16 +181,17 @@ fn encode_quant_gemv(
                 p.q8_0_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                hal.ai_ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
+                hal.ai_ceil_div(n_rows, 8), 1, 1, 64, 1, 1,
             )
         }
     }
 }
 
-fn encode_q8_mma_sk(
+fn encode_quant_mma_sk(
     p hal.LlmPipelines,
     wbuf Int,
     w_off Int,
+    w_ty Int,
     x_f16 Int,
     out_f32 Int,
     split_buf Int,
@@ -190,15 +199,46 @@ fn encode_q8_mma_sk(
     n_dim Int,
     k_dim Int,
     add_out Int,
-    k_splits Int,
 ) {
-    let gm = hal.ai_ceil_div(m_dim, 64)
-    let gn = hal.ai_ceil_div(n_dim, 16)
-    let use_sk = if k_splits > 1 && (k_dim % (32 * k_splits)) == 0 { k_splits } else { 1 }
+    // Small-batch memory-bandwidth-bound prefill (2 <= M <= 16): zero sb writes, 8x fewer barriers, zero split-K!
+    if m_dim <= 16 && p.q4_0_gemm_small_b > 0 {
+        let sb_pipe = if w_ty == 2 {
+            p.q4_0_gemm_small_b
+        } else if w_ty == 3 {
+            p.q4_1_gemm_small_b
+        } else {
+            p.q8_0_gemm_small_b
+        }
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                sb_pipe,
+                wbuf, w_off, x_f16, 0, out_f32, 0, 0, 0, 0, 0, 0, 0, 3,
+                m_dim, n_dim, k_dim, add_out, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                hal.ai_ceil_div(n_dim, 8), hal.ai_ceil_div(m_dim, 8), 1, 256, 1, 1,
+            )
+        }
+        return
+    }
+    // Larger prefill prompts (M > 16): hardware simdgroup_half8x8 Tensor-Core MMA!
+    let use_large_m = (w_ty == 8) && (m_dim > 32)
+    let pipe = if w_ty == 2 {
+        p.q4_0_gemm_batch_mma
+    } else if w_ty == 3 {
+        p.q4_1_gemm_batch_mma
+    } else if use_large_m {
+        p.q8_0_gemm_mma
+    } else {
+        p.q8_0_gemm_batch_mma
+    }
+    let gm = if use_large_m { hal.ai_ceil_div(m_dim, 64) } else { hal.ai_ceil_div(m_dim, 16) }
+    let gn = if use_large_m { hal.ai_ceil_div(n_dim, 16) } else { hal.ai_ceil_div(n_dim, 64) }
+    let base_tgs = gm * gn
+    let want_sk = if base_tgs >= 64 { 1 } else if base_tgs >= 24 { 2 } else { 4 }
+    let use_sk = if want_sk > 1 && (k_dim % (32 * want_sk)) == 0 { want_sk } else { 1 }
     if use_sk > 1 {
         let _ = unsafe {
             tn_gpu_dispatch(
-                p.q8_0_gemm_mma,
+                pipe,
                 wbuf, w_off, x_f16, 0, split_buf, 0, 0, 0, 0, 0, 0, 0, 3,
                 m_dim, n_dim, k_dim, 0, use_sk, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
                 gn, gm, use_sk, 128, 1, 1,
@@ -213,7 +253,7 @@ fn encode_q8_mma_sk(
     } else {
         let _ = unsafe {
             tn_gpu_dispatch(
-                p.q8_0_gemm_mma,
+                pipe,
                 wbuf, w_off, x_f16, 0, out_f32, 0, 0, 0, 0, 0, 0, 0, 3,
                 m_dim, n_dim, k_dim, add_out, 1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
                 gn, gm, 1, 128, 1, 1,
@@ -236,6 +276,8 @@ fn encode_step_internal(m LLM, tok_id Int, pos Int, compute_logits Bool) {
     let has_freqs = if m.rope_freqs >= 0 { 1 } else { 0 }
     let freq_off = if m.rope_freqs >= 0 { m.rope_freqs } else { 0 }
     let attn_scale = if hd == 128 { 0.0883883476 } else { 0.125 }
+    let qkv_k_off = d * 4
+    let qkv_v_off = (d + kv_dim) * 4
 
     encode_quant_embed(p, m.mmap_buf, m.embd_off, m.embd_ty, tok_id, d, m.b_x)
 
@@ -252,22 +294,66 @@ fn encode_step_internal(m LLM, tok_id Int, pos Int, compute_logits Bool) {
                 1, 1, 1, 256, 1, 1,
             )
         }
-        encode_quant_gemv(p, m.mmap_buf, lo.wq, lo.wq_ty, m.b_xn, m.b_q, d, d, 0)
-        encode_quant_gemv(p, m.mmap_buf, lo.wk, lo.wk_ty, m.b_xn, m.b_k, kv_dim, d, 0)
-        encode_quant_gemv(p, m.mmap_buf, lo.wv, lo.wv_ty, m.b_xn, m.b_v, kv_dim, d, 0)
-        let _ = unsafe {
-            tn_gpu_dispatch(
-                p.rope_kv,
-                m.b_q, 0, m.b_k, 0, m.b_v, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.mmap_buf, freq_off, 6,
-                pos, nh, nkv, hd, has_freqs, 0, 0, 0, theta, 0.0, 0.0, 0.0,
-                1, nh, 1, 32, 1, 1,
-            )
-            tn_gpu_dispatch(
-                p.gqa_attn,
-                m.b_q, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.b_attn, 0, 0, 0, 0, 0, 4,
-                pos + 1, nh, nkv, hd, 0, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
-                hal.ai_ceil_div(nh, 4), 1, 1, 128, 1, 1,
-            )
+        let fused_qkv_pipe = if lo.wq_ty == 2 && lo.wk_ty == 2 && lo.wv_ty == 2 {
+            p.q4_0_gemv_qkv
+        } else if lo.wq_ty == 8 && lo.wk_ty == 8 && lo.wv_ty == 8 {
+            p.q8_0_gemv_qkv
+        } else {
+            0
+        }
+        if fused_qkv_pipe > 0 {
+            let _ = unsafe {
+                tn_gpu_dispatch(
+                    fused_qkv_pipe,
+                    m.mmap_buf, lo.wq, m.mmap_buf, lo.wk, m.mmap_buf, lo.wv, m.b_xn, 0, m.b_qkv, 0, 0, 0, 5,
+                    d, kv_dim, d, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                    hal.ai_ceil_div(d + kv_dim * 2, 8), 1, 1, 64, 1, 1,
+                )
+            }
+            if hd == 64 && nkv > 0 && (nh % nkv) == 0 && (nh / nkv) <= 8 && p.rope_gqa_decode > 0 && m.b_rope_inv > 0 {
+                let grp = nh / nkv
+                let _ = unsafe {
+                    tn_gpu_dispatch(
+                        p.rope_gqa_decode,
+                        m.b_qkv, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.b_attn, 0, m.b_rope_inv, 0, 0, 0, 5,
+                        pos, nh, nkv, hd, 0, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
+                        nkv, 1, 1, grp * 32, 1, 1,
+                    )
+                }
+            } else {
+                let _ = unsafe {
+                    tn_gpu_dispatch(
+                        p.rope_kv,
+                        m.b_qkv, 0, m.b_qkv, qkv_k_off, m.b_qkv, qkv_v_off, m.b_kcache, kv_off, m.b_vcache, kv_off, m.mmap_buf, freq_off, 6,
+                        pos, nh, nkv, hd, has_freqs, 0, 0, 0, theta, 0.0, 0.0, 0.0,
+                        1, nh, 1, 32, 1, 1,
+                    )
+                    tn_gpu_dispatch(
+                        p.gqa_attn,
+                        m.b_qkv, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.b_attn, 0, 0, 0, 0, 0, 4,
+                        pos + 1, nh, nkv, hd, 0, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
+                        hal.ai_ceil_div(nh, 4), 1, 1, 128, 1, 1,
+                    )
+                }
+            }
+        } else {
+            encode_quant_gemv(p, m.mmap_buf, lo.wq, lo.wq_ty, m.b_xn, m.b_q, d, d, 0)
+            encode_quant_gemv(p, m.mmap_buf, lo.wk, lo.wk_ty, m.b_xn, m.b_k, kv_dim, d, 0)
+            encode_quant_gemv(p, m.mmap_buf, lo.wv, lo.wv_ty, m.b_xn, m.b_v, kv_dim, d, 0)
+            let _ = unsafe {
+                tn_gpu_dispatch(
+                    p.rope_kv,
+                    m.b_q, 0, m.b_k, 0, m.b_v, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.mmap_buf, freq_off, 6,
+                    pos, nh, nkv, hd, has_freqs, 0, 0, 0, theta, 0.0, 0.0, 0.0,
+                    1, nh, 1, 32, 1, 1,
+                )
+                tn_gpu_dispatch(
+                    p.gqa_attn,
+                    m.b_q, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.b_attn, 0, 0, 0, 0, 0, 4,
+                    pos + 1, nh, nkv, hd, 0, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
+                    hal.ai_ceil_div(nh, 4), 1, 1, 128, 1, 1,
+                )
+            }
         }
         encode_quant_gemv(p, m.mmap_buf, lo.wo, lo.wo_ty, m.b_attn, m.b_x, d, d, 1)
         let _ = unsafe {
@@ -278,15 +364,33 @@ fn encode_step_internal(m LLM, tok_id Int, pos Int, compute_logits Bool) {
                 1, 1, 1, 256, 1, 1,
             )
         }
-        encode_quant_gemv(p, m.mmap_buf, lo.wgate, lo.wgate_ty, m.b_xn, m.b_gate, dff, d, 0)
-        encode_quant_gemv(p, m.mmap_buf, lo.wup, lo.wup_ty, m.b_xn, m.b_up, dff, d, 0)
-        let _ = unsafe {
-            tn_gpu_dispatch(
-                p.swiglu_mul,
-                m.b_gate, 0, m.b_up, 0, m.b_gate, 0, 0, 0, 0, 0, 0, 0, 3,
-                dff, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                hal.ai_ceil_div(dff, 256), 1, 1, 256, 1, 1,
-            )
+        let fused_gu_pipe = if lo.wgate_ty == 2 && lo.wup_ty == 2 {
+            p.q4_0_gate_up_swiglu
+        } else if lo.wgate_ty == 8 && lo.wup_ty == 8 {
+            p.q8_0_gate_up_swiglu
+        } else {
+            0
+        }
+        if fused_gu_pipe > 0 {
+            let _ = unsafe {
+                tn_gpu_dispatch(
+                    fused_gu_pipe,
+                    m.mmap_buf, lo.wgate, m.mmap_buf, lo.wup, m.b_xn, 0, m.b_gate, 0, 0, 0, 0, 0, 4,
+                    dff, d, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                    hal.ai_ceil_div(dff, 4), 1, 1, 64, 1, 1,
+                )
+            }
+        } else {
+            encode_quant_gemv(p, m.mmap_buf, lo.wgate, lo.wgate_ty, m.b_xn, m.b_gate, dff, d, 0)
+            encode_quant_gemv(p, m.mmap_buf, lo.wup, lo.wup_ty, m.b_xn, m.b_up, dff, d, 0)
+            let _ = unsafe {
+                tn_gpu_dispatch(
+                    p.swiglu_mul,
+                    m.b_gate, 0, m.b_up, 0, m.b_gate, 0, 0, 0, 0, 0, 0, 0, 3,
+                    dff, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                    hal.ai_ceil_div(dff, 256), 1, 1, 256, 1, 1,
+                )
+            }
         }
         encode_quant_gemv(p, m.mmap_buf, lo.wdown, lo.wdown_ty, m.b_gate, m.b_x, d, dff, 1)
         l += 1
@@ -334,9 +438,16 @@ fn encode_prefill_mma(m LLM, n_prompt Int) {
     let freq_off = if m.rope_freqs >= 0 { m.rope_freqs } else { 0 }
     let attn_scale = if hd == 128 { 0.0883883476 } else { 0.125 }
 
+    let embd_pipe = if m.embd_ty == 2 {
+        p.embed_q4_0_batch
+    } else if m.embd_ty == 14 {
+        p.embed_q6_k_batch
+    } else {
+        p.embed_q8_0_batch
+    }
     let _ = unsafe {
         tn_gpu_dispatch(
-            p.embed_q8_0_batch,
+            embd_pipe,
             m.mmap_buf, m.embd_off, m.b_pids, 0, m.b_x, 0, 0, 0, 0, 0, 0, 0, 3,
             n_prompt, d, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
             hal.ai_ceil_div(n_prompt * d, 256), 1, 1, 256, 1, 1,
@@ -355,9 +466,9 @@ fn encode_prefill_mma(m LLM, n_prompt Int) {
                 n_prompt, 1, 1, 256, 1, 1,
             )
         }
-        encode_q8_mma_sk(p, m.mmap_buf, lo.wq, m.b_xn, m.b_q, m.b_split, n_prompt, d, d, 0, 4)
-        encode_q8_mma_sk(p, m.mmap_buf, lo.wk, m.b_xn, m.b_k, m.b_split, n_prompt, kv_dim, d, 0, 8)
-        encode_q8_mma_sk(p, m.mmap_buf, lo.wv, m.b_xn, m.b_v, m.b_split, n_prompt, kv_dim, d, 0, 8)
+        encode_quant_mma_sk(p, m.mmap_buf, lo.wq, lo.wq_ty, m.b_xn, m.b_q, m.b_split, n_prompt, d, d, 0)
+        encode_quant_mma_sk(p, m.mmap_buf, lo.wk, lo.wk_ty, m.b_xn, m.b_k, m.b_split, n_prompt, kv_dim, d, 0)
+        encode_quant_mma_sk(p, m.mmap_buf, lo.wv, lo.wv_ty, m.b_xn, m.b_v, m.b_split, n_prompt, kv_dim, d, 0)
         let _ = unsafe {
             tn_gpu_dispatch(
                 p.rope_kv_batch,
@@ -372,7 +483,7 @@ fn encode_prefill_mma(m LLM, n_prompt Int) {
                 hal.ai_ceil_div(n_prompt, 4), nh, 1, 128, 1, 1,
             )
         }
-        encode_q8_mma_sk(p, m.mmap_buf, lo.wo, m.b_attn, m.b_x, m.b_split, n_prompt, d, d, 1, 4)
+        encode_quant_mma_sk(p, m.mmap_buf, lo.wo, lo.wo_ty, m.b_attn, m.b_x, m.b_split, n_prompt, d, d, 1)
         let _ = unsafe {
             tn_gpu_dispatch(
                 p.rmsnorm_f16,
@@ -381,8 +492,8 @@ fn encode_prefill_mma(m LLM, n_prompt Int) {
                 n_prompt, 1, 1, 256, 1, 1,
             )
         }
-        encode_q8_mma_sk(p, m.mmap_buf, lo.wgate, m.b_xn, m.b_gate, m.b_split, n_prompt, dff, d, 0, 2)
-        encode_q8_mma_sk(p, m.mmap_buf, lo.wup, m.b_xn, m.b_up, m.b_split, n_prompt, dff, d, 0, 2)
+        encode_quant_mma_sk(p, m.mmap_buf, lo.wgate, lo.wgate_ty, m.b_xn, m.b_gate, m.b_split, n_prompt, dff, d, 0)
+        encode_quant_mma_sk(p, m.mmap_buf, lo.wup, lo.wup_ty, m.b_xn, m.b_up, m.b_split, n_prompt, dff, d, 0)
         let _ = unsafe {
             tn_gpu_dispatch(
                 p.swiglu_mul_f16,
@@ -391,7 +502,7 @@ fn encode_prefill_mma(m LLM, n_prompt Int) {
                 hal.ai_ceil_div(n_prompt * dff, 256), 1, 1, 256, 1, 1,
             )
         }
-        encode_q8_mma_sk(p, m.mmap_buf, lo.wdown, m.b_act_f16, m.b_x, m.b_split, n_prompt, d, dff, 1, 8)
+        encode_quant_mma_sk(p, m.mmap_buf, lo.wdown, lo.wdown_ty, m.b_act_f16, m.b_x, m.b_split, n_prompt, d, dff, 1)
         l += 1
     }
 
@@ -467,7 +578,7 @@ impl LLM {
             return Err("Missing token_embd.weight or output_norm.weight in GGUF")
         }
 
-        var all_q8 = (embd_ty == 8) && (lm_ty == 8)
+        var all_mma = (embd_ty == 2 || embd_ty == 8 || embd_ty == 14)
         var layers List[LayerWeights] = []
         var l = 0
         while l < meta.n_layers {
@@ -479,8 +590,8 @@ impl LLM {
             let wgate_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "ffn_gate.weight")
             let wup_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "ffn_up.weight")
             let wdown_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "ffn_down.weight")
-            if wq_ty != 8 || wk_ty != 8 || wv_ty != 8 || wo_ty != 8 || wgate_ty != 8 || wup_ty != 8 || wdown_ty != 8 {
-                all_q8 = false
+            if !(wq_ty == 2 || wq_ty == 3 || wq_ty == 8) || !(wk_ty == 2 || wk_ty == 3 || wk_ty == 8) || !(wv_ty == 2 || wv_ty == 3 || wv_ty == 8) || !(wo_ty == 2 || wo_ty == 3 || wo_ty == 8) || !(wgate_ty == 2 || wgate_ty == 3 || wgate_ty == 8) || !(wup_ty == 2 || wup_ty == 3 || wup_ty == 8) || !(wdown_ty == 2 || wdown_ty == 3 || wdown_ty == 8) {
+                all_mma = false
             }
             let lo = LayerWeights {
                 attn_norm = gguf.gguf_find_tensor_off(meta, pfx ++ "attn_norm.weight"),
@@ -515,6 +626,21 @@ impl LLM {
         let sk_e1 = 8 * max_ctx * d
         let sk_e2 = 2 * max_ctx * meta.d_ff
         let sk_elems = if sk_e1 > sk_e2 { sk_e1 } else { sk_e2 }
+        let b_rope_inv = hal.ai_buf_alloc((hd / 2) * 4)
+        if pipes.precompute_rope_inv > 0 && b_rope_inv > 0 {
+            let has_rf = if rope_freqs >= 0 { 1 } else { 0 }
+            let rf_off = if rope_freqs >= 0 { rope_freqs } else { 0 }
+            let _ = hal.ai_cmd_begin()
+            let _ = unsafe {
+                tn_gpu_dispatch(
+                    pipes.precompute_rope_inv,
+                    mmap_buf, rf_off, b_rope_inv, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    hd, has_rf, 0, 0, 0, 0, 0, 0, meta.rope_theta, 0.0, 0.0, 0.0,
+                    hal.ai_ceil_div(hd / 2, 64), 1, 1, 64, 1, 1,
+                )
+            }
+            let _ = hal.ai_cmd_commit_wait()
+        }
 
         Ok(LLM {
             ready      = true,
@@ -526,7 +652,7 @@ impl LLM {
             embd_ty    = embd_ty,
             lm_off     = lm_off,
             lm_ty      = lm_ty,
-            all_q8_0   = all_q8,
+            all_q8_0   = all_mma,
             out_norm   = out_norm,
             rope_freqs = rope_freqs,
             layers     = layers,
@@ -535,6 +661,7 @@ impl LLM {
             b_q        = hal.ai_buf_alloc(max_ctx * d * 4),
             b_k        = hal.ai_buf_alloc(max_ctx * kv_dim * 4),
             b_v        = hal.ai_buf_alloc(max_ctx * kv_dim * 4),
+            b_qkv      = hal.ai_buf_alloc((d + kv_dim * 2) * 4),
             b_attn     = hal.ai_buf_alloc(max_ctx * d * 4),
             b_gate     = hal.ai_buf_alloc(max_ctx * meta.d_ff * 4),
             b_up       = hal.ai_buf_alloc(max_ctx * meta.d_ff * 4),
@@ -547,6 +674,7 @@ impl LLM {
             b_pids     = hal.ai_buf_alloc(max_ctx * 4),
             b_split    = hal.ai_buf_alloc(sk_elems * 4),
             b_act_f16  = hal.ai_buf_alloc(max_ctx * meta.d_ff * 2),
+            b_rope_inv = b_rope_inv,
             max_ctx    = max_ctx,
         })
     }
@@ -594,7 +722,7 @@ impl LLM {
     pub fn prefill(self, tokens List[Int]) Int {
         if !self.ready || len(tokens) == 0 { return -1 }
         let n_p = len(tokens)
-        if self.all_q8_0 && self.pipes.q8_0_gemm_mma > 0 && n_p >= 4 {
+        if self.all_q8_0 && n_p >= 2 && ((n_p <= 16 && self.pipes.q4_0_gemm_small_b > 0) || (self.pipes.q8_0_gemm_batch_mma > 0 && self.pipes.q4_0_gemm_batch_mma > 0)) {
             var p32 List[Int32] = []
             var i = 0
             while i < n_p {
@@ -746,6 +874,7 @@ impl LLM {
         hal.ai_buf_free(self.b_q)
         hal.ai_buf_free(self.b_k)
         hal.ai_buf_free(self.b_v)
+        hal.ai_buf_free(self.b_qkv)
         hal.ai_buf_free(self.b_attn)
         hal.ai_buf_free(self.b_gate)
         hal.ai_buf_free(self.b_up)
@@ -758,6 +887,7 @@ impl LLM {
         hal.ai_buf_free(self.b_pids)
         hal.ai_buf_free(self.b_split)
         hal.ai_buf_free(self.b_act_f16)
+        hal.ai_buf_free(self.b_rope_inv)
         hal.ai_buf_free(self.mmap_buf)
     }
 }

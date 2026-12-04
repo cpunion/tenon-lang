@@ -765,6 +765,17 @@ impl<'a> ShaderEmitCtx<'a> {
             }
             ExprKind::Cast { expr: inner, ty } => {
                 let ct = map_type_name(ty, self.target);
+                // Fold `(gpu_u8_to_i8_f32(x) as Float16)` -> direct `((half)(char)(x))` on MSL (single instruction).
+                if self.target == ShaderTarget::Msl && ct == "half" {
+                    if let ExprKind::Call { callee, args } = &inner.kind {
+                        if matches!(&callee.kind, ExprKind::Ident(s) if s == "gpu_u8_to_i8_f32")
+                            && args.len() == 1
+                        {
+                            let a0 = self.emit_expr(&args[0].value, indent, None, out);
+                            return format!("((half)(char)({}))", a0);
+                        }
+                    }
+                }
                 let ins = self.emit_expr(inner, indent, None, out);
                 match self.target {
                     ShaderTarget::Msl => format!("(({})({}))", ct, ins),
@@ -2142,6 +2153,10 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
              asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(out) : \"f\"(f));\n\
              return __half(out);\n\
          }\n\
+         __device__ __forceinline__ __half operator+(__half a, __half b) { return __float2half((float)a + (float)b); }\n\
+         __device__ __forceinline__ __half operator-(__half a, __half b) { return __float2half((float)a - (float)b); }\n\
+         __device__ __forceinline__ __half operator*(__half a, __half b) { return __float2half((float)a * (float)b); }\n\
+         __device__ __forceinline__ __half operator/(__half a, __half b) { return __float2half((float)a / (float)b); }\n\
          __device__ __forceinline__ __half __ushort_as_half(uint16_t u) { return __half(u); }\n\
          __device__ __forceinline__ float clamp(float x, float lo, float hi) { return fminf(fmaxf(x, lo), hi); }\n\
          __device__ __forceinline__ int32_t clamp(int32_t x, int32_t lo, int32_t hi) { return x < lo ? lo : (x > hi ? hi : x); }\n\
@@ -2315,6 +2330,7 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
                 .replace("((float)as_type<half>((ushort)(", "(taut_u16_bits_to_f32((uint16_t)(")
                 .replace("as_type<half>((ushort)(", "__ushort_as_half((uint16_t)(")
                 .replace("((float)(char)(", "((float)(signed char)(")
+                .replace("((half)(char)(", "__float2half((float)(signed char)(")
                 .replace("fma(", "fmaf(")
                 .replace("rsqrt(", "rsqrtf(")
                 .replace("exp(", "expf(")
@@ -2323,7 +2339,8 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
                 .replace("sin(", "sinf(")
                 .replace("pow(", "powf(")
                 .replace("tanh(", "tanhf(")
-                .replace("((half)(", "__float2half((float)(");
+                .replace("((half)(", "__float2half((float)(")
+                .replace(" half ", " __half ");
             out.push_str(&cuda_body);
             out.push_str("}\n\n");
         }
@@ -3996,19 +4013,35 @@ pub fn k_subword_subgroup_demo(
 
         let msl = emit_msl(&prog, &rep.mir);
         assert!(msl.contains("kernel void k_q4_0_gemv(") && msl.contains("kernel void k_moe_topk_router("));
+        assert!(msl.contains("kernel void k_q4_0_gemv_qkv(") && msl.contains("kernel void k_q8_0_gemv_qkv("));
+        assert!(msl.contains("kernel void k_q4_0_gate_up_swiglu(") && msl.contains("kernel void k_q8_0_gate_up_swiglu("));
+        assert!(msl.contains("kernel void k_rope_gqa_decode(") && msl.contains("kernel void k_q4_0_gemm_small_b("));
+        assert!(msl.contains("kernel void k_q4_0_gemm_batch_mma(") && msl.contains("kernel void k_q4_1_gemm_batch_mma("));
         assert!(msl.contains("simdgroup_multiply_accumulate"));
 
         let cuda = emit_cuda(&prog, &rep.mir);
         assert!(cuda.contains("extern \"C\" __global__ void k_q4_0_gemv("));
+        assert!(cuda.contains("extern \"C\" __global__ void k_q4_0_gemv_qkv("));
+        assert!(cuda.contains("extern \"C\" __global__ void k_q4_0_gate_up_swiglu("));
+        assert!(cuda.contains("extern \"C\" __global__ void k_rope_gqa_decode("));
+        assert!(cuda.contains("extern \"C\" __global__ void k_q4_0_gemm_small_b("));
+        assert!(cuda.contains("extern \"C\" __global__ void k_q8_0_gemm_small_b("));
         assert!(cuda.contains("extern \"C\" __global__ void k_moe_topk_router("));
         assert!(cuda.contains("extern \"C\" __global__ void k_gqa_attn("));
         assert!(cuda.contains("extern \"C\" __global__ void k_rope_kv_write("));
         assert!(cuda.contains("taut_simd_sum(") && cuda.contains("taut_u16_bits_to_f32(") && cuda.contains("taut_dp4a("));
         assert!(cuda.contains("cvt.f32.f16") && cuda.contains("cvt.rn.f16.f32"));
-        assert!(!cuda.contains("threadgroup_barrier") && !cuda.contains("as_type<half>"), "leaked Metal token in CUDA output");
+        assert!(
+            !cuda.contains("threadgroup_barrier")
+                && !cuda.contains("as_type<half>")
+                && !cuda.contains("const half ")
+                && !cuda.contains("((half)("),
+            "leaked Metal token in CUDA output"
+        );
 
         let wgsl = emit_wgsl(&prog, &rep.mir).expect("emit wgsl for std/ai/kernels.taut");
         assert!(wgsl.contains("enable subgroups;"));
         assert!(wgsl.contains("fn k_q4_0_gemv(") && wgsl.contains("fn k_moe_topk_router("));
+        assert!(wgsl.contains("fn k_rope_gqa_decode(") && wgsl.contains("fn k_q4_0_gemm_small_b("));
     }
 }

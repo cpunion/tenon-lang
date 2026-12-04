@@ -110,14 +110,28 @@ pub record LlmPipelines {
     embed_q4_0           Int
     embed_q6_k           Int
     embed_q8_0_batch     Int
+    embed_q4_0_batch     Int
+    embed_q6_k_batch     Int
     rmsnorm              Int
     rmsnorm_f16          Int
     q8_0_gemv            Int
     q4_0_gemv            Int
     q4_1_gemv            Int
     q6_k_gemv            Int
+    q4_0_gemv_qkv        Int
+    q8_0_gemv_qkv        Int
+    q4_0_gate_up_swiglu  Int
+    q8_0_gate_up_swiglu  Int
     gemv_f32             Int
     q8_0_gemm_mma        Int
+    q8_0_gemm_batch_mma  Int
+    q4_0_gemm_batch_mma  Int
+    q4_1_gemm_batch_mma  Int
+    q4_0_gemm_small_b    Int
+    q4_1_gemm_small_b    Int
+    q8_0_gemm_small_b    Int
+    precompute_rope_inv  Int
+    rope_gqa_decode      Int
     splitk_reduce        Int
     rope_kv              Int
     rope_kv_batch        Int
@@ -149,33 +163,47 @@ pub fn ai_compile_llm_pipelines() Result[LlmPipelines, Text] {
         return Err("Failed to compile Pure-Taut GPU kernels")
     }
     let p = LlmPipelines {
-        lib              = lib,
-        embed_q8_0       = pipe_get(lib, "k_embed_q8_0"),
-        embed_q4_0       = pipe_get(lib, "k_embed_q4_0"),
-        embed_q6_k       = pipe_get(lib, "k_embed_q6_k"),
-        embed_q8_0_batch = pipe_get(lib, "k_embed_q8_0_batch"),
-        rmsnorm          = pipe_get(lib, "k_rmsnorm"),
-        rmsnorm_f16      = pipe_get(lib, "k_rmsnorm_f16"),
-        q8_0_gemv        = pipe_get(lib, "k_q8_0_gemv"),
-        q4_0_gemv        = pipe_get(lib, "k_q4_0_gemv"),
-        q4_1_gemv        = pipe_get(lib, "k_q4_1_gemv"),
-        q6_k_gemv        = pipe_get(lib, "k_q6_k_gemv"),
-        gemv_f32         = pipe_get(lib, "k_gemv_f32"),
-        q8_0_gemm_mma    = if is_metal { pipe_get(lib, "k_q8_0_gemm_mma") } else { 0 },
-        splitk_reduce    = pipe_get(lib, "k_splitk_reduce"),
-        rope_kv          = pipe_get(lib, "k_rope_kv_write"),
-        rope_kv_batch    = pipe_get(lib, "k_rope_kv_batch"),
-        gqa_attn         = pipe_get(lib, "k_gqa_attn"),
-        gqa_prefill_attn = pipe_get(lib, "k_gqa_prefill_attn"),
-        paged_kv_scatter = pipe_get(lib, "k_paged_kv_scatter"),
-        paged_gqa_decode = pipe_get(lib, "k_paged_gqa_decode"),
-        swiglu_mul       = pipe_get(lib, "k_swiglu_mul"),
-        swiglu_mul_f16   = pipe_get(lib, "k_swiglu_mul_f16"),
-        add_vec          = pipe_get(lib, "k_add_vec"),
-        argmax_s1        = pipe_get(lib, "k_argmax_stage1"),
-        argmax_s2        = pipe_get(lib, "k_argmax_stage2"),
-        moe_topk_router  = pipe_get(lib, "k_moe_topk_router"),
-        moe_expert_accum = pipe_get(lib, "k_moe_expert_accum"),
+        lib                 = lib,
+        embed_q8_0          = pipe_get(lib, "k_embed_q8_0"),
+        embed_q4_0          = pipe_get(lib, "k_embed_q4_0"),
+        embed_q6_k          = pipe_get(lib, "k_embed_q6_k"),
+        embed_q8_0_batch    = pipe_get(lib, "k_embed_q8_0_batch"),
+        embed_q4_0_batch    = pipe_get(lib, "k_embed_q4_0_batch"),
+        embed_q6_k_batch    = pipe_get(lib, "k_embed_q6_k_batch"),
+        rmsnorm             = pipe_get(lib, "k_rmsnorm"),
+        rmsnorm_f16         = pipe_get(lib, "k_rmsnorm_f16"),
+        q8_0_gemv           = pipe_get(lib, "k_q8_0_gemv"),
+        q4_0_gemv           = pipe_get(lib, "k_q4_0_gemv"),
+        q4_1_gemv           = pipe_get(lib, "k_q4_1_gemv"),
+        q6_k_gemv           = pipe_get(lib, "k_q6_k_gemv"),
+        q4_0_gemv_qkv       = pipe_get(lib, "k_q4_0_gemv_qkv"),
+        q8_0_gemv_qkv       = pipe_get(lib, "k_q8_0_gemv_qkv"),
+        q4_0_gate_up_swiglu = pipe_get(lib, "k_q4_0_gate_up_swiglu"),
+        q8_0_gate_up_swiglu = pipe_get(lib, "k_q8_0_gate_up_swiglu"),
+        gemv_f32            = pipe_get(lib, "k_gemv_f32"),
+        q8_0_gemm_mma       = if is_metal { pipe_get(lib, "k_q8_0_gemm_mma") } else { 0 },
+        q8_0_gemm_batch_mma = if is_metal { pipe_get(lib, "k_q8_0_gemm_batch_mma") } else { 0 },
+        q4_0_gemm_batch_mma = if is_metal { pipe_get(lib, "k_q4_0_gemm_batch_mma") } else { 0 },
+        q4_1_gemm_batch_mma = if is_metal { pipe_get(lib, "k_q4_1_gemm_batch_mma") } else { 0 },
+        q4_0_gemm_small_b   = pipe_get(lib, "k_q4_0_gemm_small_b"),
+        q4_1_gemm_small_b   = pipe_get(lib, "k_q4_1_gemm_small_b"),
+        q8_0_gemm_small_b   = pipe_get(lib, "k_q8_0_gemm_small_b"),
+        precompute_rope_inv = pipe_get(lib, "k_precompute_rope_inv"),
+        rope_gqa_decode     = pipe_get(lib, "k_rope_gqa_decode"),
+        splitk_reduce       = pipe_get(lib, "k_splitk_reduce"),
+        rope_kv             = pipe_get(lib, "k_rope_kv_write"),
+        rope_kv_batch       = pipe_get(lib, "k_rope_kv_batch"),
+        gqa_attn            = pipe_get(lib, "k_gqa_attn"),
+        gqa_prefill_attn    = pipe_get(lib, "k_gqa_prefill_attn"),
+        paged_kv_scatter    = pipe_get(lib, "k_paged_kv_scatter"),
+        paged_gqa_decode    = pipe_get(lib, "k_paged_gqa_decode"),
+        swiglu_mul          = pipe_get(lib, "k_swiglu_mul"),
+        swiglu_mul_f16      = pipe_get(lib, "k_swiglu_mul_f16"),
+        add_vec             = pipe_get(lib, "k_add_vec"),
+        argmax_s1           = pipe_get(lib, "k_argmax_stage1"),
+        argmax_s2           = pipe_get(lib, "k_argmax_stage2"),
+        moe_topk_router     = pipe_get(lib, "k_moe_topk_router"),
+        moe_expert_accum    = pipe_get(lib, "k_moe_expert_accum"),
     }
     if p.q4_0_gemv == 0 || p.q8_0_gemv == 0 || p.rmsnorm == 0 || p.gqa_attn == 0 || p.moe_topk_router == 0 {
         return Err("Failed to create core Pure-Taut LLM/MoE GPU compute pipelines")
