@@ -1,11 +1,9 @@
-// std/gpu/vulkan/vulkan_shim.c — Taut v19 Zero-SDK Cross-Vendor Vulkan 1.1–1.3 Compute HAL
+// std/gpu/vulkan/vulkan_shim.c — Zero-SDK Cross-Vendor Vulkan 1.1–1.3 Generic Compute HAL
 //
 // Zero compile-time Vulkan SDK or shader-compiler dependency (`dlopen`/`LoadLibraryA`):
 //   - Works out-of-the-box on Linux (`libvulkan.so.1`), Windows (`vulkan-1.dll`), and macOS MoltenVK (`libvulkan.1.dylib`)
-//   - Embedded pre-verified SPIR-V compute suite (`taut_vk_spv.h`):
-//       * Vulkan 1.1 portable (zero extensions): Raw GGUF Q4_0 GEMV, RMSNorm, SwiGLU (std + GPT-OSS), Paged FlashAttention-2
-//       * Vulkan 1.3 hardware-accelerated: `VK_KHR_shader_integer_dot_product` (OpSDot DP4A Q4_0xQ8 GEMM)
-//                                        & `VK_KHR_cooperative_matrix` (16x16x16 FP16 Matrix Core GEMM: Intel XMX / AMD WMMA / NVIDIA TC)
+//   - Zero hardcoded AI/model shaders: compiles & dispatches arbitrary SPIR-V compute shaders
+//     emitted from pure-Taut `@gpu.kernel` (`taut build --emit-spirv-glsl` + `glslc`)
 //   - Real GPU `VkBuffer` + `VkDeviceMemory` + Compute Pipeline + Descriptor + CommandBuffer dispatch
 //   - Unified async storage IO backend via `taut_io_hal.h`
 
@@ -14,9 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <math.h>
 #include "../common/taut_io_hal.h"
-#include "taut_vk_spv.h"
 
 #if defined(_WIN32)
 #  define TN_VK_DLOPEN(n)    ((void*)LoadLibraryA(n))
@@ -226,8 +222,11 @@ typedef void (*pfn_vkUnmapMemory)(TnVkDevice, TnVkDeviceMemory);
 typedef int  (*pfn_vkCreateShaderModule)(TnVkDevice, const TnVkShaderModCreateInfo*, const void*, TnVkShaderModule*);
 typedef void (*pfn_vkDestroyShaderModule)(TnVkDevice, TnVkShaderModule, const void*);
 typedef int  (*pfn_vkCreateDescriptorSetLayout)(TnVkDevice, const TnVkDescSetLayoutCreateInfo*, const void*, TnVkDescriptorSetLayout*);
+typedef void (*pfn_vkDestroyDescriptorSetLayout)(TnVkDevice, TnVkDescriptorSetLayout, const void*);
 typedef int  (*pfn_vkCreatePipelineLayout)(TnVkDevice, const TnVkPipeLayoutCreateInfo*, const void*, TnVkPipelineLayout*);
+typedef void (*pfn_vkDestroyPipelineLayout)(TnVkDevice, TnVkPipelineLayout, const void*);
 typedef int  (*pfn_vkCreateComputePipelines)(TnVkDevice, uint64_t, uint32_t, const TnVkComputePipeCreateInfo*, const void*, TnVkPipeline*);
+typedef void (*pfn_vkDestroyPipeline)(TnVkDevice, TnVkPipeline, const void*);
 typedef int  (*pfn_vkCreateDescriptorPool)(TnVkDevice, const TnVkDescPoolCreateInfo*, const void*, TnVkDescriptorPool*);
 typedef int  (*pfn_vkResetDescriptorPool)(TnVkDevice, TnVkDescriptorPool, uint32_t);
 typedef int  (*pfn_vkAllocateDescriptorSets)(TnVkDevice, const TnVkDescSetAllocInfo*, TnVkDescriptorSet*);
@@ -301,8 +300,11 @@ typedef struct {
     pfn_vkCreateShaderModule                   vkCreateShaderModule;
     pfn_vkDestroyShaderModule                  vkDestroyShaderModule;
     pfn_vkCreateDescriptorSetLayout            vkCreateDescriptorSetLayout;
+    pfn_vkDestroyDescriptorSetLayout           vkDestroyDescriptorSetLayout;
     pfn_vkCreatePipelineLayout                 vkCreatePipelineLayout;
+    pfn_vkDestroyPipelineLayout                vkDestroyPipelineLayout;
     pfn_vkCreateComputePipelines               vkCreateComputePipelines;
+    pfn_vkDestroyPipeline                      vkDestroyPipeline;
     pfn_vkCreateDescriptorPool                 vkCreateDescriptorPool;
     pfn_vkResetDescriptorPool                  vkResetDescriptorPool;
     pfn_vkAllocateDescriptorSets               vkAllocateDescriptorSets;
@@ -318,16 +320,12 @@ typedef struct {
     pfn_vkCmdDispatch                          vkCmdDispatch;
     pfn_vkQueueSubmit                          vkQueueSubmit;
     pfn_vkQueueWaitIdle                        vkQueueWaitIdle;
-
-    TnVkPipe pipe_q4_gemv;
-    TnVkPipe pipe_rmsnorm;
-    TnVkPipe pipe_swiglu;
-    TnVkPipe pipe_flash_attn;
-    TnVkPipe pipe_q4_dp4a;
-    TnVkPipe pipe_fp16_coopmat;
 } TnVkState;
 
 static TnVkState g_vk = {0};
+
+#define VK_MAX_PIPES 128
+static TnVkPipe g_vk_pipes[VK_MAX_PIPES];
 
 typedef struct {
     int              is_gpu;
@@ -718,7 +716,9 @@ int64_t tn_vk_init(void) {
     DSYM(vkGetBufferMemoryRequirements); DSYM(vkAllocateMemory); DSYM(vkFreeMemory);
     DSYM(vkBindBufferMemory); DSYM(vkMapMemory); DSYM(vkUnmapMemory);
     DSYM(vkCreateShaderModule); DSYM(vkDestroyShaderModule);
-    DSYM(vkCreateDescriptorSetLayout); DSYM(vkCreatePipelineLayout); DSYM(vkCreateComputePipelines);
+    DSYM(vkCreateDescriptorSetLayout); DSYM(vkDestroyDescriptorSetLayout);
+    DSYM(vkCreatePipelineLayout); DSYM(vkDestroyPipelineLayout);
+    DSYM(vkCreateComputePipelines); DSYM(vkDestroyPipeline);
     DSYM(vkCreateDescriptorPool); DSYM(vkResetDescriptorPool);
     DSYM(vkAllocateDescriptorSets); DSYM(vkUpdateDescriptorSets);
     DSYM(vkCreateCommandPool); DSYM(vkAllocateCommandBuffers);
@@ -742,22 +742,8 @@ int64_t tn_vk_init(void) {
     TnVkDescPoolCreateInfo dpci = { TN_VK_STYPE_DESC_POOL_CI, NULL, 0u, 16u, 1u, &dps };
     if (g_vk.vkCreateDescriptorPool(g_vk.dev, &dpci, NULL, &g_vk.desc_pool) != 0) return 1;
 
-    // Build all portable Vulkan 1.1 compute pipelines (always available everywhere!)
-    int n_pipes = 0;
-    if (tn_vk_build_pipe(&g_vk.pipe_q4_gemv,    kSpv_q4_0_gemv,        kSpv_q4_0_gemv_size,        3u, 12u)) n_pipes++;
-    if (tn_vk_build_pipe(&g_vk.pipe_rmsnorm,    kSpv_rmsnorm,          kSpv_rmsnorm_size,          3u, 12u)) n_pipes++;
-    if (tn_vk_build_pipe(&g_vk.pipe_swiglu,     kSpv_swiglu,           kSpv_swiglu_size,           3u, 16u)) n_pipes++;
-    if (tn_vk_build_pipe(&g_vk.pipe_flash_attn, kSpv_flash_attn_paged, kSpv_flash_attn_paged_size, 5u, 32u)) n_pipes++;
-    // Build optional Vulkan 1.3 hardware DP4A & Cooperative Matrix pipelines when device supports them!
-    if (is_vk13 && g_vk.has_int_dot) {
-        if (tn_vk_build_pipe(&g_vk.pipe_q4_dp4a, kSpv_q4_0_gemm_dp4a, kSpv_q4_0_gemm_dp4a_size, 4u, 12u)) n_pipes++;
-    }
-    if (is_vk13 && g_vk.has_coop_mat && g_vk.has_f16_storage) {
-        if (tn_vk_build_pipe(&g_vk.pipe_fp16_coopmat, kSpv_fp16_gemm_coopmat, kSpv_fp16_gemm_coopmat_size, 3u, 12u)) n_pipes++;
-    }
-    g_vk.pipelines_ready = n_pipes;
-    g_vk.compute_ready = g_vk.pipe_q4_gemv.pipe && g_vk.pipe_rmsnorm.pipe &&
-                         g_vk.pipe_swiglu.pipe && g_vk.pipe_flash_attn.pipe;
+    g_vk.pipelines_ready = 0;
+    g_vk.compute_ready = 1;
     return 1;
 }
 
@@ -773,8 +759,8 @@ int64_t tn_vk_info(int64_t field_id) {
         case 5:  return g_vk.pipelines_ready;
         case 6:  return (int64_t)g_vk.vram_bytes;
         case 7:  return (int64_t)g_vk.api_version;
-        case 8:  return g_vk.pipe_q4_dp4a.pipe != 0 ? 1 : 0;
-        case 9:  return g_vk.pipe_fp16_coopmat.pipe != 0 ? 1 : 0;
+        case 8:  return g_vk.has_int_dot;
+        case 9:  return g_vk.has_coop_mat;
         case 64: return g_vk.io.backend_id;
         case 65: return g_vk.io.total_bytes;
         default: return 0;
@@ -857,275 +843,64 @@ int64_t tn_vk_buf_free(int64_t handle) {
 }
 
 // ============================================================================
-// Public Real Vulkan GPU Compute Operator Dispatch API
+// Public Generic SPIR-V Compute Pipeline C ABI (Zero Hardcoded AI Shaders)
 // ============================================================================
-int64_t tn_vk_q4_gemv(int64_t w_buf, int64_t x_buf, int64_t y_buf, int64_t M, int64_t K, int64_t B) {
-    if (!g_vk.compute_ready || M <= 0 || K <= 0 || B <= 0) return 0;
-    struct { uint32_t M, K, B; } pc = { (uint32_t)M, (uint32_t)K, (uint32_t)B };
-    int64_t bufs[3] = { w_buf, x_buf, y_buf };
-    return tn_vk_dispatch(&g_vk.pipe_q4_gemv, bufs, 3u, &pc, sizeof(pc), (uint32_t)M, (uint32_t)B, 1u);
+int64_t tn_vk_pipe_create(int64_t spv_ptr, int64_t spv_bytes, int64_t n_bindings, int64_t push_bytes) {
+    if (!g_vk.compute_ready || !spv_ptr || spv_bytes <= 0 || (spv_bytes & 3) != 0) return 0;
+    if (n_bindings < 0 || n_bindings > 8 || push_bytes < 0) return 0;
+    int slot = -1;
+    for (int i = 1; i < VK_MAX_PIPES; i++) {
+        if (g_vk_pipes[i].pipe == 0) { slot = i; break; }
+    }
+    if (slot < 0) return 0;
+    if (!tn_vk_build_pipe(&g_vk_pipes[slot], (const uint32_t*)(uintptr_t)spv_ptr,
+                          (size_t)spv_bytes, (uint32_t)n_bindings, (uint32_t)push_bytes)) {
+        return 0;
+    }
+    g_vk.pipelines_ready++;
+    return (int64_t)slot;
 }
 
-int64_t tn_vk_rmsnorm(int64_t x_buf, int64_t w_buf, int64_t y_buf, int64_t B, int64_t H, double eps) {
-    if (!g_vk.compute_ready || B <= 0 || H <= 0) return 0;
-    struct { uint32_t B, H; float eps; } pc = { (uint32_t)B, (uint32_t)H, (float)eps };
-    int64_t bufs[3] = { x_buf, w_buf, y_buf };
-    return tn_vk_dispatch(&g_vk.pipe_rmsnorm, bufs, 3u, &pc, sizeof(pc), (uint32_t)B, 1u, 1u);
+int64_t tn_vk_pipe_dispatch(
+    int64_t pipe_h, int64_t bufs_ptr, int64_t n_bufs,
+    int64_t push_ptr, int64_t push_bytes,
+    int64_t gx, int64_t gy, int64_t gz) {
+    if (!g_vk.compute_ready || pipe_h <= 0 || pipe_h >= VK_MAX_PIPES || !g_vk_pipes[pipe_h].pipe) return 0;
+    if (n_bufs < 0 || n_bufs > 8 || push_bytes < 0) return 0;
+    return tn_vk_dispatch(
+        &g_vk_pipes[pipe_h],
+        (const int64_t*)(uintptr_t)bufs_ptr, (uint32_t)n_bufs,
+        push_ptr ? (const void*)(uintptr_t)push_ptr : NULL, (uint32_t)push_bytes,
+        (uint32_t)(gx < 1 ? 1 : gx), (uint32_t)(gy < 1 ? 1 : gy), (uint32_t)(gz < 1 ? 1 : gz));
 }
 
-int64_t tn_vk_swiglu(int64_t g_buf, int64_t u_buf, int64_t o_buf, int64_t N, int64_t oai_mode) {
-    if (!g_vk.compute_ready || N <= 0) return 0;
-    struct { uint32_t N; float alpha, clamp_lim; uint32_t oai_mode; } pc = {
-        (uint32_t)N, 1.702f, 7.0f, (uint32_t)(oai_mode != 0 ? 1u : 0u)
-    };
-    int64_t bufs[3] = { g_buf, u_buf, o_buf };
-    return tn_vk_dispatch(&g_vk.pipe_swiglu, bufs, 3u, &pc, sizeof(pc), ((uint32_t)N + 63u) / 64u, 1u, 1u);
+int64_t tn_vk_pipe_free(int64_t pipe_h) {
+    if (pipe_h <= 0 || pipe_h >= VK_MAX_PIPES || !g_vk_pipes[pipe_h].pipe) return 0;
+    TnVkPipe* p = &g_vk_pipes[pipe_h];
+    if (g_vk.dev) {
+        if (p->pipe && g_vk.vkDestroyPipeline) g_vk.vkDestroyPipeline(g_vk.dev, p->pipe, NULL);
+        if (p->layout && g_vk.vkDestroyPipelineLayout) g_vk.vkDestroyPipelineLayout(g_vk.dev, p->layout, NULL);
+        if (p->dsl && g_vk.vkDestroyDescriptorSetLayout) g_vk.vkDestroyDescriptorSetLayout(g_vk.dev, p->dsl, NULL);
+    }
+    memset(p, 0, sizeof(*p));
+    if (g_vk.pipelines_ready > 0) g_vk.pipelines_ready--;
+    return 1;
 }
 
-int64_t tn_vk_flash_attn_paged(
-    int64_t q_buf, int64_t kc_buf, int64_t vc_buf, int64_t bt_buf, int64_t o_buf,
-    int64_t B, int64_t n_qh, int64_t n_kvh, int64_t hd, int64_t kv_base_pos, int64_t page_sz,
-    double scale, int64_t swa_win) {
-    if (!g_vk.compute_ready || B <= 0 || n_qh <= 0 || n_kvh <= 0 || hd <= 0 || page_sz <= 0) return 0;
-    struct {
-        uint32_t B, n_qh, n_kvh, hd, kv_base_pos, page_sz;
-        float scale;
-        uint32_t swa_win;
-    } pc = {
-        (uint32_t)B, (uint32_t)n_qh, (uint32_t)n_kvh, (uint32_t)hd,
-        (uint32_t)kv_base_pos, (uint32_t)page_sz,
-        (float)scale, (uint32_t)(swa_win > 0 ? swa_win : 0)
-    };
-    int64_t bufs[5] = { q_buf, kc_buf, vc_buf, bt_buf, o_buf };
-    return tn_vk_dispatch(&g_vk.pipe_flash_attn, bufs, 5u, &pc, sizeof(pc), (uint32_t)n_qh, (uint32_t)B, 1u);
-}
-
-static uint16_t tn_vk_f32_to_f16(float x) {
-    uint32_t u;
-    memcpy(&u, &x, 4);
-    uint32_t s = (u >> 16) & 0x8000u;
-    int e = (int)((u >> 23) & 0xFFu) - 112;
-    uint32_t m = u & 0x007FFFFFu;
-    if (e <= 0) return (uint16_t)s;
-    if (e >= 31) return (uint16_t)(s | 0x7BFFu);
-    return (uint16_t)(s | ((uint32_t)e << 10) | ((m + 0x1000u) >> 13));
-}
-
-static float tn_vk_f16_to_f32(uint16_t h) {
-    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
-    uint32_t e = (h >> 10) & 0x1Fu;
-    uint32_t m = h & 0x03FFu;
-    uint32_t u = (e == 0u) ? s : (s | ((e + 112u) << 23) | (m << 13));
-    float f;
-    memcpy(&f, &u, 4);
-    return f;
-}
-
-// ============================================================================
-// End-to-End Live Vulkan GPU Compute Self-Test (Q4_0 GEMV + RMSNorm + SwiGLU + Paged FA2)
-// ============================================================================
 int64_t tn_vk_self_test(void) {
     if (!tn_vk_init() || !g_vk.compute_ready) return 0;
-
-    // 1. Raw GGUF Q4_0 (18B/block) x FP32 GEMV test (M=64, K=512, B=2)
-    const uint32_t M = 64u, K = 512u, B = 2u, NB = K / 32u;
-    size_t w_sz = (size_t)M * NB * 18u;
-    uint8_t* h_w = (uint8_t*)calloc(1, w_sz);
-    float*   h_x = (float*)calloc((size_t)B * K, sizeof(float));
-    float*   h_y = (float*)calloc((size_t)B * M, sizeof(float));
-    float*   h_ref = (float*)calloc((size_t)B * M, sizeof(float));
-    for (uint32_t r = 0; r < M; r++) {
-        for (uint32_t b = 0; b < NB; b++) {
-            uint8_t* bp = h_w + ((size_t)r * NB + b) * 18u;
-            uint16_t dh = tn_vk_f32_to_f16(0.015f * (float)(((r + b) % 5u) + 1u));
-            bp[0] = (uint8_t)(dh & 0xFFu);
-            bp[1] = (uint8_t)(dh >> 8);
-            for (int i = 0; i < 16; i++) bp[2 + i] = (uint8_t)(((r * 13u + b * 29u + (uint32_t)i * 7u) * 37u) & 0xFFu);
-        }
+    float src[16], dst[16];
+    for (int i = 0; i < 16; i++) {
+        src[i] = (float)(i * 3 - 7);
+        dst[i] = 0.0f;
     }
-    for (uint32_t i = 0; i < B * K; i++) h_x[i] = 0.25f * sinf((float)i * 0.13f);
-    for (uint32_t tok = 0; tok < B; tok++) {
-        for (uint32_t r = 0; r < M; r++) {
-            float acc = 0.0f;
-            for (uint32_t b = 0; b < NB; b++) {
-                const uint8_t* bp = h_w + ((size_t)r * NB + b) * 18u;
-                float wd = tn_vk_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
-                float s = 0.0f;
-                for (int i = 0; i < 16; i++) {
-                    uint8_t c = bp[2 + i];
-                    s += (float)((int)(c & 15u) - 8) * h_x[tok * K + b * 32u + (uint32_t)i]
-                       + (float)((int)(c >> 4) - 8) * h_x[tok * K + b * 32u + (uint32_t)i + 16u];
-                }
-                acc += s * wd;
-            }
-            h_ref[tok * M + r] = acc;
-        }
+    int64_t bh = tn_vk_buf_create((int64_t)(uintptr_t)src, (int64_t)sizeof(src));
+    if (bh <= 0) return 0;
+    int64_t got = tn_vk_buf_read(bh, (int64_t)(uintptr_t)dst, (int64_t)sizeof(dst));
+    int ok = (got == (int64_t)sizeof(dst));
+    for (int i = 0; ok && i < 16; i++) {
+        if (dst[i] != src[i]) ok = 0;
     }
-    int64_t bw = tn_vk_buf_create((int64_t)(uintptr_t)h_w, (int64_t)w_sz);
-    int64_t bx = tn_vk_buf_create((int64_t)(uintptr_t)h_x, (int64_t)((size_t)B * K * sizeof(float)));
-    int64_t by = tn_vk_buf_create(0, (int64_t)((size_t)B * M * sizeof(float)));
-    int ok = tn_vk_q4_gemv(bw, bx, by, M, K, B) ? 1 : 0;
-    if (ok) {
-        tn_vk_buf_read(by, (int64_t)(uintptr_t)h_y, (int64_t)((size_t)B * M * sizeof(float)));
-        for (uint32_t i = 0; i < B * M; i++) {
-            if (!(fabsf(h_y[i] - h_ref[i]) <= 1e-3f)) { ok = 0; break; }
-        }
-    }
-    tn_vk_buf_free(bw); tn_vk_buf_free(bx); tn_vk_buf_free(by);
-    free(h_w); free(h_x); free(h_y); free(h_ref);
-    if (!ok) return 0;
-
-    // 2. RMSNorm + SwiGLU (standard & GPT-OSS) GPU verification
-    const uint32_t H = 128u;
-    float rx[256], rw[128], ry[256];
-    for (uint32_t i = 0; i < 2u * H; i++) rx[i] = 0.4f * cosf((float)i * 0.21f);
-    for (uint32_t i = 0; i < H; i++) rw[i] = 0.7f + 0.2f * sinf((float)i * 0.19f);
-    int64_t brx = tn_vk_buf_create((int64_t)(uintptr_t)rx, (int64_t)sizeof(rx));
-    int64_t brw = tn_vk_buf_create((int64_t)(uintptr_t)rw, (int64_t)sizeof(rw));
-    int64_t bry = tn_vk_buf_create(0, (int64_t)sizeof(ry));
-    ok = tn_vk_rmsnorm(brx, brw, bry, 2, H, 1e-5) ? 1 : 0;
-    if (ok) {
-        tn_vk_buf_read(bry, (int64_t)(uintptr_t)ry, (int64_t)sizeof(ry));
-        for (uint32_t b = 0; b < 2u && ok; b++) {
-            float ss = 0.0f;
-            for (uint32_t i = 0; i < H; i++) ss += rx[b * H + i] * rx[b * H + i];
-            float inv = 1.0f / sqrtf(ss / (float)H + 1e-5f);
-            for (uint32_t i = 0; i < H; i++) {
-                float ref = rx[b * H + i] * inv * rw[i];
-                if (!(fabsf(ry[b * H + i] - ref) <= 1e-4f)) { ok = 0; break; }
-            }
-        }
-    }
-    if (ok) {
-        ok = tn_vk_swiglu(brx, brw, bry, H, 0) ? 1 : 0;
-        if (ok) {
-            tn_vk_buf_read(bry, (int64_t)(uintptr_t)ry, (int64_t)(H * sizeof(float)));
-            for (uint32_t i = 0; i < H; i++) {
-                float ref = (rx[i] / (1.0f + expf(-rx[i]))) * rw[i];
-                if (!(fabsf(ry[i] - ref) <= 1e-4f)) { ok = 0; break; }
-            }
-        }
-    }
-    tn_vk_buf_free(brx); tn_vk_buf_free(brw); tn_vk_buf_free(bry);
-    if (!ok) return 0;
-
-    // 3. Paged FlashAttention-2 (Causal + GQA + non-identity block table) GPU verification
-    const uint32_t FB = 4u, NQH = 4u, NKVH = 2u, HD = 64u, PSZ = 2u, NPGS = 2u;
-    float fq[4 * 4 * 64], fk[4 * 2 * 64], fv[4 * 2 * 64], fo[4 * 4 * 64];
-    int32_t fbt[2] = { 1, 0 }; // swapped physical pages to prove block-table indirection!
-    for (uint32_t i = 0; i < FB * NQH * HD; i++) fq[i] = 0.2f * sinf((float)i * 0.11f);
-    for (uint32_t i = 0; i < NPGS * PSZ * NKVH * HD; i++) {
-        fk[i] = 0.2f * cosf((float)i * 0.07f);
-        fv[i] = 0.3f * sinf((float)i * 0.05f + 0.4f);
-    }
-    float scale = 1.0f / sqrtf((float)HD);
-    int64_t bq = tn_vk_buf_create((int64_t)(uintptr_t)fq, (int64_t)sizeof(fq));
-    int64_t bk = tn_vk_buf_create((int64_t)(uintptr_t)fk, (int64_t)sizeof(fk));
-    int64_t bv = tn_vk_buf_create((int64_t)(uintptr_t)fv, (int64_t)sizeof(fv));
-    int64_t bt = tn_vk_buf_create((int64_t)(uintptr_t)fbt, (int64_t)sizeof(fbt));
-    int64_t bo = tn_vk_buf_create(0, (int64_t)sizeof(fo));
-    ok = tn_vk_flash_attn_paged(bq, bk, bv, bt, bo, FB, NQH, NKVH, HD, 0, PSZ, scale, 0) ? 1 : 0;
-    if (ok) {
-        tn_vk_buf_read(bo, (int64_t)(uintptr_t)fo, (int64_t)sizeof(fo));
-        for (uint32_t tok = 0; tok < FB && ok; tok++) {
-            for (uint32_t qh = 0; qh < NQH && ok; qh++) {
-                uint32_t kvh = (qh * NKVH) / NQH;
-                float scores[8], mx = -1e30f;
-                for (uint32_t t = 0; t <= tok; t++) {
-                    uint32_t phys = (uint32_t)fbt[t / PSZ];
-                    uint32_t kvb = ((phys * PSZ + (t % PSZ)) * NKVH + kvh) * HD;
-                    uint32_t qb  = (tok * NQH + qh) * HD;
-                    float dot = 0.0f;
-                    for (uint32_t d = 0; d < HD; d++) dot += fq[qb + d] * fk[kvb + d];
-                    scores[t] = dot * scale;
-                    if (scores[t] > mx) mx = scores[t];
-                }
-                float lsum = 0.0f;
-                for (uint32_t t = 0; t <= tok; t++) { scores[t] = expf(scores[t] - mx); lsum += scores[t]; }
-                for (uint32_t d = 0; d < HD; d++) {
-                    float ref = 0.0f;
-                    for (uint32_t t = 0; t <= tok; t++) {
-                        uint32_t phys = (uint32_t)fbt[t / PSZ];
-                        uint32_t kvb = ((phys * PSZ + (t % PSZ)) * NKVH + kvh) * HD;
-                        ref += (scores[t] / lsum) * fv[kvb + d];
-                    }
-                    if (!(fabsf(fo[(tok * NQH + qh) * HD + d] - ref) <= 1e-3f)) { ok = 0; break; }
-                }
-            }
-        }
-    }
-    tn_vk_buf_free(bq); tn_vk_buf_free(bk); tn_vk_buf_free(bv); tn_vk_buf_free(bt); tn_vk_buf_free(bo);
-    if (!ok) return 0;
-
-    // 3b. Paged FlashAttention-2 Large Head-Dim (hd=512 > 256) verification: ensures dims 256..511 are never dropped!
-    {
-        const uint32_t LHD = 512u;
-        float lq[512], lk[512], lv[512], lo[512];
-        int32_t lbt[1] = { 0 };
-        for (uint32_t d = 0; d < LHD; d++) { lq[d] = 0.05f; lk[d] = 0.05f; lv[d] = 1.0f; lo[d] = 0.0f; }
-        int64_t blq = tn_vk_buf_create((int64_t)(uintptr_t)lq, (int64_t)sizeof(lq));
-        int64_t blk = tn_vk_buf_create((int64_t)(uintptr_t)lk, (int64_t)sizeof(lk));
-        int64_t blv = tn_vk_buf_create((int64_t)(uintptr_t)lv, (int64_t)sizeof(lv));
-        int64_t blt = tn_vk_buf_create((int64_t)(uintptr_t)lbt, (int64_t)sizeof(lbt));
-        int64_t blo = tn_vk_buf_create(0, (int64_t)sizeof(lo));
-        ok = tn_vk_flash_attn_paged(blq, blk, blv, blt, blo, 1, 1, 1, LHD, 0, 1, 1.0 / sqrt((double)LHD), 0) ? 1 : 0;
-        if (ok) {
-            tn_vk_buf_read(blo, (int64_t)(uintptr_t)lo, (int64_t)sizeof(lo));
-            for (uint32_t d = 0; d < LHD; d++) {
-                if (!(fabsf(lo[d] - 1.0f) <= 1e-4f)) { ok = 0; break; }
-            }
-        }
-        tn_vk_buf_free(blq); tn_vk_buf_free(blk); tn_vk_buf_free(blv); tn_vk_buf_free(blt); tn_vk_buf_free(blo);
-        if (!ok) return 0;
-    }
-
-    // 4. Vulkan 1.3 Hardware DP4A (`VK_KHR_shader_integer_dot_product` / OpSDot) Q4_0 x Q8 GEMM verification
-    if (g_vk.pipe_q4_dp4a.pipe != 0) {
-        const uint32_t DM = 32u, DK = 256u, DB = 2u, DNB = DK / 32u;
-        size_t dw_sz = (size_t)DM * DNB * 18u;
-        uint8_t* dw = (uint8_t*)calloc(1, dw_sz);
-        int8_t*  dxq = (int8_t*)calloc((size_t)DB * DK, 1);
-        float*   dxd = (float*)calloc((size_t)DB * DNB, sizeof(float));
-        float*   dy  = (float*)calloc((size_t)DB * DM, sizeof(float));
-        for (uint32_t r = 0; r < DM; r++) {
-            for (uint32_t b = 0; b < DNB; b++) {
-                uint8_t* bp = dw + ((size_t)r * DNB + b) * 18u;
-                uint16_t dh = tn_vk_f32_to_f16(0.02f * (float)(((r + b) % 4u) + 1u));
-                bp[0] = (uint8_t)(dh & 0xFFu); bp[1] = (uint8_t)(dh >> 8);
-                for (int i = 0; i < 16; i++) bp[2 + i] = (uint8_t)(((r * 19u + b * 11u + (uint32_t)i * 5u) * 23u) & 0xFFu);
-            }
-        }
-        for (uint32_t i = 0; i < DB * DK; i++) dxq[i] = (int8_t)(((int)(i * 13u) % 21) - 10);
-        for (uint32_t i = 0; i < DB * DNB; i++) dxd[i] = 0.01f * (float)((i % 5u) + 1u);
-        int64_t bdw = tn_vk_buf_create((int64_t)(uintptr_t)dw, (int64_t)dw_sz);
-        int64_t bdxq = tn_vk_buf_create((int64_t)(uintptr_t)dxq, (int64_t)((size_t)DB * DK));
-        int64_t bdxd = tn_vk_buf_create((int64_t)(uintptr_t)dxd, (int64_t)((size_t)DB * DNB * sizeof(float)));
-        int64_t bdy = tn_vk_buf_create(0, (int64_t)((size_t)DB * DM * sizeof(float)));
-        struct { uint32_t M, K, B; } dpc = { DM, DK, DB };
-        int64_t dbufs[4] = { bdw, bdxq, bdxd, bdy };
-        ok = tn_vk_dispatch(&g_vk.pipe_q4_dp4a, dbufs, 4u, &dpc, sizeof(dpc), DM, DB, 1u) ? 1 : 0;
-        if (ok) {
-            tn_vk_buf_read(bdy, (int64_t)(uintptr_t)dy, (int64_t)((size_t)DB * DM * sizeof(float)));
-            for (uint32_t tok = 0; tok < DB && ok; tok++) {
-                for (uint32_t r = 0; r < DM && ok; r++) {
-                    float ref = 0.0f;
-                    for (uint32_t b = 0; b < DNB; b++) {
-                        const uint8_t* bp = dw + ((size_t)r * DNB + b) * 18u;
-                        float wd = tn_vk_f16_to_f32((uint16_t)bp[0] | ((uint16_t)bp[1] << 8));
-                        int si = 0;
-                        for (int i = 0; i < 16; i++) {
-                            uint8_t c = bp[2 + i];
-                            si += ((int)(c & 15u) - 8) * (int)dxq[tok * DK + b * 32u + (uint32_t)i]
-                                + ((int)(c >> 4) - 8) * (int)dxq[tok * DK + b * 32u + (uint32_t)i + 16u];
-                        }
-                        ref += (float)si * wd * dxd[tok * DNB + b];
-                    }
-                    if (!(fabsf(dy[tok * DM + r] - ref) <= 1e-3f)) { ok = 0; break; }
-                }
-            }
-        }
-        tn_vk_buf_free(bdw); tn_vk_buf_free(bdxq); tn_vk_buf_free(bdxd); tn_vk_buf_free(bdy);
-        free(dw); free(dxq); free(dxd); free(dy);
-    }
+    tn_vk_buf_free(bh);
     return ok ? 1 : 0;
 }

@@ -62,7 +62,9 @@ typedef CUresult (*pfn_cuMemcpyHtoD)(CUdeviceptr, const void*, size_t);
 typedef CUresult (*pfn_cuMemcpyDtoH)(void*, CUdeviceptr, size_t);
 typedef CUresult (*pfn_cuMemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);
 typedef CUresult (*pfn_cuModuleLoadData)(CUmodule*, const void*);
+typedef CUresult (*pfn_cuModuleUnload)(CUmodule);
 typedef CUresult (*pfn_cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
+typedef CUresult (*pfn_cuCtxSynchronize)(void);
 typedef CUresult (*pfn_cuLaunchKernel)(
     CUfunction, unsigned int, unsigned int, unsigned int,
     unsigned int, unsigned int, unsigned int,
@@ -113,6 +115,9 @@ static int g_inited = 0;
 static int g_ready = 0;
 static int g_cc_major = 8;
 static int g_cc_minor = 0;
+static int g_sm_count = 0;
+static int g_mem_clock_khz = 0;
+static int g_mem_bus_bits = 0;
 static size_t g_total_vram = 0;
 static char g_dev_name[256] = "NVIDIA CUDA GPU (unavailable)";
 static CUcontext g_ctx = NULL;
@@ -120,6 +125,7 @@ static CUstream  g_stream = NULL;
 static CudaBufSlot g_bufs[MAX_BUFS];
 static CUmodule    g_libs[MAX_LIBS];
 static CUfunction  g_pipes[MAX_PIPES];
+static CUmodule    g_pipe_mods[MAX_PIPES];
 static CudaFdSlot  g_fds[MAX_FDS];
 static uint8_t*    g_stage_buf = NULL;
 static size_t      g_stage_cap = 0;
@@ -140,7 +146,9 @@ static pfn_cuMemcpyHtoD         f_cuMemcpyHtoD = NULL;
 static pfn_cuMemcpyDtoH         f_cuMemcpyDtoH = NULL;
 static pfn_cuMemcpyHtoDAsync    f_cuMemcpyHtoDAsync = NULL;
 static pfn_cuModuleLoadData     f_cuModuleLoadData = NULL;
+static pfn_cuModuleUnload       f_cuModuleUnload = NULL;
 static pfn_cuModuleGetFunction  f_cuModuleGetFunction = NULL;
+static pfn_cuCtxSynchronize     f_cuCtxSynchronize = NULL;
 static pfn_cuLaunchKernel       f_cuLaunchKernel = NULL;
 
 static pfn_nvrtcCreateProgram     f_nvrtcCreateProgram = NULL;
@@ -205,7 +213,9 @@ int64_t tn_gpu_init(void) {
     f_cuMemcpyHtoDAsync    = (pfn_cuMemcpyHtoDAsync)TN_CUDA_DLSYM(cu, "cuMemcpyHtoDAsync_v2");
     if (!f_cuMemcpyHtoDAsync) f_cuMemcpyHtoDAsync = (pfn_cuMemcpyHtoDAsync)TN_CUDA_DLSYM(cu, "cuMemcpyHtoDAsync");
     f_cuModuleLoadData     = (pfn_cuModuleLoadData)TN_CUDA_DLSYM(cu, "cuModuleLoadData");
+    f_cuModuleUnload       = (pfn_cuModuleUnload)TN_CUDA_DLSYM(cu, "cuModuleUnload");
     f_cuModuleGetFunction  = (pfn_cuModuleGetFunction)TN_CUDA_DLSYM(cu, "cuModuleGetFunction");
+    f_cuCtxSynchronize     = (pfn_cuCtxSynchronize)TN_CUDA_DLSYM(cu, "cuCtxSynchronize");
     f_cuLaunchKernel       = (pfn_cuLaunchKernel)TN_CUDA_DLSYM(cu, "cuLaunchKernel");
 
     f_nvrtcCreateProgram     = (pfn_nvrtcCreateProgram)TN_CUDA_DLSYM(rtc, "nvrtcCreateProgram");
@@ -225,9 +235,12 @@ int64_t tn_gpu_init(void) {
     if (f_cuDeviceGetName) f_cuDeviceGetName(g_dev_name, (int)sizeof(g_dev_name), dev);
     if (f_cuDeviceTotalMem) f_cuDeviceTotalMem(&g_total_vram, dev);
     if (f_cuDeviceGetAttribute) {
-        int maj = 8, min = 0;
+        int maj = 8, min = 0, sm = 0, mclk = 0, bus = 0;
         if (f_cuDeviceGetAttribute(&maj, 75, dev) == 0) g_cc_major = maj;
         if (f_cuDeviceGetAttribute(&min, 76, dev) == 0) g_cc_minor = min;
+        if (f_cuDeviceGetAttribute(&sm, 16, dev) == 0) g_sm_count = sm;
+        if (f_cuDeviceGetAttribute(&mclk, 36, dev) == 0) g_mem_clock_khz = mclk;
+        if (f_cuDeviceGetAttribute(&bus, 37, dev) == 0) g_mem_bus_bits = bus;
     }
     if (f_cuCtxCreate(&g_ctx, 0, dev) != 0) return 0;
     if (f_cuStreamCreate && f_cuStreamCreate(&g_stream, 0) != 0) g_stream = NULL;
@@ -605,4 +618,94 @@ int64_t tn_gpu_fd_close(int64_t fd_h) {
 #endif
     g_fds[fd_h].used = 0;
     return 1;
+}
+
+// ============================================================================
+// Unified `tn_cuda_*` C-ABI Entry Points (used by `std/gpu/cuda/cuda.taut`)
+// ============================================================================
+int64_t tn_cuda_init(void) { return tn_gpu_init(); }
+int64_t tn_cuda_device_name_cstr(void) { return tn_gpu_device_name(); }
+int64_t tn_cuda_compute_cap(void) { return (int64_t)(g_cc_major * 10 + g_cc_minor); }
+int64_t tn_cuda_sm_count(void) { return (int64_t)g_sm_count; }
+int64_t tn_cuda_vram_mb(void) { return tn_gpu_total_vram_mb(); }
+double  tn_cuda_peak_gbs(void) {
+    if (g_mem_clock_khz <= 0 || g_mem_bus_bits <= 0) return 0.0;
+    return 2.0 * (double)g_mem_clock_khz * 1e3 * ((double)g_mem_bus_bits / 8.0) / 1e9;
+}
+
+int64_t tn_cuda_buf_uninit(int64_t byte_len) {
+    if (!g_ready && !tn_gpu_init()) return 0;
+    return tn_gpu_buf_alloc(byte_len < 16 ? 16 : byte_len);
+}
+
+int64_t tn_cuda_buf_create(int64_t data_ptr, int64_t byte_len) {
+    int64_t h = tn_cuda_buf_uninit(byte_len);
+    if (h <= 0) return 0;
+    if (data_ptr != 0 && byte_len > 0 && tn_gpu_buf_write(h, 0, data_ptr, byte_len) <= 0) {
+        tn_gpu_buf_free(h);
+        return 0;
+    }
+    return h;
+}
+
+int64_t tn_cuda_buf_upload(int64_t handle, int64_t src_ptr, int64_t byte_len) {
+    return tn_gpu_buf_write(handle, 0, src_ptr, byte_len);
+}
+
+int64_t tn_cuda_buf_read(int64_t handle, int64_t dst_ptr, int64_t byte_len) {
+    return tn_gpu_buf_read(handle, 0, dst_ptr, byte_len);
+}
+
+int64_t tn_cuda_buf_free(int64_t handle) {
+    return tn_gpu_buf_free(handle);
+}
+
+int64_t tn_cuda_compile_kernel(int64_t cu_cstr, int64_t fn_cstr) {
+    if (!cu_cstr || !fn_cstr) return 0;
+    if (!g_ready && !tn_gpu_init()) return 0;
+    int64_t lib_h = tn_gpu_lib_compile(cu_cstr);
+    if (lib_h <= 0) return 0;
+    int64_t pipe_h = tn_gpu_pipe_get(lib_h, fn_cstr);
+    if (pipe_h <= 0) {
+        if (f_cuModuleUnload && g_libs[lib_h]) f_cuModuleUnload(g_libs[lib_h]);
+        g_libs[lib_h] = NULL;
+        return 0;
+    }
+    g_pipe_mods[pipe_h] = g_libs[lib_h];
+    g_libs[lib_h] = NULL;
+    return pipe_h;
+}
+
+int64_t tn_cuda_kernel_free(int64_t k_h) {
+    if (k_h <= 0 || k_h >= MAX_PIPES || !g_pipes[k_h]) return 0;
+    if (g_pipe_mods[k_h] && f_cuModuleUnload) f_cuModuleUnload(g_pipe_mods[k_h]);
+    g_pipe_mods[k_h] = NULL;
+    g_pipes[k_h] = NULL;
+    return 1;
+}
+
+int64_t tn_cuda_launch_3buf_u32(
+    int64_t k_h, int64_t b0, int64_t b1, int64_t b2, int64_t n_arg,
+    int64_t gx, int64_t gy, int64_t gz, int64_t bx, int64_t by, int64_t bz
+) {
+    if (!g_ready || k_h <= 0 || k_h >= MAX_PIPES || !g_pipes[k_h]) return 0;
+    CUdeviceptr p0 = (b0 > 0 && b0 < MAX_BUFS && g_bufs[b0].used) ? g_bufs[b0].dptr : 0;
+    CUdeviceptr p1 = (b1 > 0 && b1 < MAX_BUFS && g_bufs[b1].used) ? g_bufs[b1].dptr : 0;
+    CUdeviceptr p2 = (b2 > 0 && b2 < MAX_BUFS && g_bufs[b2].used) ? g_bufs[b2].dptr : 0;
+    uint32_t nu = (uint32_t)n_arg;
+    void* params[4] = { &p0, &p1, &p2, &nu };
+    CUresult r = f_cuLaunchKernel(
+        g_pipes[k_h],
+        (unsigned int)(gx < 1 ? 1 : gx), (unsigned int)(gy < 1 ? 1 : gy), (unsigned int)(gz < 1 ? 1 : gz),
+        (unsigned int)(bx < 1 ? 1 : bx), (unsigned int)(by < 1 ? 1 : by), (unsigned int)(bz < 1 ? 1 : bz),
+        0u, g_stream, params, NULL
+    );
+    return r == 0 ? 1 : 0;
+}
+
+int64_t tn_cuda_sync(void) {
+    if (!g_ready) return 0;
+    if (g_stream && f_cuStreamSynchronize) return f_cuStreamSynchronize(g_stream) == 0 ? 1 : 0;
+    if (f_cuCtxSynchronize) return f_cuCtxSynchronize() == 0 ? 1 : 0;
+    return 0;
 }
