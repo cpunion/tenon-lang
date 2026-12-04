@@ -148,23 +148,23 @@ pub record RenderPassSpec {
     clear_b  Float
 }
 
-pub attr game.ecs_system(stage Text)
+pub attr ecs_system(stage Text)
 
-@game.ecs_system("fixed_update")
+@ecs_system("fixed_update")
 pub fn sys_integrate_physics(inout w GameWorld, dt Float) types.NonNegative
     requires dt >= 0.0
 {
     w.step_physics(dt)
 }
 
-@game.ecs_system("collision")
+@ecs_system("collision")
 pub pure fn sys_broadphase_aabb(w GameWorld) types.NonNegative {
     w.count_aabb_collisions()
 }
 
-/// Pure-Taut compile-time ECS system schedule reflection built via generic `fns_with_attr("ecs_system")`.
+/// Pure-Taut compile-time ECS system schedule reflection built via generic `fns_with_attr(attr_id(ecs_system))`.
 pub comptime fn build_ecs_schedule_manifest() Text {
-    let syss = fns_with_attr("game.ecs_system")
+    let syss = fns_with_attr(attr_id(ecs_system))
     var names = ""
     var i = 0
     while i < len(syss) {

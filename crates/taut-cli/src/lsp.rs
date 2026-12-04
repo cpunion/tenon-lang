@@ -492,6 +492,7 @@ impl LspServer {
                 Err(load_err) => {
                     // Fallback: run single-file expansion + check on raw_program
                     if let Some(mut single) = analyzed.raw_program.clone() {
+                        let _ = taut_syntax::virtual_std::resolve_virtual_std_imports(&mut single);
                         taut_syntax::eval_cfg_attrs(&mut single);
                         if let Err(e) = taut_syntax::expand_comptime_and_macros(&mut single) {
                             analyzed.parse_error = Some((1, 1, e));
@@ -2516,9 +2517,42 @@ fn make_doc_symbol(name: &str, kind: u32, span: Span, detail: String, children: 
 }
 
 fn find_attr_decl<'a>(prog: &'a Program, name: &str) -> Option<&'a AttrDecl> {
+    // 1. Exact canonical or direct name match
     for item in &prog.items {
         if let Item::AttrDecl(a) = item {
-            if a.name == name {
+            if a.name == name || a.canonical() == name {
+                return Some(a);
+            }
+        }
+    }
+    // 2. Module-qualified shorthand match (e.g. `@web.get` -> `std.web.app.get`, `@lock.lattice` -> `std.lock.lock.lattice`)
+    if let Some((ns, member)) = name.rsplit_once('.') {
+        let suffix = format!(".{}", member);
+        let ns_seg = format!(".{}.", ns);
+        let ns_prefix = format!("{}.", ns);
+        let mut fallback: Option<&'a AttrDecl> = None;
+        for item in &prog.items {
+            if let Item::AttrDecl(a) = item {
+                let canon = a.canonical();
+                if canon.ends_with(&suffix) {
+                    if canon.contains(&ns_seg) || canon.starts_with(&ns_prefix) {
+                        return Some(a);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(a);
+                    }
+                }
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
+    // 3. Bare short name match (e.g. `import std.web.app.{get}` -> `@get`)
+    let bare_suffix = format!(".{}", name);
+    for item in &prog.items {
+        if let Item::AttrDecl(a) = item {
+            if a.canonical().ends_with(&bare_suffix) {
                 return Some(a);
             }
         }
@@ -2665,10 +2699,10 @@ fn format_member_hover(
 
 fn attribute_hover(name: &str) -> Option<String> {
     let desc = match name {
-        "web.get" => "```taut\n@web.get(\"/path\")\n```\n\nHTTP `GET` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()` with zero runtime reflection.",
-        "web.post" => "```taut\n@web.post(\"/path\")\n```\n\nHTTP `POST` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()`.",
-        "web.put" => "```taut\n@web.put(\"/path\")\n```\n\nHTTP `PUT` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()`.",
-        "web.delete" => "```taut\n@web.delete(\"/path\")\n```\n\nHTTP `DELETE` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()`.",
+        "web.get" => "```taut\n@web.get(\"/path\")\n```\n\nHTTP `GET` route handler attribute (`import std.web.app as web`). Discovered at compile time by `fns_with_attr(attr_id(get))` and `mount_annotated_routes!()` with zero runtime reflection.",
+        "web.post" => "```taut\n@web.post(\"/path\")\n```\n\nHTTP `POST` route handler attribute (`import std.web.app as web`). Discovered at compile time by `fns_with_attr(attr_id(post))` and `mount_annotated_routes!()`.",
+        "web.put" => "```taut\n@web.put(\"/path\")\n```\n\nHTTP `PUT` route handler attribute (`import std.web.app as web`). Discovered at compile time by `fns_with_attr(attr_id(put))` and `mount_annotated_routes!()`.",
+        "web.delete" => "```taut\n@web.delete(\"/path\")\n```\n\nHTTP `DELETE` route handler attribute (`import std.web.app as web`). Discovered at compile time by `fns_with_attr(attr_id(delete))` and `mount_annotated_routes!()`.",
         "ffi.repr" => "```taut\n@ffi.repr(C)\n```\n\nC-ABI compatible record memory layout for FFI and deterministic byte offsets (`size_of`, `align_of`, `offset_of`).",
         "ffi.packed" => "```taut\n@ffi.packed\n```\n\nUnaligned packed struct layout (`align = 1`, zero inter-field padding).",
         "ffi.align" => "```taut\n@ffi.align(N)\n```\n\nExplicit minimum power-of-two byte alignment for a record or union.",
@@ -2790,8 +2824,9 @@ fn format_attrs(attrs: &[Attr]) -> String {
     attrs
         .iter()
         .map(|a| {
+            let disp = a.display_name();
             if a.args.is_empty() {
-                format!("@{}", a.name)
+                format!("@{}", disp)
             } else {
                 let args: Vec<String> = a
                     .args
@@ -2805,7 +2840,7 @@ fn format_attrs(attrs: &[Attr]) -> String {
                         }
                     })
                     .collect();
-                format!("@{}({})", a.name, args.join(", "))
+                format!("@{}({})", disp, args.join(", "))
             }
         })
         .collect::<Vec<_>>()
@@ -3116,13 +3151,20 @@ fn format_attr_decl_sig(a: &AttrDecl) -> String {
         s.push_str("pub ");
     }
     s.push_str("attr ");
-    s.push_str(&a.name);
+    let short = a.name.rsplit('.').next().unwrap_or(&a.name);
+    s.push_str(short);
     if !a.params.is_empty() {
         s.push('(');
         let ps: Vec<String> = a
             .params
             .iter()
-            .map(|p| format!("{} {}", p.name, p.ty.display_name()))
+            .map(|p| {
+                if p.is_variadic {
+                    format!("...{} {}", p.name, p.ty.display_name())
+                } else {
+                    format!("{} {}", p.name, p.ty.display_name())
+                }
+            })
             .collect();
         s.push_str(&ps.join(", "));
         s.push(')');
@@ -3132,13 +3174,25 @@ fn format_attr_decl_sig(a: &AttrDecl) -> String {
 
 fn format_attr_decl_hover(a: &AttrDecl) -> String {
     let mut out = format!("```taut\n{}\n```", format_attr_decl_sig(a));
-    if let Some(doc) = attribute_hover(&a.name) {
+    if let Some(doc) = attribute_hover(&a.name).or_else(|| {
+        let short = a.name.rsplit('.').next().unwrap_or(&a.name);
+        if a.name.starts_with("std.web.app.") {
+            attribute_hover(&format!("web.{}", short))
+        } else if a.name.starts_with("std.lock.") {
+            attribute_hover(&format!("lock.{}", short))
+        } else {
+            None
+        }
+    }) {
         if let Some((_, rest)) = doc.split_once("\n\n") {
             out.push_str("\n\n");
             out.push_str(rest);
         }
     } else {
-        out.push_str("\n\nDeclared Taut compile-time attribute.");
+        out.push_str(&format!(
+            "\n\nDeclared Taut compile-time attribute (`@{}`).",
+            a.canonical()
+        ));
     }
     out
 }
@@ -3372,7 +3426,8 @@ mod tests {
 
     #[test]
     fn lsp_full_protocol_lifecycle_diagnostics_hover_def_completion_symbols_fmt() {
-        let sample_src = r#"@ffi.repr(C)
+        let sample_src = r#"import std.ffi
+@ffi.repr(C)
 pub record Packet {
     kind UInt8
     len  UInt16
@@ -3412,20 +3467,20 @@ pub fn bad_call() Int {
             "jsonrpc": "2.0", "method": "textDocument/didOpen",
             "params": { "textDocument": { "uri": uri, "languageId": "taut", "version": 1, "text": valid_with_refinement_err } }
         })));
-        // Hover over `Packet` (line 1, col 12) -> should include @ffi.repr(C) layout (`size_of = 8 B`)!
+        // Hover over `Packet` (line 2, col 12) -> should include @ffi.repr(C) layout (`size_of = 8 B`)!
         input.extend_from_slice(&frame(&json!({
             "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
-            "params": { "textDocument": { "uri": uri }, "position": { "line": 1, "character": 12 } }
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 2, "character": 12 } }
         })));
-        // Hover over `double_port` at callsite (line 17, col 14)
+        // Hover over `double_port` at callsite (line 18, col 14)
         input.extend_from_slice(&frame(&json!({
             "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
-            "params": { "textDocument": { "uri": uri }, "position": { "line": 17, "character": 14 } }
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 18, "character": 14 } }
         })));
-        // Go to definition of `double_port` from callsite (line 17, col 14) -> line 9!
+        // Go to definition of `double_port` from callsite (line 18, col 14) -> line 10!
         input.extend_from_slice(&frame(&json!({
             "jsonrpc": "2.0", "id": 4, "method": "textDocument/definition",
-            "params": { "textDocument": { "uri": uri }, "position": { "line": 17, "character": 14 } }
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 18, "character": 14 } }
         })));
         // Document symbols
         input.extend_from_slice(&frame(&json!({
@@ -3435,7 +3490,7 @@ pub fn bad_call() Int {
         // Completion after `pkt.` (update text to include `pkt.`)
         input.extend_from_slice(&frame(&json!({
             "jsonrpc": "2.0", "id": 6, "method": "textDocument/completion",
-            "params": { "textDocument": { "uri": uri }, "position": { "line": 16, "character": 4 } }
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 17, "character": 4 } }
         })));
         // Formatting
         input.extend_from_slice(&frame(&json!({
@@ -3480,9 +3535,9 @@ pub fn bad_call() Int {
         let hover_fn_md = hover_fn["result"]["contents"]["value"].as_str().unwrap();
         assert!(hover_fn_md.contains("ensures result >= 2"), "hover_fn={}", hover_fn_md);
 
-        // 5. Definition of `double_port` jumps to line 9 (0-based)
+        // 5. Definition of `double_port` jumps to line 10 (0-based)
         let def_resp = msgs.iter().find(|m| m.get("id") == Some(&json!(4))).unwrap();
-        assert_eq!(def_resp["result"]["range"]["start"]["line"], json!(9));
+        assert_eq!(def_resp["result"]["range"]["start"]["line"], json!(10));
 
         // 6. Document symbols include Packet, Port, double_port, bad_call
         let sym_resp = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap();
@@ -3633,7 +3688,8 @@ pub fn demo(r Range[3, 5], inout b Boxed) Int {
 
     #[test]
     fn lsp_signature_help_workspace_symbol_and_code_lens() {
-        let src = r#"@verify.checkfree
+        let src = r#"import std.verify
+@verify.checkfree
 pub pure fn safe_add(a Int where 0 <= self && self <= 100, b Int where 0 <= self && self <= 100) Int {
     a + b
 }
@@ -3653,7 +3709,7 @@ fn test_safe_add() {
         })));
         input.extend_from_slice(&frame(&json!({
             "jsonrpc": "2.0", "id": 2, "method": "textDocument/signatureHelp",
-            "params": { "textDocument": { "uri": uri }, "position": { "line": 7, "character": 25 } }
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 8, "character": 25 } }
         })));
         input.extend_from_slice(&frame(&json!({
             "jsonrpc": "2.0", "id": 3, "method": "workspace/symbol",
@@ -3699,7 +3755,8 @@ fn test_safe_add() {
 
     #[test]
     fn lsp_h5_gpu_code_lens_and_counterexample_quickfix() {
-        let gpu_src = r#"@gpu.kernel("elementwise")
+        let gpu_src = r#"import std.nn.gpu
+@gpu.kernel("elementwise")
 pub pure fn add_bias(x List[Float32], b List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x() as Int
     if i < (n as Int) {

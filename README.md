@@ -118,6 +118,7 @@ External TLA+ models easily drift from production code. In Taut, `@verify.model_
 
 ```taut
 import std.core.ops
+import std.verify
 
 pub enum LeaseEvent { Acquire, Revoke }
 pub enum LeaseReject { Disabled }
@@ -177,6 +178,8 @@ If production code ever branches on `s.ever_revoked` (e.g. `if s.ever_revoked { 
 Write a GPU kernel once with static bounds and cross-thread write-disjointness checks, and emit **Metal, CUDA, Vulkan SPIR-V, WGSL, and ROCm HIP** from the same source:
 
 ```taut
+import std.nn.gpu
+
 @gpu.kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
 pub fn saxpy(x List[Float32], y List[Float32], inout out List[Float32], alpha Float32) {
     let i = gpu_global_id_x()
@@ -187,6 +190,9 @@ pub fn saxpy(x List[Float32], y List[Float32], inout out List[Float32], alpha Fl
 For low-level CPU systems code, combine deterministic C-ABI structs with statically verified zero-allocation functions:
 
 ```taut
+import std.ffi
+import std.mem
+
 @ffi.repr(C)
 pub record PacketHeader { magic Int, length Int, checksum Int }
 
@@ -295,6 +301,7 @@ For LLM **training & fine-tuning**, Taut pairs declarative `@gpu.graph` optimize
 import std.core.types
 import std.gpu.tensor
 import std.nn as nn
+import std.nn.gpu
 
 // Declarative GPU training op: master-weight-free FP16 AdamW (zero hand-written GPU kernels)
 @gpu.graph("tensor_dataflow")
@@ -335,6 +342,7 @@ Reuse the entire Python ML/data ecosystem from native Taut binaries without extr
 ```taut,no_run
 import std.os.io
 import std.interop.python
+import std.ffi
 
 // Inject a native LLVM-compiled Taut method directly onto a Python subclass!
 @ffi.export

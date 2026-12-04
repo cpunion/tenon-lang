@@ -52,6 +52,8 @@
 无需引入任何新关键字或新 AST 节点，复用命名空间属性与普通 `pure fn` 即可向 `taut evolve check` 登记跨版本迁移与保留策略：
 
 ```taut,ignore
+import std.evolve
+
 @evolve.migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order)
 pub pure fn upgrade_order(old Order@v1) (Order@v2, OrderArchive) { ... }
 

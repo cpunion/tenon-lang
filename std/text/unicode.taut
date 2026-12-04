@@ -5,6 +5,7 @@
 
 import std.core.types
 import std.core.ops
+import std.mem
 
 @inline
 pure fn is_utf8_cont(b Int) Bool {

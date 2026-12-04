@@ -2,6 +2,7 @@
 
 import std.core.ops
 import std.text.builder
+import std.ffi
 
 @ffi.link("sqlite3")
 extern "C" fn sqlite3_open(filename Ptr[UInt8], pp_db MutPtr[MutPtr[CVoid]]) CInt

@@ -2872,6 +2872,7 @@ mod tests {
     #[test]
     fn emits_all_polyglot_bridges_cleanly() {
         let src = r#"
+import std.ffi
 @ffi.repr(C)
 pub record Vec2C {
     x Float32

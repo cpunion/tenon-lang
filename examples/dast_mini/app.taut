@@ -6,6 +6,9 @@
 //   - Anti-Join `SessionMsgList` overlay (zero duplicate bubbles on commit handoff)
 //   - Compiled Web `coalesce_ms = 33` + Telegram `1200ms` throttle + Email Dead-Stream Elimination
 
+import std.sync.topology as sync
+import std.evolve
+
 @evolve.schema("dast.AgentSession")
 @sync.partition(key = "session_id", writer = "SingleFenced")
 @sync.reconciled(fencing = "exec_epoch")

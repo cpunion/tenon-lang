@@ -1,3 +1,5 @@
+import std.nn.gpu
+
 @gpu.kernel(grid_x=8,grid_y=1,grid_z=1,group_x=4,group_y=1,group_z=1)
 pub fn bounded(input List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()

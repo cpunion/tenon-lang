@@ -11,6 +11,7 @@ import std.core.types
 import std.core.ops
 import std.core.iter
 import std.text.text
+import std.mem
 
 pub record Map[K ops.Hash + ops.Eq, V] {
     /// Open-addressing power-of-2 hash index table (4B Int32): -1 = empty, -2 = tombstone, >= 0 = dense slot index

@@ -19,6 +19,7 @@ import std.text.text
 import std.os.io
 import std.gpu.metal.gpu as gpumod
 import std.gpu.window.window
+import std.nn.gpu
 
 pub record Candle {
     open  Float

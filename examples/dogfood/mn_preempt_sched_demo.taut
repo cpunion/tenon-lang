@@ -5,6 +5,7 @@ import std.core.types
 import std.os.io
 import std.sync.sched
 import std.text.text
+import std.ffi
 
 @ffi.c_src("../../benchmarks/c/bench_ffi_helper.c")
 extern "C" {

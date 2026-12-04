@@ -294,6 +294,7 @@ pub fn run_local_llm(gguf_path Text, prompt Text) Result[Int, Text] {
                 <pre><code data-lang="taut" data-taut="no_run">import std.core.types
 import std.gpu.tensor
 import std.nn as nn
+import std.nn.gpu
 
 // Declarative GPU training graph (Philox SR FP16 AdamW, -50% VRAM)
 @gpu.graph("tensor_dataflow")
@@ -364,6 +365,7 @@ pub fn main() Int {
                   <span class="badge badge-info">Native @ffi.export</span>
                 </div>
                 <pre><code data-lang="taut" data-taut="no_run">import std.interop.python
+import std.ffi
 
 // Compiled by LLVM to native machine code, attached to a Python class!
 @ffi.export
@@ -584,7 +586,8 @@ pub pure fn safe_inv(l Ledger) Bool { l.balance &gt;= 0 }</code></pre>
               <h3>Verified Kernels &amp; Proof Certificates</h3>
               <p>Prove GPU write-disjointness, constant-space <code>@mem.fip</code> reuse, and independently replay <code>.smt2</code> proofs.</p>
             </div>
-            <pre class="ladder-snippet"><code data-lang="taut" data-taut="no_run">@gpu.kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
+            <pre class="ladder-snippet"><code data-lang="taut" data-taut="no_run">import std.nn.gpu
+@gpu.kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
 pub fn saxpy(x List[Float32], inout out List[Float32]) { out[gpu_global_id_x()] = x[gpu_global_id_x()] }</code></pre>
           </article>
         </div>

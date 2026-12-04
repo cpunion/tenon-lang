@@ -5,6 +5,7 @@
 // compile time using Taut's `@linear` typestate verifier!
 
 import std.core.types
+import std.ffi
 
 @ffi.c_src("cuda_shim.c")
 extern "C" {

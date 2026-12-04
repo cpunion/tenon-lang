@@ -12,6 +12,7 @@ import std.core.types
 import std.core.ops
 import std.collections.map
 import std.collections.set
+import std.verify
 
 pub enum BarrierAgentState {
     WaitingBarrier

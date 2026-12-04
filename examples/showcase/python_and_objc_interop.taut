@@ -12,6 +12,7 @@ import std.text.text
 import std.os.io
 import std.interop.python
 import std.interop.objc
+import std.ffi
 
 // Native LLVM-compiled Taut methods injected directly onto a Python subclass!
 @ffi.export

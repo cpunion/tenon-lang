@@ -5,6 +5,7 @@ import std.text.text
 import std.text.builder
 import std.core.ops
 import std.core.types
+import std.mem
 
 pub record DateTime {
     year   Int

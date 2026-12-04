@@ -5,6 +5,8 @@
 Declare the global invocation count along each axis. For example, this grid contains two rows of eight invocations.
 
 ```taut
+import std.nn.gpu
+
 @gpu.kernel(grid_x = 8, grid_y = 2, grid_z = 1)
 pub fn clear(inout out List[Float32]) {
     out[gpu_global_id_y() * 8 + gpu_global_id_x()] = 0.0 as Float32
@@ -32,6 +34,7 @@ Import `std.gpu.runtime` and `std.gpu.tensor`. A single-use chain of one or two 
 ```taut
 import std.gpu.runtime
 import std.gpu.tensor
+import std.nn.gpu
 
 @gpu.graph
 pub fn two_layer_mlp(

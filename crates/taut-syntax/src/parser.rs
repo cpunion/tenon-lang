@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 
 pub fn parse(src: &str) -> Result<Program, ParseError> {
     let mut prog = parse_with_file_id(src, 0)?;
+    crate::virtual_std::resolve_virtual_std_imports(&mut prog).map_err(|message| ParseError {
+        message,
+        span: Span::default(),
+    })?;
     crate::eval_cfg_attrs(&mut prog);
     crate::comptime::expand_comptime_and_macros(&mut prog).map_err(|message| ParseError {
         message,
@@ -208,7 +212,7 @@ impl Parser {
 
     /// Parses either a bare attribute name (`@must_use`) or a dotted domain attribute (`@gpu.kernel`, `@sync.view`).
     fn parse_attr_path(&mut self) -> Result<(String, Span), ParseError> {
-        let (mut name, start) = self.expect_ident()?;
+        let (mut name, start) = self.expect_attr_segment()?;
         let mut end = start;
         while self.peek().kind == TokenKind::Dot {
             self.bump();
@@ -237,6 +241,8 @@ impl Parser {
             file_visibility: Vec::new(),
             build_config: BTreeMap::new(),
             comptime_items: Vec::new(),
+            comptime_diagnostics: Vec::new(),
+            comptime_artifacts: BTreeMap::new(),
         })
     }
 
@@ -285,6 +291,7 @@ impl Parser {
             }
             attrs.push(Attr {
                 name,
+                source_name: None,
                 args,
                 span: full_span,
             });
@@ -478,7 +485,7 @@ impl Parser {
             }
             if kw == "attr" {
                 let start = self.bump().span;
-                let (aname, name_span) = self.parse_attr_path()?;
+                let (aname, name_span) = self.expect_ident()?;
                 let mut params = Vec::new();
                 let mut end = name_span;
                 if self.eat(&TokenKind::LParen) {
@@ -486,6 +493,48 @@ impl Parser {
                         self.skip_newlines();
                         if self.peek().kind == TokenKind::RParen {
                             end = self.bump().span;
+                            break;
+                        }
+                        if self.peek().kind == TokenKind::DotDotDot {
+                            let dspan = self.bump().span;
+                            let (pname, pty) = if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                                let (n, _) = self.expect_ident()?;
+                                let t = if self.peek().kind != TokenKind::Comma
+                                    && self.peek().kind != TokenKind::RParen
+                                {
+                                    self.parse_type_expr()?
+                                } else {
+                                    TypeExpr::Named {
+                                        name: "Any".into(),
+                                        version: None,
+                                        args: Vec::new(),
+                                        span: dspan,
+                                    }
+                                };
+                                (n, t)
+                            } else {
+                                (
+                                    "args".into(),
+                                    TypeExpr::Named {
+                                        name: "Any".into(),
+                                        version: None,
+                                        args: Vec::new(),
+                                        span: dspan,
+                                    },
+                                )
+                            };
+                            params.push(ParamDecl {
+                                is_inout: false,
+                                is_comptime: false,
+                                is_variadic: true,
+                                name: pname,
+                                ty: pty,
+                                predicate: None,
+                                default: None,
+                                span: dspan,
+                            });
+                            let _ = self.eat(&TokenKind::Comma);
+                            end = self.expect(TokenKind::RParen)?.span;
                             break;
                         }
                         let (pname, pstart) = self.expect_ident()?;
@@ -511,6 +560,7 @@ impl Parser {
                     attrs,
                     is_pub,
                     name: aname,
+                    canonical_name: None,
                     params,
                     span: start.merge(end),
                 })]);
@@ -1271,6 +1321,7 @@ impl Parser {
             }
             attrs.push(Attr {
                 name: "__effects".into(),
+                source_name: None,
                 args: eff_args,
                 span: eff_start,
             });

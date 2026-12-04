@@ -114,7 +114,9 @@ pub fn valid_leap() Date { Date { year = 2024, month = 2, day = 29 } }</code></p
               <button class="copy-button" type="button" data-copy="cb-2" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-2">pub record Lease {
+          <pre><code id="cb-2">import std.verify
+
+pub record Lease {
     owner Int
     epoch Int
     allow_reopen_bug Bool
@@ -186,6 +188,9 @@ pub pure fn bad_branch(l Ledger) Int {
             </div>
           </div>
           <pre><code id="cb-4">// Proved under Strong Fairness: MarkSettled eventually succeeds despite crash cutpoints
+
+import std.verify
+
 @verify.model_check(
     init = init_outbox,
     events = outbox_events,
@@ -222,7 +227,10 @@ pub pure fn verify_wf_catches_crash_loop() Bool { true }</code></pre>
               <button class="copy-button" type="button" data-copy="cb-5" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-5" data-lang="taut">@ffi.repr(C)
+          <pre><code id="cb-5" data-lang="taut">import std.ffi
+import std.mem
+
+@ffi.repr(C)
 pub record PacketHeader {
     magic Int
     length Int
@@ -250,7 +258,9 @@ pub pure fn checksum_series(n Int where 0 &lt;= self &amp;&amp; self &lt;= 1000)
             <span>saxpy_kernel.taut (see <code>apps/taut-ai-bench/kernels/ai_kernels.taut</code>)</span>
             <button class="copy-button" type="button" data-copy="cb-6" hidden>Copy</button>
           </div>
-          <pre><code id="cb-6" data-lang="taut">@gpu.kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
+          <pre><code id="cb-6" data-lang="taut">import std.nn.gpu
+
+@gpu.kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
 pub fn k_saxpy_f32(
     x List[Float32],
     y List[Float32],
@@ -275,19 +285,21 @@ pub fn k_saxpy_f32(
             <span>account_evolution.taut</span>
             <button class="copy-button" type="button" data-copy="cb-7" hidden>Copy</button>
           </div>
-          <pre><code id="cb-7" data-lang="taut" data-taut="no_run">@evolve.schema.schema("acme.Account")
+          <pre><code id="cb-7" data-lang="taut" data-taut="no_run">import std.evolve
+
+@evolve.schema("acme.Account")
 pub record Account {
-    @evolve.schema.field(1) id Int
-    @evolve.schema.field(2) cents Int where self &gt;= 0
-    @evolve.schema.field(3) currency_code Int where self &gt;= 0 = 840
+    @evolve.field(1) id Int
+    @evolve.field(2) cents Int where self &gt;= 0
+    @evolve.field(3) currency_code Int where self &gt;= 0 = 840
 }
 
-@evolve.schema.migration(entity = "Account", from = "v1", to = "v2", down = downgrade_account)
+@evolve.migration(entity = "Account", from = "v1", to = "v2", down = downgrade_account)
 pub pure fn upgrade_account(a Account@v1) Account@v2 {
     Account@v2 { id = a.id, cents = a.cents, currency_code = 840 }
 }
 
-@evolve.schema.allow_loss(b.currency_code)
+@evolve.allow_loss(b.currency_code)
 pub pure fn downgrade_account(b Account@v2) Account@v1 {
     Account@v1 { id = b.id, cents = b.cents }
 }
@@ -306,7 +318,10 @@ pub pure fn downgrade_account(b Account@v2) Account@v1 {
               <button class="copy-button" type="button" data-copy="cb-8" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-8" data-lang="taut" data-taut="no_run">@lock.lattice
+          <pre><code id="cb-8" data-lang="taut" data-taut="no_run">import std.lock
+import std.ffi
+
+@lock.lattice
 pub enum KernelLocks {
     SessionLock
     StorageTxnLock
@@ -424,6 +439,7 @@ pub fn run_local_llm(gguf_path Text, prompt Text) Result[Int, Text] {
           <pre><code id="cb-10b" data-lang="taut">import std.core.types
 import std.gpu.tensor
 import std.nn as nn
+import std.nn.gpu
 
 // Declarative GPU training op: master-weight-free FP16 AdamW with Philox stochastic rounding
 @gpu.graph("tensor_dataflow")
@@ -464,6 +480,7 @@ pub pure fn run_rmsnorm_train_step() Result[nn.TrainStepReceipt, Text] {
           </div>
           <pre><code id="cb-11" data-lang="taut" data-taut="no_run">import std.os.io
 import std.interop.python
+import std.ffi
 
 // Native LLVM-compiled Taut method injected directly onto a Python subclass!
 @ffi.export

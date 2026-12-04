@@ -1,6 +1,8 @@
 // Negative Control: Bounded `journal_budget` contradicts `offline_recovery = NeverReset`!
 // Protocol Constraint Solver MUST reject this at compile time with diagnostic P2014.
 
+import std.sync.topology as sync
+
 @sync.view(
     "session.broken_msg_list",
     durability = "Reconstructible",

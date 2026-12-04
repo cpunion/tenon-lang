@@ -52,3 +52,13 @@ fn load(path Text) Result[Text, ReadError] {
 - 派生示例生成可检查的接口实现。调用示例返回约定的脱敏文本，生成的方法若违反接口签名或契约，编译器给出相应诊断。
 - 在同一条测试中，直接读取 `account.token` 得到原始文本，调用派生方法得到包含 `token=***` 的日志。
 - 在两次临时失败后成功的场景，对显式重试范围内外分别计数。JIT 与 LLVM AOT 都应得到一次业务调用和三次读取。
+
+## 2026-12-04 演进定稿：可导入模块属性与纯 Taut 静态检验领域（`@comptime.check`）
+
+为彻底消除全局属性名冲突并允许用户按一等能力构建自定义 Domain（例如架构分层校验、拓扑约束求解、死锁检测等），在保持“普通属性不隐式改写函数体”的原则下，开放了 3 项最小正交原语：
+
+1. **模块限定属性解析与 `E0216`**：库模块只需声明无前缀的 `pub attr get(path Text)`；调用方通过标准 `import std.web.app as web` / `import std.nn.gpu as g` / `import std.lock` 解析 `@web.get` / `@g.kernel` / `@lock.lattice`，内部统一以 `attr_id(get)` 获取全局唯一规范 ID，两个独立包声明同名属性零冲突；未定义或未导入属性静态报 `E0216`。
+2. **全量只读反射补齐**：在 `fns_with_attr` / `records_with_attr` / `TypeInfo` 基础上新增 `types_with_attr`、`enums_with_attr`、`impls_with_attr`、`all_impls` 与调用图反射 `callees_of(fn_info)`。
+3. **编译期检验钩子与构建产物**：`@comptime.check` 标注的 `comptime fn()` 在宏与派生展开后自动运行，可通过 `compile_error_at(span, code, msg[, notes])` 输出带精准源码位置和错误码的静态诊断，并通过 `comptime_emit_artifact(key, payload)` 输出结构化清单。
+
+标准库中的 `@sync.*`（[std/sync/topology.taut](../../std/sync/topology.taut)）与 `@lock.*`（[std/lock/lock.taut](../../std/lock/lock.taut)，含跨函数传递死锁检验）均已彻底移出 Rust 编译器内核，完全以纯 Taut 元编程实现。

@@ -1,5 +1,7 @@
 // Real square root for nonnegative inputs. Nonpositive inputs give zero.
 // Positive infinity and NaN propagate through the result.
+import std.mem
+
 @mem.no_heap
 pub pure fn sqrt_nonnegative_float(x Float) Float {
     if x <= 0.0 { return 0.0 }

@@ -2,6 +2,8 @@
 // Compiles `async fn` into zero-thread stackless Poll state machines with genuine suspend/resume
 // and Perceus zero-leak frame cleanup!
 
+import std.mem
+
 @mem.no_heap
 pub pure fn combine_fenced_scores(a Int, b Int) Int {
     a * 2 + b

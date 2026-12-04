@@ -3357,6 +3357,7 @@ mod tests {
     #[test]
     fn validates_wgsl_block_temps_range_snapshots_and_tuple_match() {
         let source = r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn load(x__y UInt32, inout sink List[Float32]) { sink[gpu_global_id_x()] = x__y as Float32 }
 @gpu.kernel
@@ -3396,6 +3397,7 @@ pub fn pairs(inout out List[Float32]) {
     #[test]
     fn compiles_single_source_kernel_and_gpu_graph_to_msl_and_wgsl() {
         let src = r#"
+import std.nn.gpu
 @gpu.struct("std430")
 pub record MatMulDims {
     m UInt32
@@ -3506,6 +3508,7 @@ pub fn mlp_layer(a List[Float32], b List[Float32], bias List[Float32], dims MatM
 
         // Negative control 1: Divergent `gpu_barrier()` inside thread-dependent branch -> E0842!
         let bad_barrier = r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_div_barrier(inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
@@ -3524,6 +3527,7 @@ pub fn bad_div_barrier(inout out List[Float32], n UInt32) {
 
         // Negative control 2: Data race writing thread-invariant index `out[0]` -> E0843!
         let bad_race = r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_race_write(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -3555,6 +3559,7 @@ pub fn bad_race_write(x List[Float32], inout out List[Float32]) {
 
         // FP16 (`Float16` -> Metal `half` / WGSL `enable f16;` + `f16`) & BF16 (`BFloat16` -> Metal `bfloat`) shader emission
         let fp16_src = r#"
+import std.nn.gpu
 @gpu.kernel(workgroup_size = (8, 8, 1))
 pub fn fp16_mixed_dot(a List[Float16], b List[BFloat16], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
@@ -3592,6 +3597,7 @@ pub fn fp16_mixed_dot(a List[Float16], b List[BFloat16], inout out List[Float32]
 
         // J3: `gpu_shared_f16` (`threadgroup half` / `var<workgroup> array<f16>`) + GPU math (`gpu_rsqrt`, `gpu_exp`) + 3-stage `@gpu.graph` fusion!
         let j3_src = r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn tiled_f16_norm(x List[Float16], inout out List[Float16], n UInt32) {
     var tile = gpu_shared_f16(16)
@@ -3676,6 +3682,7 @@ pub fn three_stage_chain(x List[Float32], b List[Float32], n UInt32) List[Float3
     #[test]
     fn emits_cuda_spirv_glsl_and_metal_simdgroup_mma_kernels() {
         let src = r#"
+import std.nn.gpu
 @gpu.kernel(simdgroup_mma = true)
 pub fn mma_tile_f16(x List[Float16], inout out List[Float16], n UInt32) {
     var tile = gpu_shared_f16(16)
@@ -3728,6 +3735,7 @@ pub fn mma_tile_f16(x List[Float16], inout out List[Float16], n UInt32) {
         );
 
         let mma_src = r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn k_test_mma(a List[Float32], b List[Float16], inout out List[Float32], n UInt32) {
     var sa = gpu_shared_f16(64)
@@ -3780,6 +3788,7 @@ pub fn k_test_mma(a List[Float32], b List[Float16], inout out List[Float32], n U
     #[test]
     fn preserves_block_expr_statements_shadowing_and_mutations_across_backends() {
         let src = r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn shadow_block_barrier(inout out List[Float32]) {
     let lane = gpu_local_id_x() as Int
@@ -3950,6 +3959,7 @@ pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
     #[test]
     fn wgsl_supports_subword_unpacking_subgroups_workgroup_size_and_reserved_words() {
         let src = r#"
+import std.nn.gpu
 @gpu.kernel(workgroup_size = (128, 1, 1))
 pub fn k_subword_subgroup_demo(
     w_u8 List[UInt8],

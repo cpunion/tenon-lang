@@ -1,0 +1,14 @@
+// Taut Standard Library — std/nn/gpu.taut
+// Lightweight importable GPU attribute module for neural-network & tensor code:
+//   import std.nn.gpu
+//   @gpu.kernel
+//   pub fn my_op(...) { ... }
+
+@builtin_attr("gpu.kernel")
+pub attr kernel(...args Any)
+
+@builtin_attr("gpu.graph")
+pub attr graph(...args Any)
+
+@builtin_attr("gpu.struct")
+pub attr struct(...args Any)

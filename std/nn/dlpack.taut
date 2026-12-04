@@ -5,6 +5,7 @@
 // with ZERO memory copies!
 
 import std.core.types
+import std.ffi
 
 pub const kDLCPU Int32 = 1 as Int32
 pub const kDLCUDA Int32 = 2 as Int32

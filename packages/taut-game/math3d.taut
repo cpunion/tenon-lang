@@ -3,6 +3,8 @@
 
 import std.core.types
 import std.math
+import std.ffi
+import std.mem
 
 /// Comptime target simulation rate (60 Hz) and fixed timestep delta.
 pub const TARGET_FPS types.Positive = comptime { 60 }

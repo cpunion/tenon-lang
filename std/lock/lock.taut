@@ -1,0 +1,239 @@
+// Taut Standard Library — std/lock/lock.taut
+// Pure-Taut Metaprogramming Deadlock-Free Lock Lattice Verifier (`@comptime.check`).
+// Replaces hardcoded compiler lock-order checking with user-extensible compile-time reflection:
+// validates `@lock.lattice` enums, direct `@lock.acquires(...)` ordering, AND cross-function
+// transitive lock ordering via `callees_of(fn_info)`, emitting both `E0953` diagnostics and
+// structured `verify.protocol_cases` reports for `taut modelcheck`.
+
+pub attr lattice()
+pub attr acquires(...locks Any)
+
+comptime fn _lock_span_json(sp SpanInfo) Text {
+    "{\"start\":" ++ int_to_text(sp.start) ++
+        ",\"end\":" ++ int_to_text(sp.end) ++
+        ",\"line\":" ++ int_to_text(sp.line) ++
+        ",\"col\":" ++ int_to_text(sp.col) ++
+        ",\"file_id\":" ++ int_to_text(sp.file_id) ++ "}"
+}
+
+comptime fn _lock_lookup_idx(keys List[Text], target Text) Int {
+    var i = 0
+    while i < len(keys) {
+        if keys[i] == target {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+comptime fn _lock_case_json(
+    protocol Text,
+    case_name Text,
+    passed Bool,
+    states Int,
+    violated_inv Text,
+    reason Text,
+    has_span Bool,
+    sp SpanInfo
+) Text {
+    let verdict = if passed { "ExhaustiveInModel" } else { "CounterexampleFound" }
+    let inv_json = if len(violated_inv) == 0 { "null" } else { json_escape(violated_inv) }
+    let reason_json = if len(reason) == 0 { "null" } else { json_escape(reason) }
+    let span_json = if has_span { _lock_span_json(sp) } else { "null" }
+    let trace_json = if len(reason) == 0 { "[]" } else { "[" ++ json_escape(reason) ++ "]" }
+    "{\"protocol\":" ++ json_escape(protocol) ++
+        ",\"case_name\":" ++ json_escape(case_name) ++
+        ",\"expect_violation\":false" ++
+        ",\"passed\":" ++ bool_to_text(passed) ++
+        ",\"verdict\":" ++ json_escape(verdict) ++
+        ",\"states_explored\":" ++ int_to_text(states) ++
+        ",\"violated_invariant\":" ++ inv_json ++
+        ",\"expected_invariant\":null" ++
+        ",\"fault_traversed\":null" ++
+        ",\"reason\":" ++ reason_json ++
+        ",\"diagnostic_span\":" ++ span_json ++
+        ",\"counterexample_trace\":" ++ trace_json ++
+        ",\"counterexample_events\":[]" ++
+        ",\"counterexample_cycle_events\":[]" ++
+        ",\"counterexample_states\":[]}"
+}
+
+@comptime.check
+pub comptime fn verify_lock_lattice() {
+    let a_lattice = attr_id(lattice)
+    let a_acquires = attr_id(acquires)
+
+    let lattice_enums = enums_with_attr(a_lattice)
+    var rank_keys List[Text] = []
+    var rank_lattices List[Text] = []
+    var rank_vals List[Int] = []
+    var cases List[Text] = []
+
+    // 1. Validate `@lock.lattice` enums and build variant rank map (`Variant` + `Enum.Variant`).
+    for en in lattice_enums {
+        let vs = en.variants
+        var seen List[Text] = []
+        var dup = ""
+        var idx = 0
+        while idx < len(vs) {
+            let vname = vs[idx]
+            if _lock_lookup_idx(seen, vname) >= 0 {
+                dup = vname
+                break
+            }
+            seen = push(seen, vname)
+            rank_keys = push(rank_keys, vname)
+            rank_lattices = push(rank_lattices, en.name)
+            rank_vals = push(rank_vals, idx)
+
+            rank_keys = push(rank_keys, en.name ++ "." ++ vname)
+            rank_lattices = push(rank_lattices, en.name)
+            rank_vals = push(rank_vals, idx)
+            idx = idx + 1
+        }
+        if len(dup) > 0 {
+            let msg = "duplicate lock level `" ++ dup ++ "` in `@lock.lattice` enum `" ++ en.name ++ "`"
+            compile_error_at(en.span, "E0953", msg)
+            cases = push(
+                cases,
+                _lock_case_json(
+                    "LockLattice::" ++ en.name,
+                    "strict_partial_order",
+                    false,
+                    len(vs),
+                    "AcyclicLockLattice",
+                    msg,
+                    true,
+                    en.span
+                )
+            )
+        } else {
+            cases = push(
+                cases,
+                _lock_case_json(
+                    "LockLattice::" ++ en.name,
+                    "strict_partial_order",
+                    true,
+                    len(vs),
+                    "",
+                    "",
+                    false,
+                    en.span
+                )
+            )
+        }
+    }
+
+    // 2. Index every function / method carrying `@lock.acquires(...)` for direct + transitive checks.
+    let acq_fns = fns_with_attr(a_acquires)
+    var fn_names List[Text] = []
+    var fn_short_names List[Text] = []
+    var fn_lock_lists List[List[Text]] = []
+
+    for fi in acq_fns {
+        fn_names = push(fn_names, fi.full_name)
+        fn_short_names = push(fn_short_names, fi.name)
+        fn_lock_lists = push(fn_lock_lists, fi.args)
+    }
+
+    for fi in acq_fns {
+        let locks = fi.args
+        let fname = fi.full_name
+        var attr_span = fi.span
+        for ae in fi.attr_entries {
+            if ae.name == a_acquires {
+                attr_span = ae.span
+                break
+            }
+        }
+
+        // 2a. Check direct lock acquisition order within `fi`.
+        var violation = ""
+        var i = 0
+        while i + 1 < len(locks) {
+            let la = locks[i]
+            let lb = locks[i + 1]
+            let ia = _lock_lookup_idx(rank_keys, la)
+            let ib = _lock_lookup_idx(rank_keys, lb)
+            if ia >= 0 && ib >= 0 {
+                let lat_a = rank_lattices[ia]
+                let lat_b = rank_lattices[ib]
+                let ra = rank_vals[ia]
+                let rb = rank_vals[ib]
+                if lat_a == lat_b && ra >= rb {
+                    violation = "fn `" ++ fname ++ "` acquires `" ++ la ++ "` (rank " ++ int_to_text(ra) ++ ") then `" ++ lb ++ "` (rank " ++ int_to_text(rb) ++ ") violating `" ++ lat_a ++ "`"
+                    break
+                }
+            }
+            i = i + 1
+        }
+
+        // 2b. Check cross-function transitive call-graph lock order via `callees_of(fi)`.
+        if len(violation) == 0 && len(locks) > 0 {
+            let direct_callees = callees_of(fi)
+            for callee in direct_callees {
+                var cidx = _lock_lookup_idx(fn_names, callee)
+                if cidx < 0 {
+                    cidx = _lock_lookup_idx(fn_short_names, callee)
+                }
+                if cidx >= 0 {
+                    let c_locks = fn_lock_lists[cidx]
+                    for held in locks {
+                        let ih = _lock_lookup_idx(rank_keys, held)
+                        if ih < 0 { continue }
+                        let lat_h = rank_lattices[ih]
+                        let rh = rank_vals[ih]
+                        for next_l in c_locks {
+                            let inl = _lock_lookup_idx(rank_keys, next_l)
+                            if inl < 0 { continue }
+                            let lat_n = rank_lattices[inl]
+                            let rn = rank_vals[inl]
+                            if lat_h == lat_n && rh >= rn {
+                                violation = "fn `" ++ fname ++ "` holds `" ++ held ++ "` (rank " ++ int_to_text(rh) ++ ") and calls `" ++ callee ++ "` which acquires `" ++ next_l ++ "` (rank " ++ int_to_text(rn) ++ ") violating `" ++ lat_h ++ "`"
+                                break
+                            }
+                        }
+                        if len(violation) > 0 { break }
+                    }
+                }
+                if len(violation) > 0 { break }
+            }
+        }
+
+        if len(violation) > 0 {
+            compile_error_at(attr_span, "E0953", violation)
+            cases = push(
+                cases,
+                _lock_case_json(
+                    "LockOrder::" ++ fname,
+                    "acquires(" ++ join(locks, " -> ") ++ ")",
+                    false,
+                    len(locks),
+                    "DeadlockFreeLockOrder",
+                    violation,
+                    true,
+                    attr_span
+                )
+            )
+        } else {
+            cases = push(
+                cases,
+                _lock_case_json(
+                    "LockOrder::" ++ fname,
+                    "acquires(" ++ join(locks, " -> ") ++ ")",
+                    true,
+                    len(locks),
+                    "",
+                    "",
+                    false,
+                    attr_span
+                )
+            )
+        }
+    }
+
+    if len(cases) > 0 {
+        comptime_emit_artifact("verify.protocol_cases", "[" ++ join(cases, ",") ++ "]")
+    }
+}

@@ -512,6 +512,7 @@ mod tests {
     #[test]
     fn emits_valid_typescript_swift_and_kotlin_bindings() {
         let prog = taut_syntax::parse(r#"
+import std.ffi
 pub type Price = Int where self > 0
 
 pub record Tick {

@@ -4,6 +4,16 @@
 // with real GPU SPIR-V pipelines (Q4_0 GEMV, RMSNorm, SwiGLU, Paged FlashAttention-2, Vulkan 1.3 DP4A & CoopMat).
 
 import std.core.types
+import std.ffi
+
+@builtin_attr("gpu.kernel")
+pub attr kernel(...args Any)
+
+@builtin_attr("gpu.graph")
+pub attr graph(...args Any)
+
+@builtin_attr("gpu.struct")
+pub attr struct(...args Any)
 
 @ffi.c_src("vulkan_shim.c")
 

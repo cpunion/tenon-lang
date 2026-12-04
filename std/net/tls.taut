@@ -6,6 +6,7 @@
 import std.core.ops
 import std.net.reactor
 import std.net.http
+import std.ffi
 
 pub const SSL_VERIFY_NONE         Int = 0
 pub const SSL_VERIFY_PEER         Int = 1

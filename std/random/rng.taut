@@ -6,6 +6,7 @@
 //   - Generic Fisher-Yates `shuffle[T]` & uniform `choose[T]` (NOTE: NOT for cryptographic secrets; use `std/crypto`).
 
 import std.core.types
+import std.mem
 
 pub record Rng {
     state Int

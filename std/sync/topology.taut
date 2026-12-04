@@ -1,0 +1,289 @@
+// Taut Standard Library — std/sync/topology.taut
+// Pure-Taut Metaprogramming Sync Topology Solver (`@comptime.check`).
+// Replaces hardcoded compiler sync logic with user-extensible compile-time reflection:
+// validates `@sync.partition`, `@sync.reconciled`, `@sync.axis`, `@sync.stream`,
+// `@sync.view`, `@sync.subscriber`, `@sync.client`, `@sync.channel` and emits the
+// derived Universal SyncKernel `sync.manifest` build artifact.
+
+pub attr partition(...args Any)
+pub attr reconciled(...args Any)
+pub attr axis(...args Any)
+pub attr stream(...args Any)
+pub attr view(...args Any)
+pub attr subscriber(...args Any)
+pub attr client(...args Any)
+pub attr channel(...args Any)
+
+comptime fn _sync_named(entry AttrInfo, key Text) Text {
+    let ks = entry.named_keys
+    let vs = entry.named_vals
+    var i = 0
+    while i < len(ks) {
+        if ks[i] == key {
+            return vs[i]
+        }
+        i = i + 1
+    }
+    ""
+}
+
+comptime fn _sync_has_named(entry AttrInfo, key Text) Bool {
+    let ks = entry.named_keys
+    var i = 0
+    while i < len(ks) {
+        if ks[i] == key {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+comptime fn _sync_find_entry_idx(entries List[AttrInfo], target Text) Int {
+    var i = 0
+    while i < len(entries) {
+        if entries[i].name == target {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+comptime fn _sync_parse_bytes(raw Text, fallback Int) Int {
+    let s = raw.trim()
+    if len(s) == 0 {
+        return fallback
+    }
+    let parts = s.split(" ")
+    if len(parts) >= 2 {
+        let n = parse_int_or(parts[0], -1)
+        if n < 0 {
+            return fallback
+        }
+        let unit = parts[1].trim()
+        if unit == "B" { return n }
+        if unit == "KiB" { return n * 1024 }
+        if unit == "MiB" { return n * 1024 * 1024 }
+        if unit == "GiB" { return n * 1024 * 1024 * 1024 }
+        return n
+    }
+    parse_int_or(s, fallback)
+}
+
+comptime fn _sync_parse_ms(raw Text, fallback Int) Int {
+    let s = raw.trim()
+    if len(s) == 0 {
+        return fallback
+    }
+    let parts = s.split(" ")
+    if len(parts) >= 2 {
+        return parse_int_or(parts[0], fallback)
+    }
+    parse_int_or(s, fallback)
+}
+
+comptime fn _sync_opt_int_json(v Int) Text {
+    if v < 0 { "null" } else { int_to_text(v) }
+}
+
+comptime fn _sync_opt_str_json(s Text) Text {
+    if len(s) == 0 { "null" } else { json_escape(s) }
+}
+
+@comptime.check
+pub comptime fn verify_sync_topology() {
+    let a_partition = attr_id(partition)
+    let a_stream = attr_id(stream)
+    let a_view = attr_id(view)
+    let a_subscriber = attr_id(subscriber)
+    let a_client = attr_id(client)
+    let a_channel = attr_id(channel)
+
+    let recs = all_records()
+    var part_json List[Text] = []
+    var stream_json List[Text] = []
+    var view_json List[Text] = []
+    var sub_json List[Text] = []
+    var err_count = 0
+
+    for r in recs {
+        let entries = r.attr_entries
+
+        if _sync_find_entry_idx(entries, a_partition) >= 0 {
+            part_json = push(part_json, json_escape(r.name))
+        }
+
+        let si = _sync_find_entry_idx(entries, a_stream)
+        if si >= 0 {
+            let se = entries[si]
+            var durability = _sync_named(se, "durability")
+            if len(durability) == 0 { durability = "Volatile" }
+            let db_writes = parse_int_or(_sync_named(se, "db_writes"), 0)
+            var slow_consumer = _sync_named(se, "slow_consumer")
+            if len(slow_consumer) == 0 { slow_consumer = "DropAndResync" }
+
+            if durability == "Volatile" && db_writes > 0 {
+                compile_error_at(
+                    r.span,
+                    "P2010",
+                    "volatile stream `" ++ r.name ++ "` forbids per-delta DB writes (found db_writes = " ++ int_to_text(db_writes) ++ ")",
+                    ["set `db_writes = 0` to keep hot token streams off AuthorityTxn"]
+                )
+                err_count = err_count + 1
+            }
+
+            let sj = "{\"name\":" ++ json_escape(r.name) ++
+                ",\"durability\":" ++ json_escape(durability) ++
+                ",\"db_writes_per_delta\":" ++ int_to_text(db_writes) ++
+                ",\"slow_consumer_policy\":" ++ json_escape(slow_consumer) ++ "}"
+            stream_json = push(stream_json, sj)
+        }
+
+        let vi = _sync_find_entry_idx(entries, a_view)
+        if vi >= 0 {
+            let ve = entries[vi]
+            var sync_id = ""
+            if len(ve.positional_args) > 0 {
+                sync_id = ve.positional_args[0]
+            }
+            if len(sync_id) == 0 {
+                sync_id = _sync_named(ve, "sync_id")
+            }
+            if len(sync_id) == 0 {
+                sync_id = r.name
+            }
+            var durability = _sync_named(ve, "durability")
+            if len(durability) == 0 { durability = "Reconstructible" }
+
+            var max_items = _sync_parse_ms(_sync_named(ve, "max_items"), -1)
+            if max_items < 0 {
+                max_items = _sync_parse_ms(_sync_named(ve, "window"), 64)
+            }
+            let default_frame = 4 * 1024 * 1024
+            let max_frame = _sync_parse_bytes(_sync_named(ve, "max_frame"), default_frame)
+            let max_payload = _sync_parse_bytes(_sync_named(ve, "max_payload"), max_frame)
+            let has_jb = _sync_has_named(ve, "journal_budget")
+            let jb_bytes = if has_jb { _sync_parse_bytes(_sync_named(ve, "journal_budget"), -1) } else { -1 }
+            var offline_recovery = _sync_named(ve, "offline_recovery")
+            if len(offline_recovery) == 0 { offline_recovery = "BoundedReset" }
+
+            if jb_bytes >= 0 && offline_recovery == "NeverReset" {
+                compile_error_at(
+                    r.span,
+                    "P2014",
+                    "unsatisfiable sync protocol constraints on `" ++ r.name ++ "`: `offline_recovery = NeverReset` contradicts bounded `journal_budget`",
+                    [
+                        "under arbitrary offline duration, a bounded journal will advance `floor` past stale checkpoints",
+                        "change `offline_recovery` to `BoundedReset` (enables 410 reset_required + staging rebuild)"
+                    ]
+                )
+                err_count = err_count + 1
+            }
+
+            var archetype = "SnapshotReplace"
+            if durability == "Volatile" {
+                archetype = "VolatilePrefixDelta"
+            } else if durability == "ImmutableByDigest" {
+                archetype = "DigestRefBlob"
+            } else if max_payload > max_frame || jb_bytes >= 0 {
+                archetype = "FencedIncremental"
+            }
+
+            let anti_raw = _sync_named(ve, "anti_join")
+            let uses_anti_join = len(anti_raw) > 0 && anti_raw != "false"
+            let bounded_reset = offline_recovery == "BoundedReset"
+
+            let vj = "{\"name\":" ++ json_escape(r.name) ++
+                ",\"sync_id\":" ++ json_escape(sync_id) ++
+                ",\"archetype\":" ++ json_escape(archetype) ++
+                ",\"max_items\":" ++ int_to_text(max_items) ++
+                ",\"max_payload_bytes\":" ++ int_to_text(max_payload) ++
+                ",\"max_frame_bytes\":" ++ int_to_text(max_frame) ++
+                ",\"journal_budget_bytes\":" ++ _sync_opt_int_json(jb_bytes) ++
+                ",\"bounded_reset\":" ++ bool_to_text(bounded_reset) ++
+                ",\"uses_anti_join_overlay\":" ++ bool_to_text(uses_anti_join) ++ "}"
+            view_json = push(view_json, vj)
+        }
+
+        let sub_idx = _sync_find_entry_idx(entries, a_subscriber)
+        let cli_idx = _sync_find_entry_idx(entries, a_client)
+        var ch_indices List[Int] = []
+        var ci = 0
+        while ci < len(entries) {
+            if entries[ci].name == a_channel {
+                ch_indices = push(ch_indices, ci)
+            }
+            ci = ci + 1
+        }
+
+        if sub_idx >= 0 || cli_idx >= 0 || len(ch_indices) > 0 {
+            var bound_view = ""
+            if sub_idx >= 0 { bound_view = _sync_named(entries[sub_idx], "bind") }
+            if len(bound_view) == 0 && cli_idx >= 0 { bound_view = _sync_named(entries[cli_idx], "bind") }
+            if len(bound_view) == 0 && len(ch_indices) > 0 { bound_view = _sync_named(entries[ch_indices[0]], "bind") }
+
+            if cli_idx >= 0 || (sub_idx >= 0 && len(ch_indices) == 0) {
+                var coalesce_ms = -1
+                var debounce_ms = -1
+                if sub_idx >= 0 {
+                    coalesce_ms = _sync_parse_ms(_sync_named(entries[sub_idx], "coalesce_ms"), -1)
+                    debounce_ms = _sync_parse_ms(_sync_named(entries[sub_idx], "debounce_cards_ms"), -1)
+                }
+                if coalesce_ms < 0 && cli_idx >= 0 {
+                    coalesce_ms = _sync_parse_ms(_sync_named(entries[cli_idx], "coalesce_ms"), -1)
+                }
+                if debounce_ms < 0 && cli_idx >= 0 {
+                    debounce_ms = _sync_parse_ms(_sync_named(entries[cli_idx], "debounce_cards_ms"), -1)
+                }
+                let cj = "{\"name\":" ++ json_escape(r.name) ++
+                    ",\"kind\":\"client\"" ++
+                    ",\"channel_id\":null" ++
+                    ",\"bound_view\":" ++ json_escape(bound_view) ++
+                    ",\"coalesce_ms\":" ++ _sync_opt_int_json(coalesce_ms) ++
+                    ",\"throttle_ms\":null" ++
+                    ",\"split_bytes\":null" ++
+                    ",\"debounce_cards_ms\":" ++ _sync_opt_int_json(debounce_ms) ++
+                    ",\"dead_stream_eliminated\":false" ++
+                    ",\"persist_overlay_forbidden\":true}"
+                sub_json = push(sub_json, cj)
+            }
+
+            for cidx in ch_indices {
+                let che = entries[cidx]
+                var ch_id = ""
+                if len(che.positional_args) > 0 {
+                    ch_id = che.positional_args[0]
+                }
+                var ch_bound = _sync_named(che, "bind")
+                if len(ch_bound) == 0 { ch_bound = bound_view }
+                let se_raw = _sync_named(che, "supports_edit")
+                let supports_edit = se_raw != "false"
+                let max_bytes = _sync_parse_bytes(_sync_named(che, "max_bytes"), -1)
+                let rate_ms = _sync_parse_ms(_sync_named(che, "rate_limit_ms"), -1)
+                let throttle_ms = if supports_edit { rate_ms } else { -1 }
+                let suffix = if len(ch_id) > 0 { ch_id } else { "ch" }
+                let ch_name = r.name ++ "_" ++ suffix
+                let chj = "{\"name\":" ++ json_escape(ch_name) ++
+                    ",\"kind\":\"channel\"" ++
+                    ",\"channel_id\":" ++ _sync_opt_str_json(ch_id) ++
+                    ",\"bound_view\":" ++ json_escape(ch_bound) ++
+                    ",\"coalesce_ms\":null" ++
+                    ",\"throttle_ms\":" ++ _sync_opt_int_json(throttle_ms) ++
+                    ",\"split_bytes\":" ++ _sync_opt_int_json(max_bytes) ++
+                    ",\"debounce_cards_ms\":null" ++
+                    ",\"dead_stream_eliminated\":" ++ bool_to_text(!supports_edit) ++
+                    ",\"persist_overlay_forbidden\":true}"
+                sub_json = push(sub_json, chj)
+            }
+        }
+    }
+
+    if err_count == 0 && (len(part_json) > 0 || len(stream_json) > 0 || len(view_json) > 0 || len(sub_json) > 0) {
+        let manifest = "{\"partitioned_entities\":[" ++ join(part_json, ",") ++ "]" ++
+            ",\"streams\":[" ++ join(stream_json, ",") ++ "]" ++
+            ",\"views\":[" ++ join(view_json, ",") ++ "]" ++
+            ",\"subscribers\":[" ++ join(sub_json, ",") ++ "]}"
+        comptime_emit_artifact("sync.manifest", manifest)
+    }
+}

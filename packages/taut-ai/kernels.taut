@@ -3,6 +3,7 @@
 
 import std.core.types
 import std.math
+import std.ffi
 
 /// Comptime-configurable GEMM tile block width (specializes inner tiling with zero runtime branch).
 pub const AI_TILE_K Int = comptime { 4 }

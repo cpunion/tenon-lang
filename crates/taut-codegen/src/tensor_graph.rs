@@ -1559,6 +1559,7 @@ mod tests {
     #[test]
     fn fuses_declarative_dependent_typed_llama3_ffn_to_stablehlo_cuda_and_msl() {
         let src = r#"
+import std.nn.gpu
 @gpu.graph("tensor_dataflow")
 pub fn llama3_ffn(
     x      Matrix[32, 2048, BFloat16],
@@ -1606,6 +1607,7 @@ pub fn llama3_ffn(
     #[test]
     fn fuses_full_declarative_llama3_gqa_block_int4_to_w4a8_sb8_and_metal() {
         let src = r#"
+import std.nn.gpu
 @gpu.graph("tensor_dataflow")
 pub fn llama3_block_w4(
     x      Matrix[1, 2048, DType = BFloat16],

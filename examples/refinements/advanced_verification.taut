@@ -6,6 +6,8 @@
 // 5. Zero-overhead `lemma` and `ghost { ... }` blocks (verified statically, erased before codegen)
 // 6. Symbolic `Float` refinements (`SmtSort::Real`), BitVector bitwise proofs, and recursive `pure fn` fuel unrolling
 
+import std.verify
+
 pub type Range3to5 = Int where self >= 3 && self <= 5
 pub type Range2to6 = Int where self >= 2 && self <= 6
 pub type Range2to4 = Int where self >= 2 && self <= 4

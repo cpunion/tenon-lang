@@ -4,6 +4,8 @@
 
 import std.core.types
 import std.encoding.json
+import std.ffi
+import std.mem
 
 /// `@ffi.repr(C)` std140 PBR Metallic-Roughness Material Uniform Block (exact 32 bytes).
 @ffi.repr(C)

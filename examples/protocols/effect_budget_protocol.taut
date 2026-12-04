@@ -20,6 +20,7 @@ import std.core.types
 import std.core.ops
 import std.collections.map
 import std.collections.set
+import std.verify
 
 const INITIAL_BALANCE Int = 100
 const RESERVE_AMOUNT Int = 20

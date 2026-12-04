@@ -1,6 +1,9 @@
 // Taut Protocol Model Checking Demo
-// Both `@lock.lattice` and executable `impl StateMachine` + `@verify.model_check`
+// Both `@lock.lattice` (pure-Taut `std.lock`) and executable `impl StateMachine` + `@verify.model_check`
 // are verified directly on Shared-MIR and exportable to TLA+ (`.tla` + `.cfg`)!
+
+import std.lock
+import std.verify
 
 @lock.lattice
 pub enum KernelLocks {

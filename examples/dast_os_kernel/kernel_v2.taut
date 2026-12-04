@@ -8,6 +8,12 @@
 //   5. taut build       (LLVM -O3 Standalone Native Executable)
 // ============================================================================
 
+import std.lock
+import std.sync.topology as sync
+import std.evolve
+import std.mem
+import std.verify
+
 // --- 1. Reusable Refined Domain Types ---
 pub type Epoch    = Int64 where self >= 0
 pub type BranchId = Int64 where self >= 1

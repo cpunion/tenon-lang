@@ -263,123 +263,17 @@ pub fn verify_runtime_trace(events: &[TraceEvent]) -> TraceRefinementReport {
     }
 }
 
-/// Compile & model-check ALL user-declared `@lock.lattice` / `@lock.acquires` ordering rules
-/// and executable `impl StateMachine` + `@verify.model_check(...)` specs!
+/// Compile & model-check ALL user/stdlib `@comptime.check` protocol cases (such as
+/// pure-Taut `std/lock/lock.taut`'s `@lock.lattice` / `@lock.acquires` direct + transitive
+/// deadlock checks) AND executable `impl StateMachine` + `@verify.model_check(...)` specs!
 pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
     let mut cases = Vec::new();
 
-    // 1. Check `@lock.lattice` enums & `@lock.acquires(...)` annotations on functions (deadlock freedom!)
-    let mut lock_ranks: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    for item in &program.items {
-        if let Item::Enum(en) = item {
-            if !en.attrs.iter().any(|a| a.name == "lock.lattice") {
-                continue;
-            }
-            let mut seen = BTreeSet::new();
-            let mut cycle_level = None;
-            for (rank, v) in en.variants.iter().enumerate() {
-                if !seen.insert(v.name.clone()) {
-                    cycle_level = Some(v.name.clone());
-                    break;
-                }
-                lock_ranks.insert(v.name.clone(), (en.name.clone(), rank));
-                lock_ranks.insert(format!("{}.{}", en.name, v.name), (en.name.clone(), rank));
-            }
-            cases.push(ModelCheckCaseResult {
-                protocol: format!("LockLattice::{}", en.name),
-                case_name: "strict_partial_order".into(),
-                expect_violation: false,
-                passed: cycle_level.is_none(),
-                verdict: if cycle_level.is_none() {
-                    ModelCheckVerdict::ExhaustiveInModel
-                } else {
-                    ModelCheckVerdict::CounterexampleFound
-                },
-                states_explored: en.variants.len(),
-                violated_invariant: cycle_level.as_ref().map(|_| "AcyclicLockLattice".into()),
-                expected_invariant: None,
-                fault_traversed: None,
-                reason: cycle_level
-                    .as_ref()
-                    .map(|c| format!("duplicate lock level `{}` in `@lock.lattice` enum `{}`", c, en.name)),
-                diagnostic_span: cycle_level.as_ref().map(|_| en.span),
-                counterexample_trace: cycle_level
-                    .map(|c| vec![format!("duplicate lock level `{}`", c)])
-                    .unwrap_or_default(),
-                counterexample_events: Vec::new(),
-                counterexample_cycle_events: Vec::new(),
-                counterexample_states: Vec::new(),
-            });
-        }
-    }
-
-    let mut fn_items: Vec<(String, &FnDecl)> = Vec::new();
-    for item in &program.items {
-        match item {
-            Item::Fn(f) => fn_items.push((f.name.clone(), f)),
-            Item::Impl(imp) => {
-                let tname = imp.target_ty.display_name();
-                for m in &imp.methods {
-                    fn_items.push((format!("{}.{}", tname, m.name), m));
-                }
-            }
-            _ => {}
-        }
-    }
-    for (fname, f) in fn_items {
-        for attr in &f.attrs {
-            if attr.name == "lock.acquires" {
-                let locks: Vec<String> = attr
-                    .args
-                    .iter()
-                    .filter_map(|a| match &a.value.kind {
-                        ExprKind::Str(s) | ExprKind::Ident(s) => Some(s.clone()),
-                        ExprKind::Field { target, field } => {
-                            if let ExprKind::Ident(base) = &target.kind {
-                                Some(format!("{}.{}", base, field))
-                            } else {
-                                Some(field.clone())
-                            }
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let mut violation = None;
-                for pair in locks.windows(2) {
-                    if let (Some((lat_a, ra)), Some((lat_b, rb))) =
-                        (lock_ranks.get(&pair[0]), lock_ranks.get(&pair[1]))
-                    {
-                        if lat_a == lat_b && ra >= rb {
-                            violation = Some(format!(
-                                "fn `{}` acquires `{}` (rank {}) then `{}` (rank {}) violating `{}`",
-                                fname, pair[0], ra, pair[1], rb, lat_a
-                            ));
-                            break;
-                        }
-                    }
-                }
-                cases.push(ModelCheckCaseResult {
-                    protocol: format!("LockOrder::{}", fname),
-                    case_name: format!("acquires({})", locks.join(" -> ")),
-                    expect_violation: false,
-                    passed: violation.is_none(),
-                    verdict: if violation.is_none() {
-                        ModelCheckVerdict::ExhaustiveInModel
-                    } else {
-                        ModelCheckVerdict::CounterexampleFound
-                    },
-                    states_explored: locks.len(),
-                    violated_invariant: violation.as_ref().map(|_| "DeadlockFreeLockOrder".into()),
-                    expected_invariant: None,
-                    fault_traversed: None,
-                    reason: violation.clone(),
-                    diagnostic_span: violation.as_ref().map(|_| attr.span),
-                    counterexample_trace: violation.into_iter().collect(),
-                    counterexample_events: Vec::new(),
-                    counterexample_cycle_events: Vec::new(),
-                    counterexample_states: Vec::new(),
-                });
-            }
+    // 1. Ingest structured `ModelCheckCaseResult` cases emitted by pure-Taut `@comptime.check`
+    //    verification libraries (e.g. `std/lock/lock.taut` or user-defined domain verifiers).
+    if let Some(raw_cases) = program.comptime_artifacts.get("verify.protocol_cases") {
+        if let Ok(mut emitted) = serde_json::from_str::<Vec<ModelCheckCaseResult>>(raw_cases) {
+            cases.append(&mut emitted);
         }
     }
 

@@ -1,4 +1,6 @@
 // Benchmark 02: 100M tight scalar + bitwise SplitMix64 mixing loop (`@mem.no_heap`)
+import std.mem
+
 @mem.no_heap
 pub pure fn compute_mix(iters Int) Int {
     var x = 123456789
