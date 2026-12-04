@@ -6,7 +6,7 @@
 //! The compiler contains ZERO hardcoded sync constraint logic; this module merely
 //! deserializes the emitted JSON artifact for `taut-dist` and `taut check`.
 
-use crate::checker::Diagnostic;
+use crate::diag::Diagnostic;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use taut_syntax::*;

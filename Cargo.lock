@@ -1496,6 +1496,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "taut-prove"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "taut-mir",
+ "taut-syntax",
+]
+
+[[package]]
 name = "taut-rt"
 version = "0.3.0"
 dependencies = [
@@ -1519,6 +1530,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "taut-mir",
+ "taut-prove",
  "taut-syntax",
 ]
 
