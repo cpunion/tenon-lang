@@ -7,7 +7,7 @@
 import std.core.types
 import std.ffi
 
-@ffi.c_src("cuda_shim.c")
+@ffi.c_src("cuda_hal.c")
 extern "C" {
     fn tn_cuda_init() Int
     fn tn_cuda_device_name_cstr() Ptr[UInt8]
