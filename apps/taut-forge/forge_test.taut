@@ -7,7 +7,9 @@ import std.core.types
 import std.text.text
 import std.sync.sync
 import std.encoding.json
+import std.crypto.crypto
 import std.net.http
+import std.net.ws
 import std.web.router
 import std.web.middleware
 import std.web.app as webapp
@@ -28,8 +30,8 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
     // 2. HS256 JWT signing & verification + tamper rejection
     let admin_tok = forge_sign_jwt("admin", "admin", TEST_SECRET)
     let user_tok = forge_sign_jwt("alice", "user", TEST_SECRET)
-    assert match jwt_verify_hs256(admin_tok, TEST_SECRET) { Ok(p) => p.contains("\"admin\"") Err(_) => false }
-    assert match jwt_verify_hs256(admin_tok ++ "x", TEST_SECRET) { Ok(_) => false Err(_) => true }
+    assert match crypto.jwt_verify_hs256(admin_tok, TEST_SECRET) { Ok(p) => p.contains("\"admin\"") Err(_) => false }
+    assert match crypto.jwt_verify_hs256(admin_tok ++ "x", TEST_SECRET) { Ok(_) => false Err(_) => true }
 
     // 3. SQLite transactional migrations, CHECK constraints, SQL quoting, and CRUD persistence
     let store = match forge_store_open(":memory:") {
@@ -68,7 +70,7 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
     // 4. HTTP/2 HPACK probe & RFC 6455 WebSocket accept key
     let h2j = forge_h2_probe_json()
     assert h2j.contains("\"verified\":true")
-    let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    let accept = ws.ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
     assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 
     // 5. Full Live Multi-Worker TCP HTTP/1.1 Loopback Integration Test!
