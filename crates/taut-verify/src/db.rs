@@ -92,12 +92,13 @@ pub fn program_signature_hash(prog: &Program) -> String {
     for item in &prog.items {
         match item {
             Item::Import {
+                is_pub,
                 path,
                 alias,
                 kind,
                 span: _,
             } => {
-                sig_buf.push_str(&format!("import:{}:{:?}:{:?}\n", path, alias, kind));
+                sig_buf.push_str(&format!("import:{}:{}:{:?}:{:?}\n", is_pub, path, alias, kind));
             }
             Item::Macro(m) => {
                 sig_buf.push_str(&format!("macro:{:?}\n", m));

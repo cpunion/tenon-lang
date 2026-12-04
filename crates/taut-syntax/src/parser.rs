@@ -302,8 +302,18 @@ impl Parser {
     fn parse_items(&mut self) -> Result<Vec<Item>, ParseError> {
         let attrs = self.parse_attrs()?;
         self.skip_newlines();
-        if self.peek().kind == TokenKind::Import {
-            let start = self.bump().span;
+        if self.peek().kind == TokenKind::Import
+            || (self.peek().kind == TokenKind::Pub
+                && self.peek_ahead_non_nl(1).kind == TokenKind::Import)
+        {
+            let (is_pub, start) = if self.peek().kind == TokenKind::Pub {
+                let ps = self.bump().span;
+                self.skip_newlines();
+                self.bump();
+                (true, ps)
+            } else {
+                (false, self.bump().span)
+            };
             self.skip_newlines();
             let tok = self.peek().clone();
             if let TokenKind::Str(path) = tok.kind {
@@ -318,16 +328,17 @@ impl Parser {
                     None
                 };
                 return Ok(vec![Item::Import {
+                    is_pub,
                     path: path.clone(),
                     alias,
                     kind: Some(ImportKind::FilePath(path)),
                     span: start.merge(end),
                 }]);
             }
-            // Go-style / glob / selective dotted import:
-            //   import pkg.subpkg [as alias]
-            //   import pkg.subpkg.*
-            //   import pkg.subpkg.{Type1, Type2 as T2, fn1}
+            // Go-style / glob / selective dotted import (optionally `pub import` re-export):
+            //   [pub] import pkg.subpkg [as alias]
+            //   [pub] import pkg.subpkg.*
+            //   [pub] import pkg.subpkg.{Type1, Type2 as T2, fn1}
             let (first_seg, mut end) = self.expect_ident()?;
             let mut segments = vec![first_seg];
             while self.peek().kind == TokenKind::Dot {
@@ -336,6 +347,7 @@ impl Parser {
                     let sspan = self.bump().span;
                     let path = format!("{}.*", segments.join("."));
                     return Ok(vec![Item::Import {
+                        is_pub,
                         path,
                         alias: None,
                         kind: Some(ImportKind::Glob(segments)),
@@ -374,6 +386,7 @@ impl Parser {
                     }
                     let path = segments.join(".");
                     return Ok(vec![Item::Import {
+                        is_pub,
                         path,
                         alias: None,
                         kind: Some(ImportKind::Selective { segments, names }),
@@ -408,6 +421,7 @@ impl Parser {
             };
             let path = segments.join(".");
             return Ok(vec![Item::Import {
+                is_pub,
                 path,
                 alias,
                 kind: Some(ImportKind::Package(segments)),

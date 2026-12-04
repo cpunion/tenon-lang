@@ -6,16 +6,7 @@
 
 import std.core.types
 import std.ffi
-import std.nn.gpu
-
-@builtin_attr("gpu.kernel")
-pub attr kernel(...args Any)
-
-@builtin_attr("gpu.graph")
-pub attr graph(...args Any)
-
-@builtin_attr("gpu.struct")
-pub attr struct(...args Any)
+pub import std.gpu.attr as gpu
 
 @ffi.c_src("metal_shim.m")
 @ffi.link(framework = "Metal")

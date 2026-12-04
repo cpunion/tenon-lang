@@ -4,11 +4,4 @@
 //   @gpu.kernel
 //   pub fn my_op(...) { ... }
 
-@builtin_attr("gpu.kernel")
-pub attr kernel(...args Any)
-
-@builtin_attr("gpu.graph")
-pub attr graph(...args Any)
-
-@builtin_attr("gpu.struct")
-pub attr struct(...args Any)
+pub import std.gpu.attr as gpu

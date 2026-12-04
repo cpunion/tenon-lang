@@ -611,9 +611,16 @@ impl LspServer {
         let report = analyzed.and_then(|a| a.report.as_ref());
 
         if tok.is_attr {
+            let active_fid = analyzed.map(|a| a.active_file_id).unwrap_or(0);
             if let Some(prog) = prog {
-                if let Some(ad) = find_attr_decl(prog, &tok.word) {
+                let exact_name = find_attr_at_position(prog, active_fid, line, ch)
+                    .map(|a| a.name.as_str())
+                    .unwrap_or(&tok.word);
+                if let Some(ad) = find_attr_decl(prog, exact_name) {
                     let md = format_attr_decl_hover(ad);
+                    return json!({ "contents": { "kind": "markdown", "value": md } });
+                }
+                if let Some(md) = attribute_hover(exact_name) {
                     return json!({ "contents": { "kind": "markdown", "value": md } });
                 }
             }
@@ -737,18 +744,28 @@ impl LspServer {
             return Value::Null;
         };
 
-        // Declared attributes (`pub attr web.get(path Text)`) jump straight to their `attr` declaration!
-        // Built-in compiler directives (`@ffi.repr(C)`, `@ffi.packed`, `@derive`) return null (no source file).
+        // Declared attributes (`pub attr get(path Text)`, `@g.kernel`, `@http.route`) jump straight
+        // to their exact defining `pub attr` declaration across files (even when aliased or shadowed)!
         if tok.is_attr {
-            if let Some(ad) = find_attr_decl(prog, &tok.word) {
+            let exact_name = find_attr_at_position(prog, analyzed.active_file_id, line, ch)
+                .map(|a| a.name.as_str())
+                .unwrap_or(&tok.word);
+            if let Some(ad) = find_attr_decl(prog, exact_name) {
                 let target_uri = span_file_uri(prog, ad.span, &uri);
                 let l0 = ad.span.line.saturating_sub(1);
                 let c0 = ad.span.col.saturating_sub(1);
+                let short_len = ad
+                    .canonical()
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&ad.name)
+                    .len()
+                    .max(1);
                 return json!({
                     "uri": target_uri,
                     "range": {
                         "start": { "line": l0, "character": c0 },
-                        "end": { "line": l0, "character": c0 + tok.word.len() }
+                        "end": { "line": l0, "character": c0 + short_len }
                     }
                 });
             }
@@ -803,65 +820,204 @@ impl LspServer {
         let mut items: Vec<Value> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
 
-        // 1. Attribute completion after `@`
-        if line_prefix.trim_end().ends_with('@')
-            || line_prefix
-                .rsplit_once('@')
-                .is_some_and(|(_, tail)| !tail.is_empty() && tail.chars().all(|c| c.is_alphanumeric() || c == '_'))
-        {
-            if let Some(prog) = prog {
-                for it in &prog.items {
-                    if let Item::AttrDecl(a) = it {
-                        if seen.insert(a.name.clone()) {
-                            items.push(json!({
-                                "label": a.name,
-                                "kind": 14,
-                                "detail": format_attr_decl_sig(a)
-                            }));
+        // 1. Attribute completion after `@` or `@mod.` (supports aliased & imported domain modules!)
+        if let Some((_, raw_tail)) = line_prefix.rsplit_once('@') {
+            if raw_tail
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            {
+                let active_fid = analyzed.map(|a| a.active_file_id).unwrap_or(0);
+                // Map imported namespace alias -> dotted module path (e.g. `g -> std.nn.gpu`, `http -> demo.acme.http`)
+                let mut ns_to_mod: BTreeMap<String, String> = BTreeMap::new();
+                let mut direct_mod_paths: Vec<String> = Vec::new();
+                if let Some(rp) = raw_prog {
+                    for it in &rp.items {
+                        if let Item::Import { path, alias, kind, .. } = it {
+                            match kind {
+                                Some(taut_syntax::ImportKind::Package(segs)) => {
+                                    let dotted = segs.join(".");
+                                    let ns = alias
+                                        .clone()
+                                        .unwrap_or_else(|| segs.last().cloned().unwrap_or_default());
+                                    if !ns.is_empty() {
+                                        ns_to_mod.insert(ns, dotted.clone());
+                                    }
+                                    if alias.is_none() && segs.len() > 1 {
+                                        ns_to_mod.insert(dotted, segs.join("."));
+                                    }
+                                }
+                                Some(taut_syntax::ImportKind::Glob(segs))
+                                | Some(taut_syntax::ImportKind::Selective { segments: segs, .. }) => {
+                                    direct_mod_paths.push(segs.join("."));
+                                }
+                                _ => {
+                                    let ns = alias.clone().unwrap_or_else(|| {
+                                        path.rsplit('.').next().unwrap_or("").to_string()
+                                    });
+                                    if !ns.is_empty() {
+                                        ns_to_mod.insert(ns, path.clone());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-            for (attr, detail) in [
-                ("test", "Unit test function discovered by `taut test`"),
-                ("ghost", "Proof-only field or function erased before codegen"),
-                ("bitfield(UInt16)", "Bit-packed record backed by unsigned integer (`@bits(N)` on fields)"),
-                ("must_use", "Require callers to consume or explicitly `discard` return value"),
-                ("gpu.kernel", "Single-source GPU compute kernel (Metal/CUDA/WGSL/SPIR-V)"),
-                ("gpu.graph", "Fused GPU kernel pipeline graph"),
-                ("gpu.struct", "GPU-compatible struct layout"),
-                ("mem.no_heap", "Zero heap allocation contract (`E0701`)"),
-                ("mem.arena", "Scoped arena allocation"),
-                ("mem.fip", "Functional-In-Place zero-allocation reuse (`E0702`)"),
-                ("ffi.repr(C)", "C-ABI compatible struct layout"),
-                ("ffi.packed", "Unaligned packed struct layout (1-byte alignment)"),
-                ("ffi.align(16)", "Explicit minimum byte alignment"),
-                ("ffi.export", "Export symbol with C ABI for static/shared library FFI"),
-                ("ffi.link(\"m\")", "Link external C/native library"),
-                ("verify.model_check", "Exhaustive Shared-MIR StateMachine model check"),
-                ("verify.lemma", "Zero-overhead proof lemma whose `ensures` facts inject into callers"),
-                ("verify.checkfree", "Require zero runtime bounds/safety checks (`E0704`)"),
-                ("verify.strict_match", "Disallow top-level wildcard `_` in `match` (`E0302`)"),
-                ("lock.lattice", "Deadlock-free total lock ordering enum"),
-                ("lock.acquires(...)", "Declare acquired locks checked against `@lock.lattice`"),
-                ("evolve.schema(\"entity.Name\")", "Versioned schema evolution entity"),
-                ("evolve.field(1)", "Stable schema evolution field ID"),
-                ("evolve.migration(...)", "Verified bidirectional schema migration lens"),
-                ("sync.view", "Bounded reactive sync view"),
-                ("sync.stream", "Distributed event stream"),
-                ("cfg(os = \"macos\")", "Conditional compilation attribute"),
-                ("derive(ToJson, FromJson)", "Derive JSON serialization/deserialization"),
-            ] {
-                let key = attr.split('(').next().unwrap_or(attr);
-                if seen.insert(key.to_string()) {
-                    items.push(json!({
-                        "label": attr,
-                        "kind": 14,
-                        "detail": detail
-                    }));
+
+                // Helper: determine whether `a` belongs to module path `mod_path`
+                let attr_belongs_to_mod = |a: &AttrDecl, mod_path: &str| -> bool {
+                    let canon = a.canonical();
+                    let mod_prefix = format!("{}.", mod_path);
+                    if canon.starts_with(&mod_prefix) {
+                        return true;
+                    }
+                    // Builtin-aliased stdlib domains (`std.nn.gpu` / `std.gpu.attr` -> `gpu.*`, etc.)
+                    let domain_tag = match mod_path {
+                        "std.nn.gpu" | "std.gpu" | "std.gpu.attr" | "std.gpu.metal.gpu" | "std.gpu.vulkan.gpu" => Some("gpu."),
+                        "std.mem" | "std.mem.mem" => Some("mem."),
+                        "std.ffi" | "std.ffi.ffi" => Some("ffi."),
+                        "std.verify" | "std.verify.verify" => Some("verify."),
+                        "std.evolve" | "std.evolve.evolve" => Some("evolve."),
+                        "std.lock" | "std.lock.lock" => Some("lock."),
+                        "std.sync" | "std.sync.topology" => Some("sync."),
+                        "std.web" | "std.web.app" => Some("web."),
+                        "std.db" | "std.db.ddl" => Some("db."),
+                        _ => None,
+                    };
+                    if let Some(pref) = domain_tag {
+                        if canon.starts_with(pref) {
+                            return true;
+                        }
+                    }
+                    // Fallback: match source file path suffix (`acme/http.taut` for `demo.acme.http`)
+                    if let Some(sf) = prog.and_then(|p| p.source_files.get(a.span.file_id as usize)) {
+                        let norm = sf.replace('\\', "/");
+                        let rel_taut = format!("/{}.taut", mod_path.replace('.', "/"));
+                        let rel_dir = format!("/{}/", mod_path.replace('.', "/"));
+                        if norm.ends_with(&rel_taut) || norm.contains(&rel_dir) {
+                            return true;
+                        }
+                        // Also allow package-root relative path (strip first pkg segment, e.g. `demo.acme.http` -> `/acme/http.taut`)
+                        if let Some((_, rest)) = mod_path.split_once('.') {
+                            let sub_taut = format!("/{}.taut", rest.replace('.', "/"));
+                            if norm.ends_with(&sub_taut) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                };
+
+                // Case 1a: Module-qualified completion after `@ns.` (e.g. `@g.`, `@http.`, `@lock.`)
+                if let Some((ns_part, _member_partial)) = raw_tail.rsplit_once('.') {
+                    if let (Some(prog), Some(mod_path)) = (prog, ns_to_mod.get(ns_part)) {
+                        for it in &prog.items {
+                            if let Item::AttrDecl(a) = it {
+                                if a.is_pub && attr_belongs_to_mod(a, mod_path) {
+                                    let short = a
+                                        .canonical()
+                                        .rsplit('.')
+                                        .next()
+                                        .unwrap_or(&a.name)
+                                        .to_string();
+                                    if seen.insert(short.clone()) {
+                                        items.push(json!({
+                                            "label": short,
+                                            "kind": 14,
+                                            "detail": format_attr_decl_sig(a),
+                                            "documentation": {
+                                                "kind": "markdown",
+                                                "value": format_attr_decl_hover(a)
+                                            }
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ns_part == "comptime" && seen.insert("check".to_string()) {
+                        items.push(json!({
+                            "label": "check",
+                            "kind": 14,
+                            "detail": "@comptime.check — Compile-time static verifier hook"
+                        }));
+                    }
+                    return json!(items);
                 }
+
+                // Case 1b: Bare `@` or `@prefix` completion: local attrs, imported `@ns.member` attrs, and core attrs
+                if let Some(prog) = prog {
+                    for it in &prog.items {
+                        if let Item::AttrDecl(a) = it {
+                            let short = a
+                                .canonical()
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(&a.name)
+                                .to_string();
+                            // Locally defined in this file -> bare `@short`
+                            if a.span.file_id == active_fid {
+                                if seen.insert(short.clone()) {
+                                    items.push(json!({
+                                        "label": short,
+                                        "kind": 14,
+                                        "detail": format_attr_decl_sig(a)
+                                    }));
+                                }
+                            }
+                            // Imported via `import mod as ns` -> `@ns.short`
+                            if a.is_pub {
+                                for (ns, mod_path) in &ns_to_mod {
+                                    if !ns.contains('.') && attr_belongs_to_mod(a, mod_path) {
+                                        let label = format!("{}.{}", ns, short);
+                                        if seen.insert(label.clone()) {
+                                            items.push(json!({
+                                                "label": label,
+                                                "kind": 14,
+                                                "detail": format_attr_decl_sig(a)
+                                            }));
+                                        }
+                                    }
+                                }
+                                for mp in &direct_mod_paths {
+                                    if attr_belongs_to_mod(a, mp) && seen.insert(short.clone()) {
+                                        items.push(json!({
+                                            "label": short.clone(),
+                                            "kind": 14,
+                                            "detail": format_attr_decl_sig(a)
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Always suggest core unprefixed language attributes (no import required)
+                for (attr, detail) in [
+                    ("test", "Unit test function discovered by `taut test`"),
+                    ("ghost", "Proof-only field or function erased before codegen"),
+                    ("bitfield(UInt16)", "Bit-packed record backed by unsigned integer (`@bits(N)` on fields)"),
+                    ("bits(1)", "Bit-width of a field inside a `@bitfield(...)` record"),
+                    ("must_use", "Require callers to consume or explicitly `discard` return value"),
+                    ("linear", "Must-consume linear resource handle (compile-time leak/use-after-free check)"),
+                    ("derive(Eq, Hash, ToJson, FromJson)", "Compile-time interface derivation"),
+                    ("derive_impl(Trait)", "Register a pure-Taut compile-time trait derive generator"),
+                    ("comptime.check", "Register a pure-Taut compile-time static verification hook"),
+                    ("cfg(os = \"macos\")", "Conditional compilation attribute"),
+                    ("inline(always)", "Inline optimization hint"),
+                    ("cold", "Cold-path optimization hint"),
+                    ("redact", "Mark field as redacted for logging/debug derives"),
+                ] {
+                    let key = attr.split('(').next().unwrap_or(attr);
+                    if seen.insert(key.to_string()) {
+                        items.push(json!({
+                            "label": attr,
+                            "kind": 14,
+                            "detail": detail
+                        }));
+                    }
+                }
+                return json!(items);
             }
-            return json!(items);
         }
 
         // 2. Member / package completion after `.`
@@ -1361,6 +1517,7 @@ impl LspServer {
             .unwrap_or(u64::MAX) as usize;
         let lines: Vec<&str> = doc.text.lines().collect();
         let mut actions: Vec<Value> = Vec::new();
+        let mut suggested_imports: BTreeSet<String> = BTreeSet::new();
 
         for d in &rep.diagnostics {
             let dl = d.span.line.saturating_sub(1);
@@ -1370,6 +1527,56 @@ impl LspServer {
             let Some(&line_str) = lines.get(dl) else {
                 continue;
             };
+            // Quick Fix 0: `E0216` unimported stdlib domain attribute -> auto-insert `import std.<domain>`!
+            if d.code == "E0216" {
+                if let Some(after_at) = d.message.split("`@").nth(1) {
+                    let attr_name = after_at.split('`').next().unwrap_or("");
+                    let import_stmt = if attr_name.starts_with("gpu.") {
+                        Some("import std.nn.gpu")
+                    } else if attr_name.starts_with("mem.") {
+                        Some("import std.mem")
+                    } else if attr_name.starts_with("ffi.") {
+                        Some("import std.ffi")
+                    } else if attr_name.starts_with("verify.") {
+                        Some("import std.verify")
+                    } else if attr_name.starts_with("evolve.") {
+                        Some("import std.evolve")
+                    } else if attr_name.starts_with("lock.") {
+                        Some("import std.lock")
+                    } else if attr_name.starts_with("sync.") {
+                        Some("import std.sync.topology as sync")
+                    } else if attr_name.starts_with("web.") {
+                        Some("import std.web.app as web")
+                    } else if attr_name.starts_with("db.") {
+                        Some("import std.db.ddl as db")
+                    } else {
+                        None
+                    };
+                    if let Some(imp) = import_stmt {
+                        if suggested_imports.insert(imp.to_string())
+                            && !lines.iter().any(|l| l.trim() == imp)
+                        {
+                            let (insert_line, new_text) = compute_import_insert_pos(&lines, imp);
+                            actions.push(json!({
+                                "title": format!("Add `{}`", imp),
+                                "kind": "quickfix",
+                                "isPreferred": true,
+                                "edit": {
+                                    "changes": {
+                                        uri: [{
+                                            "range": {
+                                                "start": { "line": insert_line, "character": 0 },
+                                                "end": { "line": insert_line, "character": 0 }
+                                            },
+                                            "newText": new_text
+                                        }]
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                }
+            }
             // Quick Fix 1: `E0410` narrowing cast `expr as T` -> `expr as? T` or `refine_cast[T](expr)`
             if d.code == "E0410" {
                 if let Some(as_pos) = line_str.find(" as ") {
@@ -2514,6 +2721,91 @@ fn make_doc_symbol(name: &str, kind: u32, span: Span, detail: String, children: 
         "selectionRange": range,
         "children": children
     })
+}
+
+fn compute_import_insert_pos(lines: &[&str], imp: &str) -> (usize, String) {
+    let mut last_import: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("import ") || t.starts_with("pub import ") {
+            last_import = Some(idx);
+        }
+    }
+    if let Some(idx) = last_import {
+        return (idx + 1, format!("{}\n", imp));
+    }
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let t = lines[idx].trim();
+        if t.starts_with("//") || t.is_empty() {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    (idx, format!("{}\n\n", imp))
+}
+
+fn find_attr_in_slice<'a>(
+    attrs: &'a [Attr],
+    active_fid: u32,
+    line0: usize,
+    ch0: usize,
+) -> Option<&'a Attr> {
+    let target_line = line0 + 1;
+    for a in attrs {
+        if a.span.file_id == active_fid && a.span.line == target_line {
+            let start = a.span.col.saturating_sub(1);
+            let end = start + a.display_name().len() + 2;
+            if ch0 >= start && ch0 <= end {
+                return Some(a);
+            }
+        }
+    }
+    None
+}
+
+fn find_attr_at_position<'a>(
+    prog: &'a Program,
+    active_fid: u32,
+    line0: usize,
+    ch0: usize,
+) -> Option<&'a Attr> {
+    for item in &prog.items {
+        let found = match item {
+            Item::Fn(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0),
+            Item::ExternFn(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0),
+            Item::TypeAlias(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0),
+            Item::Record(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0).or_else(|| {
+                d.fields
+                    .iter()
+                    .find_map(|f| find_attr_in_slice(&f.attrs, active_fid, line0, ch0))
+            }),
+            Item::Enum(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0),
+            Item::Union(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0),
+            Item::Bitfield(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0),
+            Item::Interface(d) => {
+                find_attr_in_slice(&d.attrs, active_fid, line0, ch0).or_else(|| {
+                    d.methods
+                        .iter()
+                        .find_map(|m| find_attr_in_slice(&m.attrs, active_fid, line0, ch0))
+                })
+            }
+            Item::Impl(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0).or_else(|| {
+                d.methods
+                    .iter()
+                    .find_map(|m| find_attr_in_slice(&m.attrs, active_fid, line0, ch0))
+            }),
+            Item::Const(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0),
+            Item::Macro(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0),
+            Item::AttrDecl(d) => find_attr_in_slice(&d.attrs, active_fid, line0, ch0),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
 }
 
 fn find_attr_decl<'a>(prog: &'a Program, name: &str) -> Option<&'a AttrDecl> {
@@ -4194,6 +4486,150 @@ pub pure fn safe_double(x Int where 0 <= self && self <= 100) Int
         let text = expanded["expanded"].as_str().unwrap_or("");
         assert!(text.contains("impl SamplePoint : Eq"), "got: {}", text);
         assert!(text.contains("impl SamplePoint : Hash"), "got: {}", text);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lsp_e0216_quickfix_attr_dot_completion_and_exact_cross_file_attr_definition() {
+        let tmp = std::env::temp_dir().join(format!("taut_lsp_attr_ux_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("acme")).unwrap();
+        std::fs::create_dir_all(tmp.join("beta")).unwrap();
+        std::fs::write(
+            tmp.join("taut.toml"),
+            "[package]\nname = \"lspdom\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let http_path = tmp.join("acme/http.taut");
+        let rpc_path = tmp.join("beta/rpc.taut");
+        let main_path = tmp.join("main.taut");
+        let bad_path = tmp.join("missing_imp.taut");
+        std::fs::write(&http_path, "pub attr route(path Text)\n").unwrap();
+        std::fs::write(&rpc_path, "\n\npub attr route(method Text)\n").unwrap();
+
+        // File 1: aliased & dual-package attributes for completion + exact Go-to-Definition
+        let main_src = r#"import std.nn.gpu as g
+import lspdom.acme.http as http
+import lspdom.beta.rpc as rpc
+
+@http.route("/users")
+pub fn h1() Int { 1 }
+
+@rpc.route("users.list")
+pub fn h2() Int { 2 }
+
+@g.kernel
+pub fn k() { }
+"#;
+        std::fs::write(&main_path, main_src).unwrap();
+
+        // File 2: unimported `@gpu.kernel` -> must produce E0216 Quick Fix adding `import std.nn.gpu`!
+        let bad_src = "// demo\n\n@gpu.kernel\npub fn k() { }\n";
+        std::fs::write(&bad_path, bad_src).unwrap();
+
+        let main_uri = path_to_uri(&main_path.canonicalize().unwrap());
+        let bad_uri = path_to_uri(&bad_path.canonicalize().unwrap());
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": main_uri, "languageId": "taut", "version": 1, "text": main_src } }
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": bad_uri, "languageId": "taut", "version": 1, "text": bad_src } }
+        })));
+        // 1. E0216 Quick Fix on `@gpu.kernel` (line 2)
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": bad_uri },
+                "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 11 } }
+            }
+        })));
+        // 2. Go-to-Definition on `@http.route` (line 4, col 7) -> acme/http.taut line 0
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": main_uri }, "position": { "line": 4, "character": 7 } }
+        })));
+        // 3. Go-to-Definition on `@rpc.route` (line 7, col 6) -> beta/rpc.taut line 2
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": main_uri }, "position": { "line": 7, "character": 6 } }
+        })));
+        // 4. Completion right after `@g.` (line 10, col 3) -> suggests `kernel`, `graph`, `struct`
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": main_uri }, "position": { "line": 10, "character": 3 } }
+        })));
+        // 5. Completion right after `@http.` (line 4, col 6) -> suggests `route`
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": main_uri }, "position": { "line": 4, "character": 6 } }
+        })));
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": null })));
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null })));
+
+        let mut out = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run_loop(&mut &input[..], &mut out));
+        let msgs = read_all_messages(&out);
+
+        // Verify E0216 Quick Fix
+        let acts = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            acts.iter().any(|a| {
+                a["title"].as_str() == Some("Add `import std.nn.gpu`")
+                    && a["edit"]["changes"][&bad_uri][0]["newText"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("import std.nn.gpu")
+            }),
+            "expected E0216 Quick Fix for `import std.nn.gpu`, got: {:?}",
+            acts
+        );
+
+        // Verify exact cross-file Go-to-Definition distinguishes `@http.route` vs `@rpc.route`!
+        let def_http = &msgs.iter().find(|m| m.get("id") == Some(&json!(3))).unwrap()["result"];
+        assert!(
+            def_http["uri"].as_str().unwrap_or("").ends_with("/acme/http.taut")
+                && def_http["range"]["start"]["line"] == json!(0),
+            "expected @http.route -> acme/http.taut:0, got: {:?}",
+            def_http
+        );
+        let def_rpc = &msgs.iter().find(|m| m.get("id") == Some(&json!(4))).unwrap()["result"];
+        assert!(
+            def_rpc["uri"].as_str().unwrap_or("").ends_with("/beta/rpc.taut")
+                && def_rpc["range"]["start"]["line"] == json!(2),
+            "expected @rpc.route -> beta/rpc.taut:2, got: {:?}",
+            def_rpc
+        );
+
+        // Verify `@g.` aliased attribute completion
+        let comp_g = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        let g_labels: Vec<&str> = comp_g.iter().filter_map(|c| c["label"].as_str()).collect();
+        assert!(
+            g_labels.contains(&"kernel") && g_labels.contains(&"graph") && g_labels.contains(&"struct"),
+            "expected @g. to suggest kernel/graph/struct, got: {:?}",
+            g_labels
+        );
+
+        // Verify `@http.` user module attribute completion
+        let comp_http = msgs.iter().find(|m| m.get("id") == Some(&json!(6))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        let h_labels: Vec<&str> = comp_http.iter().filter_map(|c| c["label"].as_str()).collect();
+        assert!(
+            h_labels.contains(&"route"),
+            "expected @http. to suggest route, got: {:?}",
+            h_labels
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

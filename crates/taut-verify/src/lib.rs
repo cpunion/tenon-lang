@@ -9975,4 +9975,110 @@ pub fn calculate_discount(x Int) Int {
             ud_rep.diagnostics
         );
     }
+
+    #[test]
+    fn pub_import_reexports_symbols_and_attrs_without_leaking_private_imports() {
+        let tmp = std::env::temp_dir().join(format!(
+            "taut_pub_import_reexport_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("internal")).unwrap();
+        std::fs::create_dir_all(tmp.join("facade")).unwrap();
+        std::fs::write(
+            tmp.join("taut.toml"),
+            "[package]\nname = \"reexp\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("internal/core.taut"),
+            r#"
+pub attr tagged(label Text)
+
+pub record ItemVal {
+    x Int
+}
+
+pub pure fn make_item(v Int) ItemVal {
+    ItemVal { x = v }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("internal/secret.taut"),
+            r#"
+pub attr hidden_tag(label Text)
+
+pub pure fn secret_num() Int { 99 }
+"#,
+        )
+        .unwrap();
+        // `facade/api.taut` publicly re-exports `internal.core` (`pub import`),
+        // while keeping `internal.secret` a PRIVATE `import` (must NOT re-export!).
+        std::fs::write(
+            tmp.join("facade/api.taut"),
+            r#"
+pub import reexp.internal.core.{tagged, ItemVal, make_item}
+import reexp.internal.secret
+
+pub pure fn facade_helper() Int {
+    secret.secret_num()
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("main_ok.taut"),
+            r#"
+import reexp.facade.api as api
+
+@api.tagged("v1")
+pub pure fn build(n Int) api.ItemVal {
+    api.make_item(n + api.facade_helper())
+}
+
+pub fn main() Int {
+    build(1).x
+}
+"#,
+        )
+        .unwrap();
+        let ok_prog = taut_syntax::load_package(
+            &tmp.join("main_ok.taut"),
+            taut_syntax::LoadMode::Production,
+        )
+        .expect("pub import facade consumer must load");
+        let ok_rep = check_program(&ok_prog);
+        assert!(
+            ok_rep.ok,
+            "`pub import` re-exported fn, record, and pub attr must verify cleanly, got: {:?}",
+            ok_rep.diagnostics
+        );
+
+        // Negative control: private `import reexp.internal.secret` inside `facade/api.taut`
+        // must NOT leak `@api.hidden_tag` to consumers!
+        std::fs::write(
+            tmp.join("main_bad_attr.taut"),
+            r#"
+import reexp.facade.api as api
+
+@api.hidden_tag("leak")
+pub fn bad() Int { 0 }
+"#,
+        )
+        .unwrap();
+        let bad_prog = taut_syntax::load_package(
+            &tmp.join("main_bad_attr.taut"),
+            taut_syntax::LoadMode::Production,
+        )
+        .expect("bad_attr test must parse");
+        let bad_rep = check_program(&bad_prog);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            !bad_rep.ok && bad_rep.diagnostics.iter().any(|d| d.code == "E0216"),
+            "non-pub import must NOT re-export `@api.hidden_tag`, got: {:?}",
+            bad_rep.diagnostics
+        );
+    }
 }
