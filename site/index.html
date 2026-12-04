@@ -535,6 +535,15 @@ pub fn attach_taut_method() {
                     <td data-label="Peak RSS" class="num-col">0 B ghost</td>
                     <td data-label="Comparison">7 invariants + SF liveness + 3 negative controls on prod MIR</td>
                   </tr>
+                  <tr class="highlight-row">
+                    <td data-label="Workload"><strong>Compiler Scale (10.7k LOC)</strong></td>
+                    <td data-label="Model"><code>benchmarks/compiler_scale/</code> (642 fns)</td>
+                    <td data-label="Parity">4,118 proofs (2,303 L0 + 1,815 L1)</td>
+                    <td data-label="Cold Start" class="num-col">368.8 ms par</td>
+                    <td data-label="Warm Speed" class="num-col"><strong>173.2 ms</strong> 1-pure-fn edit · <strong>81.0 ms</strong> warm</td>
+                    <td data-label="Peak RSS" class="num-col">104.3 ms O2</td>
+                    <td data-label="Comparison"><code>fn_v2</code> transitive dep-graph cutoff (<strong>5.4&times;</strong>) + <code>fastbin_v1</code> O2 rebuild (<strong>18.1&times;</strong>)</td>
+                  </tr>
                 </tbody>
               </table>
             </div>
@@ -610,7 +619,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32]) { out[gpu_global_id_x()] 
             <span class="link-kind">WebGPU / CPU</span>
           </a>
           <a href="./guide/">
-            <span><strong>Getting Started &amp; Installation Guide</strong><span>Release v0.2.0 binaries across 9 targets, Homebrew, WinGet, Gemfury APT/YUM, GitHub Action <code>setup-taut@v1</code>, and building from source.</span></span>
+            <span><strong>Getting Started &amp; Installation Guide</strong><span>Release binaries across 9 targets, Homebrew Tap (<code>taut-lang/tap/taut</code>), WinGet, Scoop, AUR, Gemfury APT/YUM, GitHub Action <code>setup-taut@v1</code>, and building from source.</span></span>
             <span class="link-kind">Guide</span>
           </a>
           <a href="./spec/">

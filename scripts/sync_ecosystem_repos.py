@@ -153,13 +153,7 @@ jobs:
           install-z3: "true"
       - name: Verify package lockfile & audit
         run: |
-          if ! taut pkg verify .; then
-            EXPECTED_SHA="$(awk -F'"' '/^sha256 = /{{print $2; exit}}' taut.lock)"
-            taut pkg lock .
-            ACTUAL_SHA="$(awk -F'"' '/^sha256 = /{{print $2; exit}}' taut.lock)"
-            test -n "${{EXPECTED_SHA}}" && test "${{EXPECTED_SHA}}" = "${{ACTUAL_SHA}}"
-            echo "Verified portable taut.lock SHA-256: ${{ACTUAL_SHA}}"
-          fi
+          taut pkg verify .
           taut pkg audit .
       - name: Run verified Taut test suite
         run: taut test .

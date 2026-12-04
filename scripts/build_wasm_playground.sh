@@ -15,7 +15,8 @@ fi
 echo "Building taut-wasm-playground (wasm32-unknown-unknown, profile=wasm-release)..."
 cargo build -p taut-wasm-playground --target wasm32-unknown-unknown --profile wasm-release
 
-SRC_WASM="${ROOT_DIR}/target/wasm32-unknown-unknown/wasm-release/taut_wasm_playground.wasm"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+SRC_WASM="${TARGET_DIR}/wasm32-unknown-unknown/wasm-release/taut_wasm_playground.wasm"
 mkdir -p "${OUT_DIR}"
 cp "${SRC_WASM}" "${OUT_WASM}"
 

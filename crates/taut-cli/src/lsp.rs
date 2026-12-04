@@ -132,6 +132,8 @@ impl LspServer {
                                 },
                                 "documentSymbolProvider": true,
                                 "documentFormattingProvider": true,
+                                "documentHighlightProvider": true,
+                                "foldingRangeProvider": true,
                                 "inlayHintProvider": true,
                                 "codeActionProvider": true,
                                 "referencesProvider": true,
@@ -425,6 +427,28 @@ impl LspServer {
                 }
                 "textDocument/codeLens" => {
                     let result = self.handle_code_lens(&params);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    if write_lsp_message(writer, &resp).is_err() {
+                        return false;
+                    }
+                }
+                "textDocument/documentHighlight" => {
+                    let result = self.handle_document_highlight(&params);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    if write_lsp_message(writer, &resp).is_err() {
+                        return false;
+                    }
+                }
+                "textDocument/foldingRange" => {
+                    let result = self.handle_folding_range(&params);
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id.unwrap_or(Value::Null),
@@ -1533,10 +1557,115 @@ impl LspServer {
                         }
                     }
                     collect_tensor_hints(&f.body, &lines, &mut hints);
+
+                    // 4. Inferred local variable type inlay hints for untyped `let x = ...` / `var x = ...`
+                    let mut locals: BTreeMap<String, String> = BTreeMap::new();
+                    for p in &f.params {
+                        locals.insert(p.name.clone(), p.ty.display_name());
+                    }
+                    let full_prog = analyzed.full_program.as_ref().unwrap_or(prog);
+                    collect_inferred_let_hints(&f.body, full_prog, &mut locals, &lines, &mut hints);
                 }
             }
         }
         json!(hints)
+    }
+
+    fn handle_document_highlight(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(|v| v.as_str()) else {
+            return json!([]);
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return json!([]);
+        };
+        let line = params.pointer("/position/line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let col = params.pointer("/position/character").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let Some(tok) = word_at_position(&doc.text, line, col) else {
+            return json!([]);
+        };
+        let word = tok.word;
+        let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut out = Vec::new();
+        for (ln_idx, ln_str) in doc.text.lines().enumerate() {
+            let bytes = ln_str.as_bytes();
+            let wbytes = word.as_bytes();
+            if wbytes.is_empty() || bytes.len() < wbytes.len() {
+                continue;
+            }
+            let mut i = 0;
+            while i + wbytes.len() <= bytes.len() {
+                if &bytes[i..i + wbytes.len()] == wbytes {
+                    let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+                    let next_ok = i + wbytes.len() == bytes.len()
+                        || !is_ident_byte(bytes[i + wbytes.len()]);
+                    if prev_ok && next_ok {
+                        out.push(json!({
+                            "range": {
+                                "start": { "line": ln_idx, "character": i },
+                                "end": { "line": ln_idx, "character": i + wbytes.len() }
+                            },
+                            "kind": 1
+                        }));
+                        i += wbytes.len();
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+        json!(out)
+    }
+
+    fn handle_folding_range(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(|v| v.as_str()) else {
+            return json!([]);
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return json!([]);
+        };
+        let mut ranges = Vec::new();
+        let mut brace_stack: Vec<usize> = Vec::new();
+        let mut in_str = false;
+        let mut escaped = false;
+        for (ln_idx, line) in doc.text.lines().enumerate() {
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if b == b'"' {
+                    in_str = true;
+                } else if b == b'{' {
+                    brace_stack.push(ln_idx);
+                } else if b == b'}' {
+                    if let Some(start_ln) = brace_stack.pop() {
+                        if ln_idx > start_ln {
+                            ranges.push(json!({
+                                "startLine": start_ln,
+                                "endLine": ln_idx,
+                                "kind": "region"
+                            }));
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        ranges.sort_by_key(|r| r["startLine"].as_u64().unwrap_or(0));
+        json!(ranges)
     }
 
     fn handle_code_action(&self, params: &Value) -> Value {
@@ -2412,9 +2541,35 @@ impl LspServer {
                         }
                     }));
                 }
+                if f.name == "main" {
+                    lenses.push(json!({
+                        "range": range,
+                        "command": {
+                            "title": "🐞 Debug",
+                            "command": "taut.debugFile",
+                            "arguments": [file_path]
+                        }
+                    }));
+                }
                 if let Some(rep) = &an.report {
                     let fn_start = f.span.start;
                     let fn_end = f.body.span.end.max(f.span.end);
+                    let has_cex = rep.diagnostics.iter().any(|d| {
+                        d.span.file_id == an.active_file_id
+                            && d.span.start >= fn_start
+                            && d.span.start <= fn_end
+                            && !d.counterexample.is_empty()
+                    });
+                    if has_cex {
+                        lenses.push(json!({
+                            "range": range,
+                            "command": {
+                                "title": "🧪 Emit @test Repro",
+                                "command": "taut.emitRepro",
+                                "arguments": [file_path, f.name]
+                            }
+                        }));
+                    }
                     let mut l0_count = 0usize;
                     let mut l1_count = 0usize;
                     for p in &rep.proofs {
@@ -3949,6 +4104,166 @@ fn guess_var_type_in_source(src: &str, var_name: &str) -> Option<String> {
     None
 }
 
+fn infer_let_inlay_type(
+    expr: &Expr,
+    prog: &Program,
+    locals: &BTreeMap<String, String>,
+) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Int(_) => Some("Int".into()),
+        ExprKind::Float(_) => Some("Float".into()),
+        ExprKind::Bool(_) => Some("Bool".into()),
+        ExprKind::Str(_) => Some("Text".into()),
+        ExprKind::Ident(s) => locals.get(s).cloned(),
+        ExprKind::RecordLit { name, .. } => Some(name.clone()),
+        ExprKind::Cast { ty, .. } => Some(ty.display_name()),
+        ExprKind::List(es) => {
+            let elem = es
+                .first()
+                .and_then(|e| infer_let_inlay_type(e, prog, locals))
+                .unwrap_or_else(|| "Any".into());
+            Some(format!("List[{}]", elem))
+        }
+        ExprKind::Tuple(es) => {
+            let parts: Vec<String> = es
+                .iter()
+                .map(|e| infer_let_inlay_type(e, prog, locals).unwrap_or_else(|| "_".into()))
+                .collect();
+            Some(format!("({})", parts.join(", ")))
+        }
+        ExprKind::Unary { op, expr: inner } => match op {
+            taut_syntax::UnOp::Not => Some("Bool".into()),
+            _ => infer_let_inlay_type(inner, prog, locals),
+        },
+        ExprKind::Binary { op, left, right } => match op {
+            taut_syntax::BinOp::Eq
+            | taut_syntax::BinOp::Ne
+            | taut_syntax::BinOp::Lt
+            | taut_syntax::BinOp::Le
+            | taut_syntax::BinOp::Gt
+            | taut_syntax::BinOp::Ge
+            | taut_syntax::BinOp::And
+            | taut_syntax::BinOp::Or
+            | taut_syntax::BinOp::Implies => Some("Bool".into()),
+            taut_syntax::BinOp::Concat => Some("Text".into()),
+            _ => infer_let_inlay_type(left, prog, locals)
+                .or_else(|| infer_let_inlay_type(right, prog, locals)),
+        },
+        ExprKind::Field { target, field } => {
+            let recv_ty = infer_let_inlay_type(target, prog, locals)?;
+            let short_recv = recv_ty.rsplit("__").next().unwrap_or(&recv_ty);
+            for item in &prog.items {
+                if let Item::Record(r) = item {
+                    let rshort = r.name.rsplit("__").next().unwrap_or(&r.name);
+                    if r.name == recv_ty || rshort == short_recv {
+                        if let Some(f) = r.fields.iter().find(|fd| fd.name == *field) {
+                            return Some(f.ty.display_name());
+                        }
+                    }
+                }
+            }
+            None
+        }
+        ExprKind::Call { callee, .. } => {
+            let fname = match &callee.kind {
+                ExprKind::Ident(s) => Some(s.as_str()),
+                ExprKind::Field { field, .. } => Some(field.as_str()),
+                _ => None,
+            }?;
+            match fname {
+                "len" | "byte_at" | "float_to_int" | "time_now_ms" | "thread_spawn"
+                | "thread_join" | "task_spawn" | "task_join" => return Some("Int".into()),
+                "int_to_float" | "parse_float" => return Some("Float".into()),
+                "is_finite" | "float_is_nan" => return Some("Bool".into()),
+                "str_slice" | "str_concat" | "float_to_text" | "int_to_text" => {
+                    return Some("Text".into())
+                }
+                "atomic_new" => return Some("AtomicInt".into()),
+                _ => {}
+            }
+            for item in &prog.items {
+                match item {
+                    Item::Fn(f) if f.name == fname || f.name.ends_with(&format!("__{}", fname)) => {
+                        if let Some(rt) = &f.ret_ty {
+                            return Some(rt.display_name());
+                        }
+                    }
+                    Item::Impl(imp) => {
+                        for m in &imp.methods {
+                            if m.name == fname {
+                                if let Some(rt) = &m.ret_ty {
+                                    return Some(rt.display_name());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        ExprKind::If { then_block, else_branch, .. } => then_block
+            .tail
+            .as_deref()
+            .and_then(|e| infer_let_inlay_type(e, prog, locals))
+            .or_else(|| {
+                else_branch
+                    .as_deref()
+                    .and_then(|e| infer_let_inlay_type(e, prog, locals))
+            }),
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => b
+            .tail
+            .as_deref()
+            .and_then(|e| infer_let_inlay_type(e, prog, locals)),
+        _ => None,
+    }
+}
+
+fn collect_inferred_let_hints(
+    blk: &Block,
+    prog: &Program,
+    locals: &mut BTreeMap<String, String>,
+    lines: &[&str],
+    hints: &mut Vec<Value>,
+) {
+    for stmt in &blk.stmts {
+        match stmt {
+            Stmt::Let { name, ty, value, span, .. } => {
+                if let Some(t) = ty {
+                    locals.insert(name.clone(), t.display_name());
+                } else if name != "_" {
+                    if let Some(inferred) = infer_let_inlay_type(value, prog, locals) {
+                        locals.insert(name.clone(), inferred.clone());
+                        let ln = span.line.saturating_sub(1) as u32;
+                        if let Some(line_str) = lines.get(ln as usize) {
+                            let pat_let = format!("let {}", name);
+                            let pat_var = format!("var {}", name);
+                            let col_opt = line_str
+                                .find(&pat_let)
+                                .map(|i| i + pat_let.len())
+                                .or_else(|| line_str.find(&pat_var).map(|i| i + pat_var.len()));
+                            if let Some(col) = col_opt {
+                                hints.push(json!({
+                                    "position": { "line": ln, "character": col as u32 },
+                                    "label": format!(": {}", inferred),
+                                    "kind": 1,
+                                    "paddingLeft": false,
+                                    "paddingRight": false,
+                                    "tooltip": format!("Inferred type `{}` for `{}`", inferred, name)
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Mutate { body, .. } => {
+                collect_inferred_let_hints(body, prog, locals, lines, hints);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn format_tensor_shape_hint(ty: &TypeExpr) -> Option<String> {
     let TypeExpr::Named { name, args, .. } = ty else {
         return None;
@@ -5178,5 +5493,111 @@ pub fn k() { }
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lsp_inferred_let_inlay_hints_debug_codelens_highlight_and_folding() {
+        let src = r#"pub record Vec2 {
+    x Int
+    y Int
+}
+
+pub pure fn make_vec(a Int) Vec2 {
+    Vec2 { x = a, y = a + 1 }
+}
+
+pub fn main() Int {
+    let v = make_vec(20)
+    let total = v.x + v.y
+    total
+}
+"#;
+        let uri = "file:///tmp/taut_lsp_p3a_features.taut";
+        let reqs = vec![
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": { "textDocument": { "uri": uri, "languageId": "taut", "version": 1, "text": src } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/inlayHint",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/codeLens",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/documentHighlight",
+                "params": { "textDocument": { "uri": uri }, "position": { "line": 10, "character": 8 } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/foldingRange",
+                "params": { "textDocument": { "uri": uri } }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown" }),
+            json!({ "jsonrpc": "2.0", "method": "exit" }),
+        ];
+        let mut input = Vec::new();
+        for msg in &reqs {
+            input.extend_from_slice(&frame(msg));
+        }
+        let mut out = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run_loop(&mut &input[..], &mut out));
+        let msgs = read_all_messages(&out);
+        let init_caps = &msgs.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap()["result"]["capabilities"];
+        assert_eq!(init_caps["documentHighlightProvider"], json!(true));
+        assert_eq!(init_caps["foldingRangeProvider"], json!(true));
+
+        let hints = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            hints.iter().any(|h| h["label"] == json!(": Vec2")),
+            "expected inferred `: Vec2` let inlay hint, got: {:?}",
+            hints
+        );
+        assert!(
+            hints.iter().any(|h| h["label"] == json!(": Int")),
+            "expected inferred `: Int` let inlay hint, got: {:?}",
+            hints
+        );
+
+        let lenses = msgs.iter().find(|m| m.get("id") == Some(&json!(3))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            lenses.iter().any(|l| l["command"]["command"] == json!("taut.debugFile")),
+            "expected Debug CodeLens on main(), got: {:?}",
+            lenses
+        );
+
+        let highlights = msgs.iter().find(|m| m.get("id") == Some(&json!(4))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            highlights.len() >= 3,
+            "expected >=3 highlights for `v` (decl + v.x + v.y), got: {:?}",
+            highlights
+        );
+
+        let folds = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            folds.len() >= 3,
+            "expected >=3 folding ranges (Vec2, make_vec, main), got: {:?}",
+            folds
+        );
     }
 }
