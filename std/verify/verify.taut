@@ -1,5 +1,7 @@
 // Taut Standard Library — std/verify/verify.taut
-// Importable formal-verification attributes (`import std.verify` -> `@verify.model_check`, `@verify.lemma`, ...).
+// Importable formal-verification attributes (`import std.verify` -> `@verify.model_check`, `@verify.lemma`, ...)
+// plus pure-Taut `@comptime.check` metadata validation for `@verify.model_check(...)` specs
+// (Shared-MIR BFS & Tarjan-SCC WF/SF liveness solver remains in `crates/taut-verify/src/modelcheck.rs`).
 
 @builtin_attr("verify.model_check")
 pub attr model_check(...args Any)
@@ -12,3 +14,116 @@ pub attr checkfree()
 
 @builtin_attr("verify.strict_match")
 pub attr strict_match()
+
+comptime fn _verify_has_key(keys List[Text], target Text) Bool {
+    for k in keys {
+        if k == target { return true }
+    }
+    false
+}
+
+comptime fn _verify_named_val(keys List[Text], vals List[Text], target Text) Text {
+    var i = 0
+    while i < len(keys) {
+        if keys[i] == target {
+            return vals[i]
+        }
+        i = i + 1
+    }
+    ""
+}
+
+comptime fn _verify_valid_mc_key(k Text) Bool {
+    if k == "machine" || k == "name" || k == "case" || k == "init" || k == "events" { return true }
+    if k == "step" || k == "fault_step" || k == "invariants" || k == "witnesses" { return true }
+    if k == "eventually" || k == "leads_to" || k == "weak_fair" || k == "wf" { return true }
+    if k == "strong_fair" || k == "sf" || k == "max_states" { return true }
+    if k == "expect_violation" || k == "baseline" || k == "fault_action" { return true }
+    false
+}
+
+comptime fn _verify_is_pos_int_text(s Text) Bool {
+    let n = len(s)
+    if n == 0 { return false }
+    var all_zero = true
+    var i = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b < 48 || b > 57 { return false }
+        if b != 48 { all_zero = false }
+        i = i + 1
+    }
+    !all_zero
+}
+
+comptime fn _verify_check_mc_attr(ae AttrInfo) {
+    if len(ae.positional_args) > 0 {
+        compile_error_at(
+            ae.span,
+            "E0951",
+            "`@verify.model_check` requires named arguments (`init = ..., events = ...`)"
+        )
+        return
+    }
+    for k in ae.named_keys {
+        if !_verify_valid_mc_key(k) {
+            compile_error_at(
+                ae.span,
+                "E0951",
+                "unknown `@verify.model_check` argument `" ++ k ++ "`"
+            )
+        }
+    }
+    if !_verify_has_key(ae.named_keys, "init") {
+        compile_error_at(ae.span, "E0951", "`@verify.model_check` requires `init = <pure_fn>`")
+    }
+    if !_verify_has_key(ae.named_keys, "events") {
+        compile_error_at(ae.span, "E0951", "`@verify.model_check` requires `events = <pure_fn>`")
+    }
+    let has_fault = _verify_has_key(ae.named_keys, "fault_action")
+    let has_base = _verify_has_key(ae.named_keys, "baseline")
+    let has_expect = _verify_has_key(ae.named_keys, "expect_violation")
+    if has_fault && !has_base {
+        compile_error_at(
+            ae.span,
+            "E0951",
+            "`fault_action` in `@verify.model_check` requires a paired `baseline = <safe_case>`"
+        )
+    }
+    if has_base && !has_expect {
+        compile_error_at(
+            ae.span,
+            "E0951",
+            "`baseline` in `@verify.model_check` is for paired fault negative controls and requires `expect_violation = ...`"
+        )
+    }
+    if _verify_has_key(ae.named_keys, "max_states") {
+        let ms = _verify_named_val(ae.named_keys, ae.named_vals, "max_states")
+        if !_verify_is_pos_int_text(ms) {
+            compile_error_at(
+                ae.span,
+                "E0951",
+                "`max_states` in `@verify.model_check` must be a positive integer literal (>= 1), got `" ++ ms ++ "`"
+            )
+        }
+    }
+}
+
+@comptime.check
+pub comptime fn verify_model_check_metadata() {
+    let a_mc = attr_id(model_check)
+    for imp in impls_with_attr(a_mc) {
+        for ae in imp.attr_entries {
+            if ae.name == a_mc {
+                _verify_check_mc_attr(ae)
+            }
+        }
+    }
+    for fi in fns_with_attr(a_mc) {
+        for ae in fi.attr_entries {
+            if ae.name == a_mc {
+                _verify_check_mc_attr(ae)
+            }
+        }
+    }
+}

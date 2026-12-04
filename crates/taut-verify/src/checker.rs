@@ -15472,6 +15472,221 @@ impl CheckerCtx {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Renames every pre-branch scalar variable in `expr` using `pre_ssa`, failing closed (`None`)
+    /// if `expr` mutates any state, is not SMT-encodable, or references any target in `forbidden`.
+    fn rename_expr_with_pre_ssa(
+        &self,
+        expr: &Expr,
+        pre_ssa: &BTreeMap<String, String>,
+        forbidden: &BTreeSet<String>,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<Expr> {
+        let mut expr_muts = BTreeSet::new();
+        self.collect_mutated_targets_in_expr(expr, var_types, &mut expr_muts);
+        if !expr_muts.is_empty() || !self.expr_smt_encodable(expr) {
+            return None;
+        }
+        let mut refs = BTreeSet::new();
+        collect_expr_var_refs(expr, &BTreeMap::new(), &mut refs);
+        for fb in forbidden {
+            if refs.iter().any(|r| paths_overlap(r, fb)) {
+                return None;
+            }
+        }
+        let mut cloned = expr.clone();
+        for (orig, prev) in pre_ssa {
+            if !rename_ident_in_expr_checked(&mut cloned, orig, prev) {
+                return None;
+            }
+        }
+        Some(cloned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_scalar_phi_from_if(
+        &self,
+        cond_e: &Expr,
+        then_blk: &Block,
+        else_opt: Option<&Expr>,
+        target_path: &str,
+        prev_name: &str,
+        pre_ssa: &BTreeMap<String, String>,
+        forbidden: &BTreeSet<String>,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<Expr> {
+        let cond_ren = self.rename_expr_with_pre_ssa(cond_e, pre_ssa, forbidden, var_types)?;
+        let then_val = self.extract_scalar_phi_from_block(
+            then_blk,
+            target_path,
+            prev_name,
+            pre_ssa,
+            forbidden,
+            var_types,
+        )?;
+        let else_val = match else_opt {
+            None => Expr {
+                kind: ExprKind::Ident(prev_name.to_string()),
+                span: cond_e.span,
+            },
+            Some(eb) => self.extract_scalar_phi_from_expr(
+                eb,
+                target_path,
+                prev_name,
+                pre_ssa,
+                forbidden,
+                var_types,
+            )?,
+        };
+        Some(Expr {
+            kind: ExprKind::If {
+                cond: Box::new(cond_ren),
+                then_block: Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(then_val)),
+                    span: then_blk.span,
+                },
+                else_branch: Some(Box::new(else_val)),
+            },
+            span: cond_e.span,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_scalar_phi_from_expr(
+        &self,
+        expr: &Expr,
+        target_path: &str,
+        prev_name: &str,
+        pre_ssa: &BTreeMap<String, String>,
+        forbidden: &BTreeSet<String>,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<Expr> {
+        let mut muts = BTreeSet::new();
+        self.collect_mutated_targets_in_expr(expr, var_types, &mut muts);
+        if !muts.iter().any(|m| paths_overlap(m, target_path)) {
+            return Some(Expr {
+                kind: ExprKind::Ident(prev_name.to_string()),
+                span: expr.span,
+            });
+        }
+        match &expr.kind {
+            ExprKind::Block(blk) => self.extract_scalar_phi_from_block(
+                blk,
+                target_path,
+                prev_name,
+                pre_ssa,
+                forbidden,
+                var_types,
+            ),
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => self.extract_scalar_phi_from_if(
+                cond,
+                then_block,
+                else_branch.as_deref(),
+                target_path,
+                prev_name,
+                pre_ssa,
+                forbidden,
+                var_types,
+            ),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_scalar_phi_from_block(
+        &self,
+        blk: &Block,
+        target_path: &str,
+        prev_name: &str,
+        pre_ssa: &BTreeMap<String, String>,
+        base_forbidden: &BTreeSet<String>,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<Expr> {
+        let mut blk_muts = BTreeSet::new();
+        self.collect_mutated_targets_in_block(blk, var_types, &mut blk_muts);
+        if !blk_muts.iter().any(|m| paths_overlap(m, target_path)) {
+            return Some(Expr {
+                kind: ExprKind::Ident(prev_name.to_string()),
+                span: blk.span,
+            });
+        }
+        if blk.tail.is_some() || blk.stmts.is_empty() {
+            return None;
+        }
+        let mut written_so_far = base_forbidden.clone();
+        let mut found: Option<Expr> = None;
+        for stmt in &blk.stmts {
+            match stmt {
+                Stmt::Assign {
+                    target,
+                    op,
+                    value,
+                    span,
+                } => {
+                    let tpath = expr_simple_path(target)?;
+                    if tpath == target_path {
+                        if found.is_some() {
+                            return None;
+                        }
+                        let rhs = match assign_op_to_binop(*op) {
+                            None => value.clone(),
+                            Some(bop) => Expr {
+                                kind: ExprKind::Binary {
+                                    op: bop,
+                                    left: Box::new(target.clone()),
+                                    right: Box::new(value.clone()),
+                                },
+                                span: *span,
+                            },
+                        };
+                        let rhs_ren = self.rename_expr_with_pre_ssa(
+                            &rhs,
+                            pre_ssa,
+                            &written_so_far,
+                            var_types,
+                        )?;
+                        found = Some(rhs_ren);
+                        written_so_far.insert(tpath);
+                    } else if paths_overlap(&tpath, target_path) {
+                        return None;
+                    } else {
+                        written_so_far.insert(tpath);
+                    }
+                }
+                Stmt::Expr { expr, .. } => {
+                    let mut emuts = BTreeSet::new();
+                    self.collect_mutated_targets_in_expr(expr, var_types, &mut emuts);
+                    if emuts.iter().any(|m| paths_overlap(m, target_path)) {
+                        if found.is_some() {
+                            return None;
+                        }
+                        let nested = self.extract_scalar_phi_from_expr(
+                            expr,
+                            target_path,
+                            prev_name,
+                            pre_ssa,
+                            &written_so_far,
+                            var_types,
+                        )?;
+                        found = Some(nested);
+                    }
+                    written_so_far.extend(emuts);
+                }
+                _ => return None,
+            }
+        }
+        found.or_else(|| {
+            Some(Expr {
+                kind: ExprKind::Ident(prev_name.to_string()),
+                span: blk.span,
+            })
+        })
+    }
+
     fn merge_mutated_targets_after_branches(
         &mut self,
         mutated: &BTreeSet<String>,
@@ -15488,16 +15703,41 @@ impl CheckerCtx {
         }
         let first = &branch_envs[0];
         let rest = &branch_envs[1..];
+        // Pre-pass: SSA-detach every active scalar mutated target BEFORE emitting any phi-node,
+        // so conditions & RHS expressions referencing sibling mutated variables (e.g. `pos == 0 && cash >= px`)
+        // consistently bind to pre-branch SSA symbols rather than post-branch mutated values.
+        let mut active_mutated: Vec<String> = Vec::new();
+        let mut pre_ssa: BTreeMap<String, String> = BTreeMap::new();
+        let mut non_scalar_mutated: BTreeSet<String> = BTreeSet::new();
         for mv in mutated {
-            // If a strict ancestor of `mv` (e.g. whole record `p` when `mv` is `p.f`) is also in
-            // `mutated`, that ancestor already wipes, joins, and restores every descendant path.
-            // Processing `mv` separately could erroneously synthesize a field phi-node after `p = q`!
             if mutated
                 .iter()
                 .any(|other| other != mv && crate::l0::key_matches_var(mv, other))
             {
                 continue;
             }
+            active_mutated.push(mv.clone());
+            let target_ty = self.resolve_target_type(mv, var_types);
+            let is_scalar = target_ty.as_ref().is_some_and(|t| {
+                self.is_int_ty(t) || self.is_float_ty(t) || self.is_bool_ty(t)
+            });
+            if is_scalar {
+                let prev = self.fresh_internal_name(&format!("__ssa_{}", mv.replace('.', "_")));
+                if let Some(fsort) = target_ty.as_ref().and_then(|t| self.float_sort_of_ty(t)) {
+                    self.cur_float_sorts.insert(prev.clone(), fsort);
+                } else if target_ty.as_ref().is_some_and(|t| self.is_bool_ty(t)) {
+                    self.cur_bool_vars.insert(prev.clone());
+                } else {
+                    smt_int_vars.insert(prev.clone());
+                }
+                rename_ident_in_premises(smt_premises, mv, &prev);
+                pre_ssa.insert(mv.clone(), prev);
+            } else {
+                non_scalar_mutated.insert(mv.clone());
+            }
+        }
+
+        for mv in &active_mutated {
             // 1. Collect candidate keys from branch 0 matching `mv` (including `mv.*` and `__len__<mv_flat>*`)
             let mut cand_keys = BTreeSet::new();
             for k in first
@@ -15568,94 +15808,31 @@ impl CheckerCtx {
             // 2. Wipe pre-branch L0 facts for `mv` (and `mv.*`, `__len__*`, `__arr__*`).
             env.remove_var_and_fields(mv);
 
-            // 3. Invalidate or SSA-detach pre-branch SMT premises for `mv`.
+            // 3. Emit sound SSA phi-node for scalar targets (including multi-var `if`/`else if`/nested `if`),
+            //    or invalidate pre-branch SMT premises for non-scalar targets.
             let target_ty = self.resolve_target_type(mv, var_types);
-            let is_scalar = target_ty.as_ref().is_some_and(|t| {
-                self.is_int_ty(t) || self.is_float_ty(t) || self.is_bool_ty(t)
-            });
             let mut emitted_phi = false;
-            if is_scalar {
-                let prev = self.fresh_internal_name(&format!("__ssa_{}", mv.replace('.', "_")));
-                if let Some(fsort) = target_ty.as_ref().and_then(|t| self.float_sort_of_ty(t)) {
-                    self.cur_float_sorts.insert(prev.clone(), fsort);
-                } else if target_ty.as_ref().is_some_and(|t| self.is_bool_ty(t)) {
-                    self.cur_bool_vars.insert(prev.clone());
-                } else {
-                    smt_int_vars.insert(prev.clone());
-                }
-                rename_ident_in_premises(smt_premises, mv, &prev);
-                // When merging a clean straight-line `if cond { mv = rhs_t } [else { mv = rhs_e }]`
-                // with no inter-variable mutation dependencies, emit the exact SSA phi-node
-                // `(= mv (ite cond rhs_t_ren rhs_e_ren))` — strictly sound AND preserves loop invariants!
+            if let Some(prev) = pre_ssa.get(mv) {
                 if let Some((cond_e, then_blk, else_opt)) = if_phi
-                    && !mutated.iter().any(|other| {
-                        other != mv
-                            && (paths_overlap(other, mv)
-                                || premise_mentions_target(cond_e, &BTreeMap::new(), other))
-                    })
+                    && !mutated
+                        .iter()
+                        .any(|other| other != mv && paths_overlap(other, mv))
                 {
-                    let prev_expr = Expr {
-                        kind: ExprKind::Ident(prev.clone()),
-                        span: cond_e.span,
-                    };
-                    let mut then_muts = BTreeSet::new();
-                    self.collect_mutated_targets_in_block(then_blk, var_types, &mut then_muts);
-                    let then_rhs_opt = if !then_muts.iter().any(|tm| paths_overlap(tm, mv)) {
-                        Some(prev_expr.clone())
-                    } else {
-                        extract_simple_scalar_assign_in_block(then_blk, mv, mutated).and_then(|mut r| {
-                            if self.expr_smt_encodable(&r)
-                                && rename_ident_in_expr_checked(&mut r, mv, &prev)
-                            {
-                                Some(r)
-                            } else {
-                                None
-                            }
-                        })
-                    };
-                    let else_rhs_opt = match else_opt {
-                        None => Some(prev_expr),
-                        Some(eb) => {
-                            let mut else_muts = BTreeSet::new();
-                            self.collect_mutated_targets_in_expr(eb, var_types, &mut else_muts);
-                            if !else_muts.iter().any(|em| paths_overlap(em, mv)) {
-                                Some(prev_expr)
-                            } else if let ExprKind::Block(eblk) = &eb.kind {
-                                extract_simple_scalar_assign_in_block(eblk, mv, mutated).and_then(|mut r| {
-                                    if self.expr_smt_encodable(&r)
-                                        && rename_ident_in_expr_checked(&mut r, mv, &prev)
-                                    {
-                                        Some(r)
-                                    } else {
-                                        None
-                                    }
-                                })
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    if let (Some(tr), Some(er)) = (then_rhs_opt, else_rhs_opt) {
-                        let mut cond_ren = cond_e.clone();
-                        if rename_ident_in_expr_checked(&mut cond_ren, mv, &prev) {
-                            let phi_expr = Expr {
-                                kind: ExprKind::If {
-                                    cond: Box::new(cond_ren),
-                                    then_block: Block {
-                                        stmts: Vec::new(),
-                                        tail: Some(Box::new(tr)),
-                                        span: then_blk.span,
-                                    },
-                                    else_branch: Some(Box::new(er)),
-                                },
-                                span: cond_e.span,
-                            };
-                            smt_premises.push((
-                                Self::make_bind_eq(mv.clone(), phi_expr, cond_e.span),
-                                BTreeMap::new(),
-                            ));
-                            emitted_phi = true;
-                        }
+                    if let Some(phi_expr) = self.extract_scalar_phi_from_if(
+                        cond_e,
+                        then_blk,
+                        else_opt,
+                        mv,
+                        prev,
+                        &pre_ssa,
+                        &non_scalar_mutated,
+                        var_types,
+                    ) {
+                        smt_premises.push((
+                            Self::make_bind_eq(mv.clone(), phi_expr, cond_e.span),
+                            BTreeMap::new(),
+                        ));
+                        emitted_phi = true;
                     }
                 }
             } else {
@@ -16656,63 +16833,6 @@ fn expr_always_diverges(expr: &Expr) -> bool {
         } => block_always_diverges(then_block) && expr_always_diverges(eb),
         _ => false,
     }
-}
-
-/// Extracts the RHS of a straight-line scalar assignment to `target_path` inside a branch
-/// block ONLY when the block contains exclusively simple `Stmt::Assign` statements (no tail,
-/// no control flow, no `let` bindings, no duplicate writes to `target_path`) and the RHS does
-/// not reference any OTHER variable mutated by the same `if` statement (so pre-`if` SSA values
-/// are exact).
-fn extract_simple_scalar_assign_in_block(
-    blk: &Block,
-    target_path: &str,
-    all_branch_mutated: &BTreeSet<String>,
-) -> Option<Expr> {
-    if blk.tail.is_some() || blk.stmts.is_empty() {
-        return None;
-    }
-    if all_branch_mutated
-        .iter()
-        .any(|other| other != target_path && paths_overlap(other, target_path))
-    {
-        return None;
-    }
-    let mut found: Option<Expr> = None;
-    for stmt in &blk.stmts {
-        let Stmt::Assign { target, op, value, span } = stmt else {
-            return None;
-        };
-        let tpath = expr_simple_path(target)?;
-        if tpath == target_path {
-            if found.is_some() {
-                return None;
-            }
-            let rhs = match assign_op_to_binop(*op) {
-                None => value.clone(),
-                Some(bop) => Expr {
-                    kind: ExprKind::Binary {
-                        op: bop,
-                        left: Box::new(target.clone()),
-                        right: Box::new(value.clone()),
-                    },
-                    span: *span,
-                },
-            };
-            let mut refs = BTreeSet::new();
-            collect_expr_var_refs(&rhs, &BTreeMap::new(), &mut refs);
-            for other in all_branch_mutated {
-                if other != target_path && refs.iter().any(|r| paths_overlap(r, other)) {
-                    return None;
-                }
-            }
-            found = Some(rhs);
-        } else if paths_overlap(&tpath, target_path) {
-            // An overlapping ancestor/descendant write (e.g. `p = q` after `p.f = 1`)
-            // invalidates exact scalar phi extraction — fall back to sound widening!
-            return None;
-        }
-    }
-    found
 }
 
 fn expr_mentions_ident(expr: &Expr, ident: &str) -> bool {
