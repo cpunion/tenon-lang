@@ -360,159 +360,20 @@ impl JitProgram {
         let print_bool_part_id = declare_sig(&mut module, "taut_rt_print_bool_part", 1, true)?;
         let print_text_part_id = declare_sig(&mut module, "taut_rt_print_text_part", 1, true)?;
 
-        // Collect type aliases (bases & predicates)
-        let mut alias_preds: BTreeMap<String, Expr> = BTreeMap::new();
-        let mut alias_bases: BTreeMap<String, TypeExpr> = BTreeMap::new();
-        for item in &program.items {
-            if let Item::TypeAlias(ta) = item {
-                alias_bases.insert(ta.name.clone(), ta.base.clone());
-                if let Some(p) = &ta.predicate {
-                    alias_preds.insert(ta.name.clone(), p.clone());
-                }
-            }
-        }
-
-        let layout_engine = LayoutEngine::from_program(program);
-        let record_names: BTreeSet<String> = program
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Record(r) if r.type_params.is_empty() => Some(r.name.clone()),
-                Item::Union(u) => Some(u.name.clone()),
-                _ => None,
-            })
-            .collect();
-        let enum_names: BTreeSet<String> = program
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Enum(e) => Some(e.name.clone()),
-                _ => None,
-            })
-            .collect();
-
-        // Collect Records, Unions & Enums (with full C byte layouts + variant payload types!)
-        let mut records: BTreeMap<String, RecordLayout> = BTreeMap::new();
-        let mut field_to_idx: BTreeMap<String, usize> = BTreeMap::new();
-        let mut enum_tags: BTreeMap<String, i64> = BTreeMap::new();
-        let mut enum_variants: BTreeMap<String, EnumVariantLayout> = BTreeMap::new();
-        enum_tags.insert("Err".into(), TAG_ERR);
-        enum_tags.insert("Ok".into(), TAG_OK);
-        enum_tags.insert("None".into(), TAG_NONE);
-        enum_tags.insert("Some".into(), TAG_SOME);
-
-        let mut next_rec_tag = TAG_RECORD_BASE;
-        let mut next_enum_tag = TAG_ENUM_BASE;
+        // Unified canonical layouts, tags, C byte layouts & overflow RC bitmaps from `taut-lower`
+        let LayoutTable {
+            layout_engine,
+            alias_preds: _,
+            alias_bases,
+            record_names,
+            enum_names,
+            records,
+            field_to_idx,
+            enum_tags,
+            enum_variants,
+            extern_fns: _,
+        } = LayoutTable::compute(&prepared);
         let mut overflow_rc_masks: Vec<Box<[u64]>> = Vec::new();
-        for item in &program.items {
-            match item {
-                Item::Record(r) if r.type_params.is_empty() => {
-                    let c_layout = if is_c_layout_attrs(&r.attrs) {
-                        layout_engine.struct_layout(&r.name)
-                    } else {
-                        None
-                    };
-                    let mut fields = Vec::new();
-                    let mut rc_mask = 0u64;
-                    let mut rc_indices: Vec<usize> = Vec::new();
-                    for (idx, f) in r.fields.iter().enumerate() {
-                        let tname = f.ty.display_name();
-                        let mut preds = Vec::new();
-                        if let Some(ap) = alias_preds.get(&tname) {
-                            preds.push(ap.clone());
-                        }
-                        if let Some(fp) = &f.predicate {
-                            preds.push(fp.clone());
-                        }
-                        let is_rc = c_layout.is_none()
-                            && is_rc_type_expr(&f.ty, &alias_bases, &record_names, &enum_names);
-                        if is_rc {
-                            rc_indices.push(idx);
-                            if idx < 64 {
-                                rc_mask |= 1u64 << idx;
-                            }
-                        }
-                        fields.push(FieldLayout {
-                            name: f.name.clone(),
-                            ty: f.ty.clone(),
-                            preds,
-                            is_rc,
-                        });
-                        field_to_idx.entry(f.name.clone()).or_insert(idx);
-                    }
-                    let has_overflow = rc_indices.iter().any(|&i| i >= 64);
-                    let rc_mask_ptr = if has_overflow {
-                        let num_words = r.fields.len().div_ceil(64).max(1);
-                        let mut words = vec![0u64; num_words];
-                        for idx in rc_indices {
-                            words[idx >> 6] |= 1u64 << (idx & 63);
-                        }
-                        let boxed: Box<[u64]> = words.into_boxed_slice();
-                        let ptr = boxed.as_ptr() as usize as i64;
-                        overflow_rc_masks.push(boxed);
-                        ptr
-                    } else {
-                        0
-                    };
-                    records.insert(
-                        r.name.clone(),
-                        RecordLayout {
-                            tag: next_rec_tag,
-                            fields,
-                            rc_mask: if has_overflow {
-                                RC_MASK_OVERFLOW as i64
-                            } else {
-                                rc_mask as i64
-                            },
-                            rc_mask_ptr,
-                            where_clauses: r.where_clauses.clone(),
-                            c_layout,
-                        },
-                    );
-                    next_rec_tag += 1;
-                }
-                Item::Union(u) => {
-                    let c_layout = layout_engine.union_layout(&u.name);
-                    let mut fields = Vec::new();
-                    for (idx, f) in u.fields.iter().enumerate() {
-                        fields.push(FieldLayout {
-                            name: f.name.clone(),
-                            ty: f.ty.clone(),
-                            preds: Vec::new(),
-                            is_rc: false,
-                        });
-                        field_to_idx.entry(f.name.clone()).or_insert(idx);
-                    }
-                    records.insert(
-                        u.name.clone(),
-                        RecordLayout {
-                            tag: TAG_CSTRUCT,
-                            fields,
-                            rc_mask: 0,
-                            rc_mask_ptr: 0,
-                            where_clauses: Vec::new(),
-                            c_layout,
-                        },
-                    );
-                }
-                Item::Enum(e) => {
-                    for v in &e.variants {
-                        let payload_tys: Vec<TypeExpr> =
-                            v.fields.iter().map(|f| f.ty.clone()).collect();
-                        let vl = EnumVariantLayout {
-                            enum_name: e.name.clone(),
-                            payload_tys,
-                        };
-                        enum_tags.insert(v.name.clone(), next_enum_tag);
-                        enum_tags.insert(format!("{}.{}", e.name, v.name), next_enum_tag);
-                        enum_variants.insert(v.name.clone(), vl.clone());
-                        enum_variants.insert(format!("{}.{}", e.name, v.name), vl);
-                        next_enum_tag += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
 
         let fns: Vec<&FnDecl> = program
             .items
@@ -1059,10 +920,11 @@ impl JitProgram {
                     lower.builder.seal_block(next_b);
                 }
 
-                let rec_obj = if layout.rc_mask_ptr != 0 {
+                let rec_obj = if !layout.rc_mask_words.is_empty() {
+                    let bm_ptr = lower.intern_overflow_rc_mask(&layout.rc_mask_words);
                     let tv = lower.builder.ins().iconst(types::I64, layout.tag);
                     let lv = lower.builder.ins().iconst(types::I64, layout.fields.len() as i64);
-                    let bv = lower.builder.ins().iconst(types::I64, layout.rc_mask_ptr);
+                    let bv = lower.builder.ins().iconst(types::I64, bm_ptr);
                     lower.call_rt_3(rt.rc_alloc_overflow, tv, lv, bv)
                 } else {
                     let obj = lower.call_rt_2(rt.rc_alloc, layout.tag, layout.fields.len() as i64);
@@ -1773,6 +1635,18 @@ pub(super) fn declare_core_syscalls(
 
 
 impl<'a, 'b> FnLower<'a, 'b> {
+    pub(super) fn intern_overflow_rc_mask(&mut self, words: &[u64]) -> i64 {
+        for existing in self.overflow_rc_masks.iter() {
+            if existing.as_ref() == words {
+                return existing.as_ptr() as usize as i64;
+            }
+        }
+        let boxed: Box<[u64]> = words.to_vec().into_boxed_slice();
+        let ptr = boxed.as_ptr() as usize as i64;
+        self.overflow_rc_masks.push(boxed);
+        ptr
+    }
+
     pub(super) fn save_lexical(&self) -> SavedLexical {
         SavedLexical {
             vars: self.vars.clone(),

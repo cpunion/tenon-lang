@@ -8,8 +8,7 @@ use crate::llvm_runtime::{
 pub use crate::llvm_runtime::emit_c_header;
 use crate::lower_interfaces::DynInterfaceLayout;
 use crate::perceus::{
-    RC_MASK_ALL, RC_MASK_OVERFLOW, TAG_CLOSURE, TAG_CSTRUCT, TAG_DYN, TAG_ENUM_BASE, TAG_ERR,
-    TAG_LIST, TAG_NONE, TAG_OK, TAG_RECORD_BASE, TAG_SOME, TAG_TUPLE,
+    RC_MASK_ALL, TAG_CLOSURE, TAG_DYN, TAG_ERR, TAG_LIST, TAG_NONE, TAG_OK, TAG_SOME, TAG_TUPLE,
 };
 use crate::targets::{ResolvedTarget, TAUT_AOT_FREESTANDING_RT_C};
 use crate::{
@@ -132,38 +131,11 @@ pub struct BuildArtifact {
     pub compiled_objects: usize,
 }
 
-#[derive(Debug, Clone)]
-struct LlvmFieldLayout {
-    name: String,
-    ty: TypeExpr,
-    preds: Vec<Expr>,
-    is_rc: bool,
-}
-
-#[derive(Debug, Clone)]
-struct LlvmRecordLayout {
-    tag: i64,
-    fields: Vec<LlvmFieldLayout>,
-    rc_mask: i64,
-    rc_mask_words: Vec<u64>,
-    where_clauses: Vec<Expr>,
-    c_layout: Option<StructByteLayout>,
-    has_drop: bool,
-}
-
-#[derive(Debug, Clone)]
-struct LlvmEnumVariantLayout {
-    enum_name: String,
-    payload_tys: Vec<TypeExpr>,
-}
-
-#[derive(Debug, Clone)]
-struct LlvmFnMeta {
-    params_inout: Vec<bool>,
-    param_tys: Vec<TypeExpr>,
-    ret_ty: Option<TypeExpr>,
-    returns_rc: bool,
-}
+use taut_lower::layout::{
+    EnumVariantLayout as LlvmEnumVariantLayout, FieldLayout as LlvmFieldLayout,
+    FnMeta as LlvmFnMeta, LayoutTable, RecordLayout as LlvmRecordLayout,
+};
+use taut_lower::ownership::OwnershipPlan;
 
 fn ir_uses_os_syscalls(ir: &str) -> bool {
     ir.contains("call i64 @taut_sys_")

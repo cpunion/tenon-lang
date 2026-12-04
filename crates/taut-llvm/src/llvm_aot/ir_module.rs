@@ -36,170 +36,34 @@ pub fn emit_llvm_ir_units_with_build_options(
         crate::gpu_shader::inline_embedded_gpu_shaders,
     )?;
     let program = &prepared.program;
-    let layout_engine = LayoutEngine::from_program(program);
+    let layouts = LayoutTable::compute(&prepared);
+    let ownership = OwnershipPlan::from_parts(
+        non_escaping_vars.clone(),
+        stack_promotable_vars.clone(),
+        last_use_move_spans.clone(),
+        &layouts,
+    );
+    let non_escaping_vars = &ownership.non_escaping_vars;
+    let stack_promotable_vars = &ownership.stack_promotable_vars;
+    let last_use_move_spans = &ownership.last_use_move_spans;
+    let LayoutTable {
+        layout_engine,
+        alias_preds: _,
+        alias_bases,
+        record_names,
+        enum_names,
+        records,
+        field_to_idx,
+        enum_tags,
+        enum_variants,
+        extern_fns,
+    } = layouts;
     let vtable_ifaces: BTreeMap<String, String> = prepared
         .vtables
         .iter()
         .map(|v| (v.sym_name.clone(), v.interface.clone()))
         .collect();
     let dyn_interfaces = &prepared.dyn_interfaces;
-    let mut alias_preds: BTreeMap<String, Expr> = BTreeMap::new();
-    let mut alias_bases: BTreeMap<String, TypeExpr> = BTreeMap::new();
-    for item in &program.items {
-        if let Item::TypeAlias(ta) = item {
-            alias_bases.insert(ta.name.clone(), ta.base.clone());
-            if let Some(p) = &ta.predicate {
-                alias_preds.insert(ta.name.clone(), p.clone());
-            }
-        }
-    }
-
-    let record_names: BTreeSet<String> = program
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Record(r) if r.type_params.is_empty() => Some(r.name.clone()),
-            Item::Union(u) => Some(u.name.clone()),
-            _ => None,
-        })
-        .collect();
-    let enum_names: BTreeSet<String> = program
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Enum(e) => Some(e.name.clone()),
-            _ => None,
-        })
-        .collect();
-
-    let mut records: BTreeMap<String, LlvmRecordLayout> = BTreeMap::new();
-    let mut field_to_idx: BTreeMap<String, usize> = BTreeMap::new();
-    let mut enum_tags: BTreeMap<String, i64> = BTreeMap::new();
-    let mut enum_variants: BTreeMap<String, LlvmEnumVariantLayout> = BTreeMap::new();
-    let mut extern_fns: BTreeMap<String, ExternFnDecl> = BTreeMap::new();
-    enum_tags.insert("Err".into(), TAG_ERR);
-    enum_tags.insert("Ok".into(), TAG_OK);
-    enum_tags.insert("None".into(), TAG_NONE);
-    enum_tags.insert("Some".into(), TAG_SOME);
-
-    let drop_types: BTreeSet<String> = prepared
-        .drop_impls
-        .iter()
-        .map(|d| d.target_type.clone())
-        .collect();
-    let mut next_rec_tag = TAG_RECORD_BASE;
-    let mut next_enum_tag = TAG_ENUM_BASE;
-    for item in &program.items {
-        match item {
-            Item::Record(r) if r.type_params.is_empty() => {
-                let c_layout = if is_c_layout_attrs(&r.attrs) {
-                    layout_engine.struct_layout(&r.name)
-                } else {
-                    None
-                };
-                let mut fields = Vec::new();
-                let mut rc_mask = 0u64;
-                let mut rc_indices: Vec<usize> = Vec::new();
-                for (idx, f) in r.fields.iter().enumerate() {
-                    let tname = f.ty.display_name();
-                    let mut preds = Vec::new();
-                    if let Some(ap) = alias_preds.get(&tname) {
-                        preds.push(ap.clone());
-                    }
-                    if let Some(fp) = &f.predicate {
-                        preds.push(fp.clone());
-                    }
-                    let is_rc = c_layout.is_none()
-                        && is_rc_type_expr(&f.ty, &alias_bases, &record_names, &enum_names);
-                    if is_rc {
-                        rc_indices.push(idx);
-                        if idx < 64 {
-                            rc_mask |= 1u64 << idx;
-                        }
-                    }
-                    fields.push(LlvmFieldLayout {
-                        name: f.name.clone(),
-                        ty: f.ty.clone(),
-                        preds,
-                        is_rc,
-                    });
-                    field_to_idx.entry(f.name.clone()).or_insert(idx);
-                }
-                let has_overflow = rc_indices.iter().any(|&i| i >= 64);
-                let rc_mask_words = if has_overflow {
-                    let num_words = r.fields.len().div_ceil(64).max(1);
-                    let mut words = vec![0u64; num_words];
-                    for idx in rc_indices {
-                        words[idx >> 6] |= 1u64 << (idx & 63);
-                    }
-                    words
-                } else {
-                    Vec::new()
-                };
-                records.insert(
-                    r.name.clone(),
-                    LlvmRecordLayout {
-                        tag: next_rec_tag,
-                        fields,
-                        rc_mask: if has_overflow {
-                            RC_MASK_OVERFLOW as i64
-                        } else {
-                            rc_mask as i64
-                        },
-                        rc_mask_words,
-                        where_clauses: r.where_clauses.clone(),
-                        c_layout,
-                        has_drop: drop_types.contains(&r.name),
-                    },
-                );
-                next_rec_tag += 1;
-            }
-            Item::Union(u) => {
-                let c_layout = layout_engine.union_layout(&u.name);
-                let mut fields = Vec::new();
-                for (idx, f) in u.fields.iter().enumerate() {
-                    fields.push(LlvmFieldLayout {
-                        name: f.name.clone(),
-                        ty: f.ty.clone(),
-                        preds: Vec::new(),
-                        is_rc: false,
-                    });
-                    field_to_idx.entry(f.name.clone()).or_insert(idx);
-                }
-                records.insert(
-                    u.name.clone(),
-                    LlvmRecordLayout {
-                        tag: TAG_CSTRUCT,
-                        fields,
-                        rc_mask: 0,
-                        rc_mask_words: Vec::new(),
-                        where_clauses: Vec::new(),
-                        c_layout,
-                        has_drop: false,
-                    },
-                );
-            }
-            Item::ExternFn(ef) => {
-                extern_fns.insert(ef.name.clone(), ef.clone());
-            }
-            Item::Enum(e) => {
-                for v in &e.variants {
-                    let payload_tys: Vec<TypeExpr> =
-                        v.fields.iter().map(|f| f.ty.clone()).collect();
-                    let vl = LlvmEnumVariantLayout {
-                        enum_name: e.name.clone(),
-                        payload_tys,
-                    };
-                    enum_tags.insert(v.name.clone(), next_enum_tag);
-                    enum_tags.insert(format!("{}.{}", e.name, v.name), next_enum_tag);
-                    enum_variants.insert(v.name.clone(), vl.clone());
-                    enum_variants.insert(format!("{}.{}", e.name, v.name), vl);
-                    next_enum_tag += 1;
-                }
-            }
-            _ => {}
-        }
-    }
 
     let sync_fns: Vec<&FnDecl> = program
         .items

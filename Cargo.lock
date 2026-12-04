@@ -1483,6 +1483,7 @@ dependencies = [
 name = "taut-lower"
 version = "0.3.0"
 dependencies = [
+ "taut-mir",
  "taut-syntax",
  "taut-verify",
 ]

@@ -449,12 +449,7 @@ pub(super) fn pod_record_layout_of_ty(
     match resolve_alias_ty(ty, alias_bases) {
         TypeExpr::Named { name, args, .. } if args.is_empty() => {
             let lay = records.get(&name)?;
-            if lay.c_layout.is_none()
-                && !lay.has_drop
-                && lay.rc_mask == 0
-                && !lay.fields.is_empty()
-                && lay.fields.len() <= 8
-            {
+            if lay.is_small_pod() {
                 Some(lay.clone())
             } else {
                 None
