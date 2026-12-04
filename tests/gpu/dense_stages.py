@@ -43,7 +43,7 @@ def attention(rope):
             weights = [math.exp(score - max(scores)) for score in scores]
             for j in range(width):
                 expected.append(sum(w * v[i+j] for w, i in zip(weights, offsets)) / sum(weights))
-    body = 'let rq = tg_rope(q); let rk = tg_rope(k); tg_gqa_attention(rq,rk,v)' if rope else 'tg_gqa_attention(q,k,v)'
+    body = 'let rq = tensor.tg_rope(q); let rk = tensor.tg_rope(k); tensor.tg_gqa_attention(rq,rk,v)' if rope else 'tensor.tg_gqa_attention(q,k,v)'
     return dict(kind='attention', shape=[s, dq], params=[('q', s, dq, q), ('k', s, dk, k), ('v', s, dk, v)],
                 body=body, expected=expected, entry='stage0_gqa_flash_decode', groups=dq//width, shared=0)
 
@@ -62,14 +62,14 @@ def gated():
             expected.append(g / (1 + math.exp(-g)) * u)
     # Define up before gate to exercise the non-commutative fusion.
     return dict(kind='gated', shape=[s, f], params=[('x',s,d,x), ('nw',1,d,nw), ('gate',d,f,gate), ('up',d,f,up)],
-                body='let h = tg_rmsnorm(x,nw); let u = tg_matmul(h,up); let g = tg_matmul(h,gate); tg_swiglu(g,u)',
+                body='let h = tensor.tg_rmsnorm(x,nw); let u = tensor.tg_matmul(h,up); let g = tensor.tg_matmul(h,gate); tensor.tg_swiglu(g,u)',
                 expected=expected, entry='stage0_fused_norm_swiglu', groups=f, shared=d*4)
 
 
 def standalone():
     rows, cols = 3, 7
     data = values(rows*cols, 7)
-    return dict(kind='rope', shape=[rows,cols], params=[('x',rows,cols,data)], body='tg_rope(x)',
+    return dict(kind='rope', shape=[rows,cols], params=[('x',rows,cols,data)], body='tensor.tg_rope(x)',
                 expected=rotary(data,rows,cols,cols), entry='stage0_rope', groups=1, shared=0)
 
 
@@ -109,7 +109,7 @@ def execute(directory, args):
             raise AssertionError(f"Float64 graph export failed to diagnose precision: {opt}")
     cases = []
     for name, c in [('rotated', attention(True)), ('plain', attention(False)), ('gated', gated()), ('rotary', standalone())]:
-        params = ', '.join(f'{p} Matrix[{r},{cols}]' for p, r, cols, _ in c['params'])
+        params = ', '.join(f'{p} tensor.Matrix[{r},{cols}]' for p, r, cols, _ in c['params'])
         rows, cols = c['shape']
         src = directory / (name + '.taut')
         src.write_text(f'import std.gpu.tensor\n@gpu_graph\npub fn {name}({params}) tensor.Matrix[{rows},{cols}] {{ {c["body"]} }}\npub fn main() Int {{ 0 }}\n')

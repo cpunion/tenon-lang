@@ -6,6 +6,11 @@ import std.core.types
 import std.text.text
 import vlm_io
 
+pure fn vi_approx_eq(a Float, b Float, eps Float) Bool {
+    let d = a - b
+    d >= -eps && d <= eps
+}
+
 pure fn vi_push_str(inout b Bytes, s Text) {
     var i = 0
     while i < len(s) {
@@ -54,10 +59,10 @@ test fn test_ppm_p6_decode_and_siglip_norm() {
     // SigLIP normalization: 0 -> -1.0, 255 -> +1.0, 128 -> +0.0039215688
     let chw = vlm_io.normalize_siglip_chw(img)
     assert(len(chw) == 12)
-    assert(approx_eq(chw[0] as Float, -1.0, 1.0e-5))           // R(0,0) = 0
-    assert(approx_eq(chw[1] as Float, 1.0, 1.0e-5))            // R(0,1) = 255
-    assert(approx_eq(chw[4] as Float, 0.0039215688, 1.0e-5))   // G(0,0) = 128
-    assert(approx_eq(chw[8] as Float, 1.0, 1.0e-5))            // B(0,0) = 255
+    assert(vi_approx_eq(chw[0] as Float, -1.0, 1.0e-5))           // R(0,0) = 0
+    assert(vi_approx_eq(chw[1] as Float, 1.0, 1.0e-5))            // R(0,1) = 255
+    assert(vi_approx_eq(chw[4] as Float, 0.0039215688, 1.0e-5))   // G(0,0) = 128
+    assert(vi_approx_eq(chw[8] as Float, 1.0, 1.0e-5))            // B(0,0) = 255
 }
 
 test fn test_bmp_24bit_bottom_up_decode_and_resize() {
