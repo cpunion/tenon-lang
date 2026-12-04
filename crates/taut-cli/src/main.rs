@@ -7,9 +7,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use taut_codegen::JitProgram;
+use taut_evolve::{append_evolution_lock, check_evolution, emit_expand_contract_sql};
 use taut_syntax::{Item, discover_test_packages, load_program_for_test, load_program_with_imports};
 use taut_verify::{
-    ProofTier, check_evolution, check_program, check_program_cached_on_disk,
+    ProofTier, check_program, check_program_cached_on_disk,
     check_program_protocols, check_program_protocols_cached_on_disk, export_program_tla_specs,
     export_tla_specs, run_all_protocol_checks,
 };
@@ -908,7 +909,7 @@ fn cmd_evolve(args: &[String]) -> ExitCode {
 
     let rep = check_evolution(&v1, &v2);
     if let Some(lp) = &lock_path {
-        match taut_verify::append_evolution_lock(lp, &rep, v1_path, v2_path) {
+        match append_evolution_lock(lp, &rep, v1_path, v2_path) {
             Ok(ent) => println!(
                 "Appended evolution receipt #{} ({}…) -> `{}`",
                 ent.seq,
@@ -919,7 +920,7 @@ fn cmd_evolve(args: &[String]) -> ExitCode {
         }
     }
     if let Some(mp) = &migration_path {
-        let sql = taut_verify::emit_expand_contract_sql(&v1, &v2, &rep);
+        let sql = emit_expand_contract_sql(&v1, &v2, &rep);
         if let Some(parent) = mp.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);

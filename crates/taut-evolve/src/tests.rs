@@ -4907,8 +4907,8 @@ pub pure fn reup(cur Box@v1) Box@v2 {
 
     #[test]
     fn round8_1_optional_archive_checks_reachable_some_and_catches_missing_order_guard() {
-        let v1_src = include_str!("../../../../examples/evolution/order_v1.taut");
-        let v2_src = include_str!("../../../../examples/evolution/order_v2.taut");
+        let v1_src = include_str!("../../../examples/evolution/order_v1.taut");
+        let v2_src = include_str!("../../../examples/evolution/order_v2.taut");
         let v1 = parse(v1_src).unwrap();
         let v2_guarded = parse(v2_src).unwrap();
 

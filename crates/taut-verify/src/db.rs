@@ -754,21 +754,21 @@ pub(crate) fn store_fn_delta_cached(key: &str, delta: &ItemCheckDelta) {
         let cache_dir = fn_cache_dir();
         let dir_name = format!("fn_{}", FN_VERIFY_CACHE_VERSION);
         let shard_dir = cache_dir.join(&dir_name);
-        if std::fs::create_dir_all(&shard_dir).is_err() {
-            return;
-        }
         if let Ok(json) = serde_json::to_string(delta) {
             let target = shard_dir.join(format!("{}.json", key));
+            let write_id = FN_DISK_WRITES.fetch_add(1, Ordering::Relaxed);
             let tmp = shard_dir.join(format!(
                 "{}.{}.{}.tmp",
                 key,
                 std::process::id(),
-                FN_DISK_WRITES.fetch_add(1, Ordering::Relaxed)
+                write_id
             ));
-            if std::fs::write(&tmp, json).is_ok() {
+            let wrote = std::fs::write(&tmp, &json).is_ok()
+                || (std::fs::create_dir_all(&shard_dir).is_ok()
+                    && std::fs::write(&tmp, &json).is_ok());
+            if wrote {
                 let _ = std::fs::rename(&tmp, &target);
-                let n = FN_DISK_WRITES.load(Ordering::Relaxed);
-                if n <= 1 || n % 64 == 0 {
+                if write_id == 0 || (write_id + 1) % 512 == 0 {
                     prune_stale_cache_versions(&cache_dir, "fn_v", &dir_name);
                     trim_shard_dir(&shard_dir, MAX_FN_SHARDED_CACHE_ENTRIES);
                 }

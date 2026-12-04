@@ -7,8 +7,8 @@ pub use lens_laws::{EvolutionLockEntry, append_evolution_lock, emit_expand_contr
 use lens_laws::*;
 use sym_eval::*;
 
-use crate::Diagnostic;
-use crate::smt::{SmtOutcome, SmtQuery, SmtSort, encode_smt_tdiv};
+use taut_verify::Diagnostic;
+use taut_verify::smt::{SmtOutcome, SmtQuery, SmtSort, encode_smt_tdiv};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,7 +137,7 @@ pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
             .items
             .retain(|it| !matches!(it, Item::Fn(f) if migration_fn_names.contains(&f.name)));
     }
-    let mut oracle = crate::checker::FrontendTypeOracle::new(&v2_non_mig);
+    let mut oracle = taut_verify::checker::FrontendTypeOracle::new(&v2_non_mig);
     frontend_diags.extend(oracle.audit_static_diagnostics(&v2_non_mig));
     for ev in v2_evolutions.values() {
         frontend_diags.extend(audit_evolution_block_frontend(v1, &v2_non_mig, ev));
@@ -275,7 +275,7 @@ fn audit_evolution_block_frontend(
     v1: &Program,
     v2: &Program,
     ev: &EvolutionDecl,
-) -> Vec<crate::Diagnostic> {
+) -> Vec<taut_verify::Diagnostic> {
     let v1_records = collect_all_records(v1);
     let v2_records = collect_all_records(v2);
     let v1_enums = collect_enums(v1);
@@ -768,7 +768,7 @@ fn audit_evolution_block_frontend(
     }
     let mut synth = v2.clone();
     synth.items = items;
-    let mut oracle = crate::checker::FrontendTypeOracle::new(&synth);
+    let mut oracle = taut_verify::checker::FrontendTypeOracle::new(&synth);
     // Only report diagnostics originating inside the synthesized lens functions (`up`/`down`/`reup`),
     // since top-level V2 items were already audited directly on `v2`.
     let lens_spans: Vec<Span> = [&ev.up, &ev.down, &ev.reup]
@@ -810,7 +810,7 @@ pub fn verify_pure_migration_fns(
     retain_fields: &[String],
     allow_loss_fields: &[String],
 ) -> Result<LensVerification, String> {
-    let mut oracle = crate::checker::FrontendTypeOracle::new(program);
+    let mut oracle = taut_verify::checker::FrontendTypeOracle::new(program);
     let frontend_diags = oracle.audit_static_diagnostics(program);
     if !frontend_diags.is_empty() {
         let msgs: Vec<String> = frontend_diags

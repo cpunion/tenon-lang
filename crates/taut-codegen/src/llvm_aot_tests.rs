@@ -3784,13 +3784,13 @@ pub pure fn down(n Box@v2) Box@v1 {{
             .unwrap()
         };
 
-        let rep_ok = taut_verify::check_evolution(&v1, &make_v2(expected));
+        let rep_ok = taut_evolve::check_evolution(&v1, &make_v2(expected));
         assert!(
             rep_ok.safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}: {:?}",
             rep_ok
         );
-        let rep_bad = taut_verify::check_evolution(&v1, &make_v2(wrong));
+        let rep_bad = taut_evolve::check_evolution(&v1, &make_v2(wrong));
         assert!(
             !rep_bad.safe_to_release,
             "verifier must reject opposite result `{wrong}` for {label}: {:?}",
@@ -3920,11 +3920,11 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
             .unwrap()
         };
         assert!(
-            taut_verify::check_evolution(&v1, &make_v2(expected)).safe_to_release,
+            taut_evolve::check_evolution(&v1, &make_v2(expected)).safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}"
         );
         assert!(
-            !taut_verify::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
             "verifier must reject opposite result `{wrong}` for {label}"
         );
     }
@@ -3968,7 +3968,7 @@ pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
     )
     .unwrap();
     assert!(
-        !taut_verify::check_evolution(&v1, &mixed_v2).safe_to_release,
+        !taut_evolve::check_evolution(&v1, &mixed_v2).safe_to_release,
         "evolution verifier must also reject Int64 + Int8 matching E0205"
     );
 }
@@ -4106,11 +4106,11 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
             .unwrap()
         };
         assert!(
-            taut_verify::check_evolution(&v1, &make_v2(expected)).safe_to_release,
+            taut_evolve::check_evolution(&v1, &make_v2(expected)).safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}"
         );
         assert!(
-            !taut_verify::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
             "verifier must reject opposite result `{wrong}` for {label}"
         );
     }
@@ -4160,7 +4160,7 @@ pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
     )
     .unwrap();
     assert!(
-        !taut_verify::check_evolution(&v1, &bad_eq_v2).safe_to_release,
+        !taut_evolve::check_evolution(&v1, &bad_eq_v2).safe_to_release,
         "evolution verifier must reject Int64 arg passed to Int64.eq(self, other Int8)"
     );
 }
@@ -4341,11 +4341,11 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
             .unwrap()
         };
         assert!(
-            taut_verify::check_evolution(&v1, &make_v2(expected)).safe_to_release,
+            taut_evolve::check_evolution(&v1, &make_v2(expected)).safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}"
         );
         assert!(
-            !taut_verify::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
             "verifier must reject opposite result `{wrong}` for {label}"
         );
     }
@@ -4388,7 +4388,7 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
         ))
         .unwrap();
         assert!(
-            !taut_verify::check_evolution(&v1, &v2).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &v2).safe_to_release,
             "evolution verifier must also reject {label} matching E0205"
         );
     }
@@ -4604,11 +4604,11 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
             .unwrap()
         };
         assert!(
-            taut_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            taut_evolve::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}"
         );
         assert!(
-            !taut_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
             "verifier must reject opposite result `{wrong}` for {label}"
         );
     }
@@ -4684,7 +4684,7 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
         ))
         .unwrap();
         assert!(
-            !taut_verify::check_evolution(&v1, &v2).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &v2).safe_to_release,
             "evolution verifier must also reject {label} matching E0205"
         );
     }
@@ -4862,11 +4862,11 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
             .unwrap()
         };
         assert!(
-            taut_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            taut_evolve::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}"
         );
         assert!(
-            !taut_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
             "verifier must reject wrong result `{wrong}` for {label}"
         );
     }
@@ -4939,7 +4939,7 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
         ))
         .unwrap();
         assert!(
-            !taut_verify::check_evolution(&v1, &v2).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &v2).safe_to_release,
             "evolution verifier must also reject {label} matching E0205"
         );
     }
@@ -5144,11 +5144,11 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
             .unwrap()
         };
         assert!(
-            taut_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            taut_evolve::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}"
         );
         assert!(
-            !taut_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
             "verifier must reject wrong result `{wrong}` for {label}"
         );
     }
@@ -5204,7 +5204,7 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
         ))
         .unwrap();
         assert!(
-            !taut_verify::check_evolution(&v1, &v2).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &v2).safe_to_release,
             "evolution verifier must also reject {label} matching E0202"
         );
     }
@@ -5459,11 +5459,11 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
             .unwrap()
         };
         assert!(
-            taut_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            taut_evolve::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}"
         );
         assert!(
-            !taut_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
             "verifier must reject wrong result `{wrong}` for {label}"
         );
     }
@@ -5512,7 +5512,7 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
         ))
         .unwrap();
         assert!(
-            !taut_verify::check_evolution(&v1, &v2).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &v2).safe_to_release,
             "evolution verifier must also reject {label} matching {expected_code}"
         );
     }
@@ -5638,11 +5638,11 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
             .unwrap()
         };
         assert!(
-            taut_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            taut_evolve::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}"
         );
         assert!(
-            !taut_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
             "verifier must reject wrong result `{wrong}` for {label}"
         );
     }
@@ -5685,7 +5685,7 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
         ))
         .unwrap();
         assert!(
-            !taut_verify::check_evolution(&v1, &v2).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &v2).safe_to_release,
             "evolution verifier must also reject {label} matching {expected_code}"
         );
     }
@@ -5887,11 +5887,11 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
             .unwrap()
         };
         assert!(
-            taut_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            taut_evolve::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
             "verifier must prove true runtime result `{expected}` for {label}"
         );
         assert!(
-            !taut_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
             "verifier must reject wrong result `{wrong}` for {label}"
         );
     }
@@ -5937,7 +5937,7 @@ pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
         ))
         .unwrap();
         assert!(
-            !taut_verify::check_evolution(&v1, &v2).safe_to_release,
+            !taut_evolve::check_evolution(&v1, &v2).safe_to_release,
             "evolution verifier must also reject {label} matching {expected_code}"
         );
     }

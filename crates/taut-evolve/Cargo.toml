@@ -1,0 +1,12 @@
+[package]
+name = "taut-evolve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+taut-syntax.workspace = true
+taut-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

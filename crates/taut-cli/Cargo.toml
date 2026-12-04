@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 taut-syntax = { workspace = true }
 taut-verify = { workspace = true }
+taut-evolve = { workspace = true }
 taut-mir = { workspace = true }
 taut-codegen = { workspace = true }
 serde_json = { workspace = true }

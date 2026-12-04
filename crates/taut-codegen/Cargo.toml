@@ -11,6 +11,7 @@ sha2.workspace = true
 taut-syntax.workspace = true
 taut-rt.workspace = true
 taut-verify.workspace = true
+taut-gpu.workspace = true
 taut-mir.workspace = true
 cranelift-codegen.workspace = true
 cranelift-frontend.workspace = true
@@ -19,4 +20,4 @@ cranelift-module.workspace = true
 cranelift-native.workspace = true
 
 [dev-dependencies]
-naga = { version = "25.0.1", features = ["wgsl-in"] }
+taut-evolve.workspace = true

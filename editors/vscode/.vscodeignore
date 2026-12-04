@@ -1,0 +1,5 @@
+.taut-cache/**
+test/**
+*.vsix
+*.log
+.DS_Store
