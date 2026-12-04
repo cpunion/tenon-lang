@@ -946,4 +946,48 @@ git = "https://oauth2:glpat-secret999@gitlab.example.com/team/priv.git"
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn balanced_concat_avoids_debug_stack_overflow() {
+        fn expr_depth(e: &Expr) -> usize {
+            match &e.kind {
+                ExprKind::Binary { left, right, .. } => 1 + expr_depth(left).max(expr_depth(right)),
+                _ => 1,
+            }
+        }
+
+        // 2,000 chained `++` terms would overflow debug Drop stack if left-leaning;
+        // balanced folding bounds AST depth to O(log N).
+        let mut src = String::from("pub pure fn big() Text {\n    \"s0\"");
+        for i in 1..2000 {
+            src.push_str(&format!(" ++ \"s{i}\""));
+        }
+        src.push_str("\n}\n");
+        let prog = parse(&src).expect("2000-term concat chain should parse");
+        if let Item::Fn(f) = &prog.items[0] {
+            let tail = f.body.tail.as_ref().expect("tail expr");
+            let depth = expr_depth(tail);
+            assert!(
+                depth <= 16,
+                "expected O(log N) balanced concat depth <= 16, got {depth}"
+            );
+        } else {
+            panic!("expected fn item");
+        }
+        drop(prog);
+
+        // Also parse & drop the real 515-term std/nn/gpu/transformer_tpu.taut in debug mode!
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let tpu_path = repo_root.join("std/nn/gpu/transformer_tpu.taut");
+        if tpu_path.exists() {
+            let tpu_src = std::fs::read_to_string(&tpu_path).unwrap();
+            let tpu_prog = parse(&tpu_src).expect("transformer_tpu.taut should parse cleanly");
+            assert!(!tpu_prog.items.is_empty());
+            drop(tpu_prog);
+        }
+    }
 }

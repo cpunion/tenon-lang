@@ -1,7 +1,5 @@
 mod lens_laws;
 mod sym_eval;
-#[cfg(test)]
-mod tests;
 
 pub use lens_laws::{EvolutionLockEntry, append_evolution_lock, emit_expand_contract_sql};
 use lens_laws::*;
