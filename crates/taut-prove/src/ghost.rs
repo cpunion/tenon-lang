@@ -12,7 +12,7 @@
 //!   specification-only ghost-observing functions: they execute inside shared-MIR model checking
 //!   with ghost fields intact, cannot influence production code, and are erased from Cranelift/LLVM.
 
-use crate::checker::Diagnostic;
+use crate::diag::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet};
 use taut_syntax::*;
 

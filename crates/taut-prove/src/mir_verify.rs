@@ -1031,8 +1031,8 @@ pub struct HybridVerifySummary {
 /// - Any function refuted by MIR immediately fails closed with an `M0401` diagnostic
 ///   carrying the concrete confirmed counterexample.
 /// - Unsupported functions cleanly fall back to the full AST verifier.
-pub fn verify_program_hybrid(program: &Program) -> (crate::checker::CheckReport, HybridVerifySummary) {
-    let mut report = crate::checker::check_program(program);
+pub fn run_mir_hybrid_pass(program: &Program) -> (Vec<crate::diag::Diagnostic>, HybridVerifySummary) {
+    let mut diagnostics: Vec<crate::diag::Diagnostic> = Vec::new();
     let mir_rep = verify_program_via_mir(program);
     let mir_prog = lower_program_to_mir(program);
     let mut decl_map: BTreeMap<String, &FnDecl> = BTreeMap::new();
@@ -1122,8 +1122,7 @@ pub fn verify_program_hybrid(program: &Program) -> (crate::checker::CheckReport,
             }
             MirVerifyOutcome::Refuted { clause, counterexample } => {
                 summary.mir_refuted += 1;
-                report.ok = false;
-                report.diagnostics.push(crate::checker::Diagnostic {
+                diagnostics.push(crate::diag::Diagnostic {
                     code: "M0401".into(),
                     message: format!(
                         "MIR verifier refuted `{}`: {}",
@@ -1143,8 +1142,7 @@ pub fn verify_program_hybrid(program: &Program) -> (crate::checker::CheckReport,
             }
             MirVerifyOutcome::IrInvalid(errs) => {
                 summary.mir_unknown += 1;
-                report.ok = false;
-                report.diagnostics.push(crate::checker::Diagnostic {
+                diagnostics.push(crate::diag::Diagnostic {
                     code: "M0403".into(),
                     message: format!("MIR IR invalid for `{}`: {}", r.fn_name, errs.join("; ")),
                     span: fn_spans.get(&r.fn_name).copied().unwrap_or_default(),
@@ -1157,7 +1155,7 @@ pub fn verify_program_hybrid(program: &Program) -> (crate::checker::CheckReport,
             }
         }
     }
-    (report, summary)
+    (diagnostics, summary)
 }
 
 fn mir_ty_to_scalar_spec(ty: MirType) -> Result<ScalarSpec, String> {
@@ -5645,7 +5643,7 @@ mod hybrid_tests {
     use taut_syntax::parse;
 
     #[test]
-    fn hybrid_mir_verifier_proves_valid_and_refutes_buggy_contracts() {
+    fn mir_hybrid_pass_proves_valid_and_refutes_buggy_contracts() {
         let ok_prog = parse(
             r#"
 pub pure fn clamp01(x Int) Int
@@ -5656,8 +5654,8 @@ pub pure fn clamp01(x Int) Int
 "#,
         )
         .unwrap();
-        let (rep, summary) = verify_program_hybrid(&ok_prog);
-        assert!(rep.ok, "expected valid program to pass hybrid verification: {:?}", rep.diagnostics);
+        let (diags, summary) = run_mir_hybrid_pass(&ok_prog);
+        assert!(diags.is_empty(), "expected valid program to pass MIR hybrid pass: {:?}", diags);
         assert_eq!(summary.mir_proved, 1);
         assert_eq!(summary.mir_refuted, 0);
 
@@ -5671,9 +5669,9 @@ pub pure fn buggy_abs(x Int) Int
 "#,
         )
         .unwrap();
-        let (bad_rep, bad_sum) = verify_program_hybrid(&bad_prog);
-        assert!(!bad_rep.ok, "buggy_abs (INT64_MIN overflow) must be refuted fail-closed");
+        let (bad_diags, bad_sum) = run_mir_hybrid_pass(&bad_prog);
+        assert!(!bad_diags.is_empty(), "buggy_abs (INT64_MIN overflow) must be refuted fail-closed");
         assert_eq!(bad_sum.mir_refuted, 1);
-        assert!(bad_rep.diagnostics.iter().any(|d| d.code == "M0401"));
+        assert!(bad_diags.iter().any(|d| d.code == "M0401"));
     }
 }

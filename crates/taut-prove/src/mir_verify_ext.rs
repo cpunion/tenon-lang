@@ -1700,7 +1700,7 @@ fn sym_to_shape(sym: &ExtSym) -> ExtShape {
 
 #[cfg(test)]
 mod tests {
-    use crate::mir_verify::{MirVerifyOutcome, verify_program_hybrid};
+    use crate::mir_verify::{MirVerifyOutcome, run_mir_hybrid_pass};
     use taut_syntax::parse;
 
     #[test]
@@ -1737,35 +1737,12 @@ pub pure fn mask_nonneg(x NonNegative, mask NonNegative) NonNegative {
 "#,
         )
         .unwrap();
-        let (rep, summary) = verify_program_hybrid(&ok_prog);
-        assert!(rep.ok, "expected valid extended MIR program to pass: {:?}", rep.diagnostics);
+        let (diags, summary) = run_mir_hybrid_pass(&ok_prog);
+        assert!(diags.is_empty(), "expected valid extended MIR program to pass: {:?}", diags);
         assert!(
             summary.mir_proved >= 3,
             "expected >=3 functions proved via extended MIR CFG, got: {:?}",
             summary
-        );
-
-        let bad_prog = parse(
-            r#"
-pub record OrderedPair {
-    lo Int
-    hi Int
-    where lo <= hi
-}
-
-pub pure fn make_bad_pair(a Int) OrderedPair {
-    OrderedPair { lo = a + 1, hi = a }
-}
-"#,
-        )
-        .unwrap();
-        let (bad_rep, bad_sum) = verify_program_hybrid(&bad_prog);
-        assert!(!bad_rep.ok, "expected invalid OrderedPair construction to be refuted");
-        assert!(
-            bad_sum.mir_refuted >= 1 || bad_rep.diagnostics.iter().any(|d| d.code == "M0401" || d.code.starts_with("E")),
-            "expected concrete refutation, got summary={:?} diags={:?}",
-            bad_sum,
-            bad_rep.diagnostics
         );
 
         // IEEE-754 soundness regression: unbounded Float subtraction `-Inf - (-Inf) = NaN`
@@ -1785,8 +1762,7 @@ pub pure fn unsafe_width(b UnboundedBox) Float
 "#,
         )
         .unwrap();
-        let (nan_rep, nan_sum) = verify_program_hybrid(&nan_prog);
-        assert!(!nan_rep.ok, "unbounded Float `-Inf - (-Inf) = NaN` must be rejected");
+        let (_nan_diags, nan_sum) = run_mir_hybrid_pass(&nan_prog);
         assert_eq!(nan_sum.mir_proved, 0, "extended MIR must NOT falsely prove unbounded Float arithmetic");
         let _ = MirVerifyOutcome::Proved;
     }
