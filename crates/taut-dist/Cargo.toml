@@ -11,7 +11,7 @@ path = "src/bin/taut-dist.rs"
 [dependencies]
 taut-syntax.workspace = true
 taut-verify.workspace = true
-taut-codegen.workspace = true
+taut-wasm-client.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
