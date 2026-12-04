@@ -19,8 +19,8 @@ pub use checker::{
 };
 pub use checker_builtins::{BuiltinTier, builtin_tier, core_builtin_names};
 pub use db::{
-    IncrementalDb, QueryStats, check_program_cached_on_disk, program_full_hash,
-    program_signature_hash,
+    IncrementalDb, QueryStats, check_program_cached_on_disk,
+    check_program_protocols_cached_on_disk, program_full_hash, program_signature_hash,
 };
 pub use evolve::{
     CompatVerdict, EvolutionLockEntry, EvolutionReport, LensVerification, append_evolution_lock,

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use taut_syntax::*;
 
 /// Closed integer interval [min, max] in mathematical integers (i128 to avoid overflow during analysis).
@@ -426,12 +427,12 @@ pub struct L0Env {
     pub elem_ints: BTreeMap<String, AbsInt>,
     /// Flow-sensitively assumed pure predicate calls (e.g. `is_safe_rel_path(p)`).
     pub proved_calls: BTreeSet<String>,
-    /// Pure function declarations available for bounded CTFE and ensures summaries.
-    pub pure_fns: BTreeMap<String, FnDecl>,
-    /// Overloaded pure function declarations (`name -> [overloads]`) for L0 CTFE & summaries.
-    pub pure_fn_overloads: BTreeMap<String, Vec<FnDecl>>,
-    /// Refined type alias predicates available for callee return-type summaries.
-    pub type_aliases: BTreeMap<String, TypeAliasDecl>,
+    /// Pure function declarations available for bounded CTFE and ensures summaries (shared O(1) clone).
+    pub pure_fns: Arc<BTreeMap<String, FnDecl>>,
+    /// Overloaded pure function declarations (`name -> [overloads]`) for L0 CTFE & summaries (shared O(1) clone).
+    pub pure_fn_overloads: Arc<BTreeMap<String, Vec<FnDecl>>>,
+    /// Refined type alias predicates available for callee return-type summaries (shared O(1) clone).
+    pub type_aliases: Arc<BTreeMap<String, TypeAliasDecl>>,
     /// Higher-order function parameter/local return types (`f -> RetTy`) for L0 refinement summaries.
     pub fn_var_ret_tys: BTreeMap<String, TypeExpr>,
 }

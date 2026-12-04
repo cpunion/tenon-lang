@@ -9,6 +9,7 @@ use crate::smt::{SmtOutcome, SmtQuery};
 use crate::sync_solver::{DistributedAppManifest, solve_distributed_manifest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use taut_syntax::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -845,7 +846,7 @@ struct VariantInfo {
 }
 
 struct CheckerCtx {
-    type_aliases: BTreeMap<String, TypeAliasDecl>,
+    type_aliases: Arc<BTreeMap<String, TypeAliasDecl>>,
     records: BTreeMap<String, RecordDecl>,
     enums: BTreeMap<String, EnumDecl>,
     enum_variants: BTreeMap<String, VariantInfo>,
@@ -860,10 +861,12 @@ struct CheckerCtx {
     impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>>,
     /// Associated type bindings: `(TypeName, assoc_name) -> (impl_type_params, raw_assoc_ty)`
     type_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)>,
-    pure_fns: BTreeMap<String, FnDecl>,
-    pure_fn_overloads: BTreeMap<String, Vec<FnDecl>>,
-    smt_pure_fns: BTreeMap<String, FnDecl>,
-    smt_pure_overloads: BTreeMap<String, Vec<String>>,
+    pure_fns: Arc<BTreeMap<String, FnDecl>>,
+    pure_fn_overloads: Arc<BTreeMap<String, Vec<FnDecl>>>,
+    smt_pure_fns: Arc<BTreeMap<String, FnDecl>>,
+    smt_pure_overloads: Arc<BTreeMap<String, Vec<String>>>,
+    smt_float_fns: Arc<BTreeMap<String, crate::smt::SmtSort>>,
+    smt_fn_param_sorts: Arc<BTreeMap<String, Vec<crate::smt::SmtSort>>>,
     no_heap_fns: BTreeSet<String>,
     fip_fns: BTreeSet<String>,
     fip_verified_fns: BTreeSet<String>,
@@ -1361,6 +1364,7 @@ impl CheckerCtx {
         // Single-definition pure functions keep their raw name; overloaded pure functions are registered under
         // their deterministic mangled overload name (`abs__ov__Int`, `abs__ov__Float`) in `smt_pure_fns` and
         // indexed via `smt_pure_overloads` so Z3 gets distinct `define-fun` symbols with zero sort collisions!
+        let type_aliases_arc = Arc::new(type_aliases);
         let resolve_scalar_smt_ty = |ty: &TypeExpr| -> Option<TypeExpr> {
             let mut cur = ty;
             for _ in 0..8 {
@@ -1373,7 +1377,7 @@ impl CheckerCtx {
                     {
                         return Some(cur.clone());
                     }
-                    if let Some(alias) = type_aliases.get(name) {
+                    if let Some(alias) = type_aliases_arc.get(name) {
                         cur = &alias.base;
                         continue;
                     }
@@ -1396,7 +1400,7 @@ impl CheckerCtx {
             let is_overloaded = fn_overloads.get(orig_name).is_some_and(|v| v.len() > 1);
             for f in cands {
                 let smt_key = if is_overloaded {
-                    let sig = overload_sig_key(&f.params, &f.type_params, &type_aliases);
+                    let sig = overload_sig_key(&f.params, &f.type_params, &type_aliases_arc);
                     mangled_overload_name(orig_name, &sig)
                 } else {
                     orig_name.clone()
@@ -1407,6 +1411,8 @@ impl CheckerCtx {
 
         let mut smt_pure_fns: BTreeMap<String, FnDecl> = BTreeMap::new();
         let mut smt_pure_overloads: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut known_float_fns: BTreeMap<String, crate::smt::SmtSort> = BTreeMap::new();
+        let mut known_fn_param_sorts: BTreeMap<String, Vec<crate::smt::SmtSort>> = BTreeMap::new();
         loop {
             let mut added = false;
             for (smt_key, orig_name, f) in &pure_smt_candidates {
@@ -1438,76 +1444,79 @@ impl CheckerCtx {
                 let param_bound: BTreeSet<String> =
                     f_inlined.params.iter().map(|p| p.name.clone()).collect();
                 inline_int_consts_in_block(&mut f_inlined.body, &consts, &param_bound);
-                // Rewrite any calls inside `f_inlined.body` to already-registered overloaded SMT pure fns!
-                if !smt_pure_overloads.is_empty() {
+                let mut callees = crate::smt::pure_fn_callees(&f_inlined);
+                // Rewrite calls ONLY if this function actually calls an overloaded SMT pure fn!
+                if !smt_pure_overloads.is_empty()
+                    && callees.iter().any(|c| smt_pure_overloads.contains_key(c))
+                {
                     let mut tmp_q = crate::smt::SmtQuery::new(smt_pure_fns.clone())
-                        .with_type_aliases(type_aliases.clone())
+                        .with_type_aliases(Arc::clone(&type_aliases_arc))
                         .with_pure_fn_overloads(smt_pure_overloads.clone());
                     for p in &f_inlined.params {
-                        if let Ok(s) = crate::smt::type_to_smt_sort_enum_with_aliases(&p.ty, &type_aliases) {
+                        if let Ok(s) =
+                            crate::smt::type_to_smt_sort_enum_with_aliases(&p.ty, &type_aliases_arc)
+                        {
                             tmp_q.vars.insert(p.name.clone(), s);
                         }
                     }
-                    f_inlined.body = tmp_q.canonicalize_block_calls_with_subst(&f_inlined.body, &BTreeMap::new());
+                    f_inlined.body =
+                        tmp_q.canonicalize_block_calls_with_subst(&f_inlined.body, &BTreeMap::new());
+                    callees = crate::smt::pure_fn_callees(&f_inlined);
                 }
                 let mut bound: BTreeSet<String> = param_bound;
                 let mut free = BTreeSet::new();
                 collect_captured_idents_block(&f_inlined.body, &mut bound, &mut free);
                 // Ignore pure fn calls when checking unbound identifiers
-                let callees = crate::smt::pure_fn_callees(&f_inlined);
                 for c in &callees {
                     free.remove(c);
                 }
-                let mut float_fns: BTreeMap<String, crate::smt::SmtSort> = smt_pure_fns
-                    .iter()
-                    .filter_map(|(fn_name, fd)| {
-                        let fs = fd
-                            .ret_ty
-                            .as_ref()
-                            .and_then(|rt| {
-                                crate::smt::type_to_smt_sort_enum_with_aliases(rt, &type_aliases).ok()
-                            })
-                            .filter(|s| s.is_float_like())?;
-                        Some((fn_name.clone(), fs))
-                    })
-                    .collect();
-                if let Some(rt) = &f_inlined.ret_ty {
-                    if let Ok(fs) = crate::smt::type_to_smt_sort_enum_with_aliases(rt, &type_aliases) {
-                        if fs.is_float_like() {
-                            float_fns.insert(smt_key.clone(), fs);
-                        }
-                    }
-                }
-                let mut fn_param_sorts =
-                    crate::smt::fn_param_sorts_from_map_with_aliases(&smt_pure_fns, &type_aliases);
-                if let Some(ps) =
-                    crate::smt::fn_param_sorts_for_decl_with_aliases(&f_inlined, &type_aliases)
-                {
-                    fn_param_sorts.insert(smt_key.clone(), ps);
-                }
-                if !free.is_empty()
-                    || !crate::smt::can_encode_pure_fn_with_aliases(
-                        &f_inlined,
-                        &float_fns,
-                        &fn_param_sorts,
-                        &type_aliases,
-                    )
-                {
+                if !free.is_empty() {
                     continue;
                 }
-                if callees
+                if !callees
                     .iter()
                     .all(|c| c == smt_key || smt_pure_fns.contains_key(c))
                 {
-                    smt_pure_fns.insert(smt_key.clone(), f_inlined);
-                    if smt_key != orig_name {
-                        smt_pure_overloads
-                            .entry(orig_name.clone())
-                            .or_default()
-                            .push(smt_key.clone());
-                    }
-                    added = true;
+                    continue;
                 }
+                let cand_float = f_inlined.ret_ty.as_ref().and_then(|rt| {
+                    crate::smt::type_to_smt_sort_enum_with_aliases(rt, &type_aliases_arc)
+                        .ok()
+                        .filter(|fs| fs.is_float_like())
+                });
+                let cand_ps =
+                    crate::smt::fn_param_sorts_for_decl_with_aliases(&f_inlined, &type_aliases_arc);
+                let prev_f = cand_float.and_then(|fs| known_float_fns.insert(smt_key.clone(), fs));
+                let prev_p = cand_ps.as_ref().and_then(|ps| {
+                    known_fn_param_sorts.insert(smt_key.clone(), ps.clone())
+                });
+                let ok_encode = crate::smt::can_encode_pure_fn_with_aliases(
+                    &f_inlined,
+                    &known_float_fns,
+                    &known_fn_param_sorts,
+                    &type_aliases_arc,
+                );
+                if !ok_encode {
+                    if let Some(pf) = prev_f {
+                        known_float_fns.insert(smt_key.clone(), pf);
+                    } else if cand_float.is_some() {
+                        known_float_fns.remove(smt_key);
+                    }
+                    if let Some(pp) = prev_p {
+                        known_fn_param_sorts.insert(smt_key.clone(), pp);
+                    } else if cand_ps.is_some() {
+                        known_fn_param_sorts.remove(smt_key);
+                    }
+                    continue;
+                }
+                smt_pure_fns.insert(smt_key.clone(), f_inlined);
+                if smt_key != orig_name {
+                    smt_pure_overloads
+                        .entry(orig_name.clone())
+                        .or_default()
+                        .push(smt_key.clone());
+                }
+                added = true;
             }
             if !added {
                 break;
@@ -1515,7 +1524,7 @@ impl CheckerCtx {
         }
 
         Self {
-            type_aliases,
+            type_aliases: type_aliases_arc,
             records,
             enums,
             enum_variants,
@@ -1529,10 +1538,12 @@ impl CheckerCtx {
             interface_impls,
             impl_methods,
             type_assoc_types,
-            pure_fns,
-            pure_fn_overloads,
-            smt_pure_fns,
-            smt_pure_overloads,
+            pure_fns: Arc::new(pure_fns),
+            pure_fn_overloads: Arc::new(pure_fn_overloads),
+            smt_pure_fns: Arc::new(smt_pure_fns),
+            smt_pure_overloads: Arc::new(smt_pure_overloads),
+            smt_float_fns: Arc::new(known_float_fns),
+            smt_fn_param_sorts: Arc::new(known_fn_param_sorts),
             no_heap_fns,
             fip_fns,
             fip_verified_fns: BTreeSet::new(),
@@ -1974,7 +1985,7 @@ impl CheckerCtx {
             for (k, r) in &self.records {
                 eng.records.insert(k.clone(), r.clone());
             }
-            for (k, ta) in &self.type_aliases {
+            for (k, ta) in self.type_aliases.iter() {
                 eng.aliases.insert(k.clone(), ta.base.clone());
             }
             if let Some(lay) = eng.struct_layout(&rec.name) {
@@ -3096,6 +3107,8 @@ impl CheckerCtx {
 
     fn check_impl(&mut self, imp: &ImplDecl) {
         let prev_file_id = self.cur_file_id;
+        let prev_ssa_counter = self.ssa_counter;
+        self.ssa_counter = 0;
         if imp.span.file_id != 0 {
             self.cur_file_id = imp.span.file_id;
         }
@@ -3126,6 +3139,7 @@ impl CheckerCtx {
                 self.cur_type_params = prev_tp;
                 self.cur_type_param_bounds = prev_bounds;
                 self.cur_file_id = prev_file_id;
+        self.ssa_counter = prev_ssa_counter;
                 return;
             };
 
@@ -3331,6 +3345,7 @@ impl CheckerCtx {
         self.cur_type_params = prev_tp;
         self.cur_type_param_bounds = prev_bounds;
         self.cur_file_id = prev_file_id;
+        self.ssa_counter = prev_ssa_counter;
     }
 
     fn resolve_base_type(&self, ty: &TypeExpr) -> TypeExpr {
@@ -5121,6 +5136,8 @@ impl CheckerCtx {
         let prev_outer_mutable_vars = std::mem::take(&mut self.cur_outer_mutable_vars);
         let prev_closure_mutated_vars = std::mem::take(&mut self.cur_closure_mutated_vars);
         let prev_file_id = self.cur_file_id;
+        let prev_ssa_counter = self.ssa_counter;
+        self.ssa_counter = 0;
         self.in_unsafe = f.is_unsafe;
         self.in_ghost = f.is_ghost;
         if f.span.file_id != 0 {
@@ -5717,12 +5734,14 @@ impl CheckerCtx {
                                     }
                                 }
                             }
-                            if let Some(pf) = self.pure_fns.get_mut(&f.name) {
+                            // Drop `env` first so `Arc::strong_count == 1` and `Arc::make_mut` mutates in-place (zero clone!).
+                            drop(env);
+                            if let Some(pf) = Arc::make_mut(&mut self.pure_fns).get_mut(&f.name) {
                                 if pf.span == f.span {
                                     pf.ensures.extend(inferred_ens.clone());
                                 }
                             }
-                            if let Some(pov) = self.pure_fn_overloads.get_mut(&f.name) {
+                            if let Some(pov) = Arc::make_mut(&mut self.pure_fn_overloads).get_mut(&f.name) {
                                 for cand in pov.iter_mut() {
                                     if cand.span == f.span {
                                         cand.ensures.extend(inferred_ens.clone());
@@ -5934,6 +5953,7 @@ impl CheckerCtx {
         self.cur_outer_mutable_vars = prev_outer_mutable_vars;
         self.cur_closure_mutated_vars = prev_closure_mutated_vars;
         self.cur_file_id = prev_file_id;
+        self.ssa_counter = prev_ssa_counter;
     }
 
     fn check_block_effects(
@@ -6403,9 +6423,13 @@ impl CheckerCtx {
     }
 
     fn new_smt_query(&self) -> SmtQuery {
-        SmtQuery::new(self.smt_pure_fns.clone())
-            .with_type_aliases(self.type_aliases.clone())
-            .with_pure_fn_overloads(self.smt_pure_overloads.clone())
+        SmtQuery::new(Arc::clone(&self.smt_pure_fns))
+            .with_type_aliases(Arc::clone(&self.type_aliases))
+            .with_pure_fn_overloads(Arc::clone(&self.smt_pure_overloads))
+            .with_precomputed_sorts(
+                Arc::clone(&self.smt_float_fns),
+                Arc::clone(&self.smt_fn_param_sorts),
+            )
     }
 
     fn float_scalar_of_ty(&self, ty: &TypeExpr) -> Option<ScalarKind> {

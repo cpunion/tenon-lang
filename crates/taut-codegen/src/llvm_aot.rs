@@ -1228,18 +1228,73 @@ pub fn compile_with_options(
                     }
                 }
             }
-            cmd.args(["-o", output_path.to_str().unwrap()]);
-            let out = cmd
-                .output()
-                .map_err(|e| format!("failed to invoke LLVM clang: {}", e))?;
-            if !out.status.success() {
-                Err(format!(
-                    "LLVM clang compilation failed:\nstdout: {}\nstderr: {}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                ))
+            // Full linked-binary cache when all inputs are content-addressed `.o` units in `cache_dir`:
+            // if nothing changed (same IR unit hashes, runtime obj, C/ObjC shim objs, link flags & libs),
+            // skip `clang`/`ld` completely and copy the cached executable in ~1ms!
+            let cached_bin_path: Option<PathBuf> = if use_obj_cache {
+                cache_dir.as_ref().map(|cd| {
+                    let mut parts: Vec<String> = Vec::new();
+                    parts.push("bin-v1".into());
+                    parts.push(flags_sig.clone());
+                    for uo in &compiled_ir_inputs {
+                        parts.push(uo.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string());
+                    }
+                    parts.push(
+                        rt_input_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    for co in &compiled_c_inputs {
+                        parts.push(co.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string());
+                    }
+                    parts.push(format!(
+                        "L:{:?}|l:{:?}|fw:{:?}|http:{}|sync:{}|gpu:{}",
+                        opts.link_dirs,
+                        all_link_libs,
+                        all_link_frameworks,
+                        uses_http,
+                        uses_sync,
+                        is_target_gpu_bundle
+                    ));
+                    let joined = parts.join("\n");
+                    let bkey = sha256_hex_parts(&[joined.as_bytes()]);
+                    cd.join(format!("bin_{}.out", &bkey[..24]))
+                })
             } else {
+                None
+            };
+            if let Some(ref cbin) = cached_bin_path
+                && cbin.is_file()
+            {
+                fs::copy(cbin, output_path).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(output_path, fs::Permissions::from_mode(0o755));
+                }
                 Ok(())
+            } else {
+                cmd.args(["-o", output_path.to_str().unwrap()]);
+                let out = cmd
+                    .output()
+                    .map_err(|e| format!("failed to invoke LLVM clang: {}", e))?;
+                if !out.status.success() {
+                    Err(format!(
+                        "LLVM clang compilation failed:\nstdout: {}\nstderr: {}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ))
+                } else {
+                    if let Some(ref cbin) = cached_bin_path {
+                        let tmp_bin = cbin.with_extension(format!("{}.tmp", pid));
+                        if fs::copy(output_path, &tmp_bin).is_ok() {
+                            let _ = fs::rename(&tmp_bin, cbin);
+                        }
+                    }
+                    Ok(())
+                }
             }
             }
         }

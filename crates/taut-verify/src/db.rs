@@ -1,10 +1,31 @@
 use crate::checker::{CheckReport, check_program};
+use crate::modelcheck::{ModelCheckSuiteReport, check_program_protocols};
 use crate::sync_solver::DistributedAppManifest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use taut_syntax::{Item, Program, parse};
+
+/// Zero-allocation `std::fmt::Write` adapter streaming directly into a SHA-256 hasher.
+struct Sha256FmtWriter(Sha256);
+
+impl std::fmt::Write for Sha256FmtWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
+impl Sha256FmtWriter {
+    fn new() -> Self {
+        Self(Sha256::new())
+    }
+    fn finish_hex(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueryStats {
@@ -309,26 +330,22 @@ pub fn program_fn_body_hashes(prog: &Program) -> BTreeMap<String, String> {
     out
 }
 
-/// Computes a full structural hash of a parsed `Program` (exhaustive AST + metadata).
+/// Computes a full structural hash of a parsed `Program` (exhaustive AST + metadata)
+/// in a single zero-allocation streaming pass directly into SHA-256.
 pub fn program_full_hash(prog: &Program) -> String {
-    let sig = program_signature_hash(prog);
-    let bodies = program_fn_body_hashes(prog);
-    let mut acc = sig;
-    for (k, v) in bodies {
-        acc.push(':');
-        acc.push_str(&k);
-        acc.push('=');
-        acc.push_str(&v);
-    }
-    // Also fold the complete Debug representation of the AST & build metadata so NO field
-    // (including spans, variadic flags, ABI, invariants, or future fields) can ever alias.
-    let full_ast = format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}",
-        prog.items, prog.build_config, prog.file_packages, prog.test_file_ids, prog.file_visibility
+    let mut w = Sha256FmtWriter::new();
+    let _ = write!(
+        w,
+        "items:{:?}|cfg:{:?}|pkgs:{:?}|tests:{:?}|vis:{:?}|cdiags:{:?}|carts:{:?}",
+        prog.items,
+        prog.build_config,
+        prog.file_packages,
+        prog.test_file_ids,
+        prog.file_visibility,
+        prog.comptime_diagnostics,
+        prog.comptime_artifacts
     );
-    acc.push('|');
-    acc.push_str(&sha256_hex(full_ast.as_bytes()));
-    sha256_hex(acc.as_bytes())
+    w.finish_hex()
 }
 
 impl IncrementalDb {
@@ -458,66 +475,124 @@ impl IncrementalDb {
     }
 }
 
-/// Cache format/semantics version for `.taut-cache/verify_<ver>.json`.
+/// Cache format/semantics version for `.taut-cache/verify_<ver>/<hash>.json`.
 /// Bump whenever verifier semantics change (e.g. IEEE-754 float SMT / L0 / Fail-Closed rules)
 /// so previously cached PASS reports from older verifier versions are never reused.
-pub const VERIFY_CACHE_VERSION: &str = "v15";
-const MAX_VERIFY_DISK_ENTRIES: usize = 32;
+pub const VERIFY_CACHE_VERSION: &str = "v16";
+/// Cache format/semantics version for `.taut-cache/mc_<ver>/<hash>.json`.
+pub const MODELCHECK_CACHE_VERSION: &str = "v1";
+const MAX_SHARDED_CACHE_ENTRIES: usize = 512;
 
-fn prune_stale_verify_cache_files(cache_dir: &std::path::Path, keep_name: &str) {
+fn prune_stale_cache_versions(cache_dir: &std::path::Path, prefix: &str, keep_dir_name: &str) {
     let Ok(entries) = std::fs::read_dir(cache_dir) else { return };
     for ent in entries.flatten() {
         let name = ent.file_name();
         let s = name.to_string_lossy();
-        if s.starts_with("verify_v") && s.ends_with(".json") && s != keep_name {
-            let _ = std::fs::remove_file(ent.path());
+        if !s.starts_with(prefix) || s == keep_dir_name {
+            continue;
+        }
+        let path = ent.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if s.ends_with(".json") {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
 
-/// Persistent disk verification cache (`.taut-cache/verify_<ver>.json`) keyed by full structural
-/// SHA-256 hash (`program_full_hash` covering all items, fields, variadic flags, views, metadata).
-/// Automatically prunes stale older-version cache files to keep `.taut-cache/` bounded.
+fn trim_shard_dir(shard_dir: &std::path::Path, max_entries: usize) {
+    let Ok(entries) = std::fs::read_dir(shard_dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    if files.len() <= max_entries {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let to_remove = files.len() - max_entries;
+    for (_, p) in files.into_iter().take(to_remove) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn write_sharded_json<T: Serialize>(
+    cache_dir: &std::path::Path,
+    prefix: &str,
+    dir_name: &str,
+    hash: &str,
+    value: &T,
+) {
+    let shard_dir = cache_dir.join(dir_name);
+    if std::fs::create_dir_all(&shard_dir).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(value) {
+        let target = shard_dir.join(format!("{}.json", hash));
+        let tmp = shard_dir.join(format!("{}.{}.tmp", hash, std::process::id()));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &target);
+            prune_stale_cache_versions(cache_dir, prefix, dir_name);
+            trim_shard_dir(&shard_dir, MAX_SHARDED_CACHE_ENTRIES);
+        }
+    }
+}
+
+/// O(1) sharded persistent disk verification cache (`.taut-cache/verify_<ver>/<hash>.json`)
+/// keyed by full structural SHA-256 hash (`program_full_hash` covering all items, fields,
+/// variadic flags, views, comptime artifacts, and metadata).
+/// Automatically prunes stale older-version cache files/directories.
 /// Returns `(CheckReport, cache_hit)`.
 pub fn check_program_cached_on_disk(
     prog: &Program,
     cache_dir: &std::path::Path,
 ) -> (CheckReport, bool) {
-    let key = format!("{}_{}", VERIFY_CACHE_VERSION, program_full_hash(prog));
-    let cache_filename = format!("verify_{}.json", VERIFY_CACHE_VERSION);
-    let cache_file = cache_dir.join(&cache_filename);
-    let mut map: BTreeMap<String, CheckReport> = std::fs::read_to_string(&cache_file)
-        .ok()
-        .and_then(|txt| serde_json::from_str(&txt).ok())
-        .unwrap_or_default();
-
-    if let Some(cached) = map.get(&key).cloned() {
-        return (cached, true);
+    let hash = program_full_hash(prog);
+    let dir_name = format!("verify_{}", VERIFY_CACHE_VERSION);
+    let entry_path = cache_dir.join(&dir_name).join(format!("{}.json", hash));
+    if let Ok(txt) = std::fs::read_to_string(&entry_path) {
+        if let Ok(cached) = serde_json::from_str::<CheckReport>(&txt) {
+            return (cached, true);
+        }
     }
 
     let report = check_program(prog);
     if report.ok {
-        while map.len() >= MAX_VERIFY_DISK_ENTRIES {
-            if let Some(first_k) = map.keys().next().cloned() {
-                map.remove(&first_k);
-            } else {
-                break;
-            }
-        }
-        map.insert(key, report.clone());
-        let _ = std::fs::create_dir_all(cache_dir);
-        if let Ok(json) = serde_json::to_string(&map) {
-            let tmp = cache_dir.join(format!(
-                "verify_{}_{}.tmp",
-                VERIFY_CACHE_VERSION,
-                std::process::id()
-            ));
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &cache_file);
-                prune_stale_verify_cache_files(cache_dir, &cache_filename);
-            }
+        write_sharded_json(cache_dir, "verify_v", &dir_name, &hash, &report);
+    }
+    (report, false)
+}
+
+/// O(1) sharded persistent disk model-checking cache (`.taut-cache/mc_<ver>/<hash>.json`)
+/// keyed by full structural SHA-256 hash (`program_full_hash`).
+/// Shared-MIR BFS + Tarjan-SCC WF/SF liveness checks are 100% deterministic for identical
+/// program AST + metadata, allowing unchanged protocols to hit disk cache in milliseconds.
+/// Returns `(ModelCheckSuiteReport, cache_hit)`.
+pub fn check_program_protocols_cached_on_disk(
+    prog: &Program,
+    cache_dir: &std::path::Path,
+) -> (ModelCheckSuiteReport, bool) {
+    let hash = program_full_hash(prog);
+    let dir_name = format!("mc_{}", MODELCHECK_CACHE_VERSION);
+    let entry_path = cache_dir.join(&dir_name).join(format!("{}.json", hash));
+    if let Ok(txt) = std::fs::read_to_string(&entry_path) {
+        if let Ok(cached) = serde_json::from_str::<ModelCheckSuiteReport>(&txt) {
+            return (cached, true);
         }
     }
+
+    let report = check_program_protocols(prog);
+    write_sharded_json(cache_dir, "mc_v", &dir_name, &hash, &report);
     (report, false)
 }
 
@@ -691,7 +766,149 @@ pub fn check_inc(x Float) Float
         assert!(rep.ok && !hit);
         assert!(!old1.exists(), "stale verify_v1.json must be pruned");
         assert!(!old14.exists(), "stale verify_v14.json must be pruned");
-        assert!(cache_dir.join(format!("verify_{}.json", VERIFY_CACHE_VERSION)).exists());
+        assert!(cache_dir.join(format!("verify_{}", VERIFY_CACHE_VERSION)).is_dir());
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn modelcheck_disk_cache_hits_on_unchanged_and_invalidates_on_edit() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let load_inline = |name: &str, src: &str| {
+            let fake = repo_root.join(format!("examples/protocols/__{}.taut", name));
+            let mut ov = BTreeMap::new();
+            ov.insert(fake.clone(), src.to_string());
+            taut_syntax::load_package_with_overlays(
+                &fake,
+                taut_syntax::LoadMode::Production,
+                &BTreeMap::new(),
+                &ov,
+            )
+            .expect("load mc fixture")
+        };
+        let src_ok = r#"
+import std.verify
+
+pub record Counter {
+    val Int
+}
+
+pub enum Ev { Inc }
+pub enum Rej { Maxed }
+
+@verify.model_check(name = "ok_case", init = init_c, events = evs_c, invariants = [bounded], max_states = 16)
+impl StateMachine for Counter {
+    type Event = Ev
+    type Rejection = Rej
+    pub pure fn step(self, ev Ev) Result[Counter, Rej] {
+        match ev {
+            Inc => if self.val < 3 {
+                Ok(Counter { val = self.val + 1 })
+            } else {
+                Err(Maxed)
+            }
+        }
+    }
+}
+
+pub pure fn init_c() Counter { Counter { val = 0 } }
+pub pure fn evs_c(s Counter) List[Ev] { [Inc] }
+pub pure fn bounded(s Counter) Bool { s.val <= 3 }
+"#;
+        let src_bad = src_ok.replace("s.val <= 3", "s.val <= 2");
+        let prog_ok = load_inline("mc_cache_ok", src_ok);
+        let prog_bad = load_inline("mc_cache_bad", &src_bad);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "taut_mc_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let (r1, hit1) = check_program_protocols_cached_on_disk(&prog_ok, &cache_dir);
+        assert!(
+            r1.ok && !hit1 && !r1.cases.is_empty(),
+            "first modelcheck should miss and pass: ok={} hit={} cases={:?}",
+            r1.ok,
+            hit1,
+            r1.cases
+        );
+        let (r2, hit2) = check_program_protocols_cached_on_disk(&prog_ok, &cache_dir);
+        assert!(
+            r2.ok && hit2 && r2.cases.len() == r1.cases.len(),
+            "unchanged modelcheck should hit disk cache: ok={} hit={} cases={:?}",
+            r2.ok,
+            hit2,
+            r2.cases
+        );
+        let (r3, hit3) = check_program_protocols_cached_on_disk(&prog_bad, &cache_dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        assert!(
+            !hit3 && !r3.ok,
+            "edited invariant must invalidate modelcheck cache and fail: ok={} hit={} cases={:?}",
+            r3.ok,
+            hit3,
+            r3.cases
+        );
+    }
+
+    #[test]
+    fn per_fn_ssa_counter_reset_keeps_downstream_vc_hashes_stable() {
+        // Editing `alpha()` (adding extra branches/SSA vars) MUST NOT shift `ssa_counter`
+        // inside `beta()`, so `beta()`'s L1 Z3 VCs remain 100% cache-identical!
+        let v1 = r#"
+pub pure fn alpha(x Int where self >= 0) Int {
+    var a = x
+    if a > 10 { a = a - 1 }
+    a
+}
+pub pure fn beta(n Int where self >= 1 && self <= 32) Int {
+    var s = 0
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant s >= 0
+        decreases n - i
+    {
+        if i > 0 { s = s + i }
+        i += 1
+    }
+    s
+}
+"#;
+        let v2 = v1.replace(
+            "if a > 10 { a = a - 1 }",
+            "if a > 10 { a = a - 1 }\n    if a > 5 { a = a - 1 }\n    if a > 2 { a = a - 1 }",
+        );
+        let p1 = parse(v1).unwrap();
+        let p2 = parse(&v2).unwrap();
+        crate::smt::begin_proof_recording();
+        let r1 = check_program(&p1);
+        let c1 = crate::smt::end_proof_recording();
+        assert!(r1.ok && !c1.is_empty());
+
+        crate::smt::begin_proof_recording();
+        let r2 = check_program(&p2);
+        let c2 = crate::smt::end_proof_recording();
+        assert!(r2.ok && !c2.is_empty());
+
+        // Every proof certificate emitted for `beta` in v1 must have an IDENTICAL SHA-256 in v2!
+        let h2: std::collections::BTreeSet<String> = c2.iter().map(|c| c.sha256.clone()).collect();
+        let beta_certs_v1: Vec<&crate::smt::ExportedProofCert> = c1
+            .iter()
+            .filter(|c| c.smtlib2.contains("(declare-const s Int)"))
+            .collect();
+        assert!(
+            !beta_certs_v1.is_empty(),
+            "expected at least one L1 proof cert for `beta`"
+        );
+        for cert in beta_certs_v1 {
+            assert!(
+                h2.contains(&cert.sha256),
+                "editing `alpha()` shifted `beta()` VC hash! cert:\n{}",
+                cert.smtlib2
+            );
+        }
     }
 }

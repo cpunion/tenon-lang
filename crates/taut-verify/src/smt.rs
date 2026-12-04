@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use taut_syntax::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,9 +502,11 @@ pub fn solve_batch_parallel(queries: &[SmtQuery]) -> Vec<SmtOutcome> {
 }
 
 pub struct SmtQuery {
-    pub pure_fns: BTreeMap<String, FnDecl>,
-    pub pure_fn_overloads: BTreeMap<String, Vec<String>>,
-    pub type_aliases: BTreeMap<String, TypeAliasDecl>,
+    pub pure_fns: Arc<BTreeMap<String, FnDecl>>,
+    pub pure_fn_overloads: Arc<BTreeMap<String, Vec<String>>>,
+    pub type_aliases: Arc<BTreeMap<String, TypeAliasDecl>>,
+    pub precomputed_float_fns: Option<Arc<BTreeMap<String, SmtSort>>>,
+    pub precomputed_fn_param_sorts: Option<Arc<BTreeMap<String, Vec<SmtSort>>>>,
     pub vars: BTreeMap<String, SmtSort>,
     pub premises: Vec<String>,
     pub goal: String,
@@ -548,11 +551,13 @@ impl SmtSort {
 }
 
 impl SmtQuery {
-    pub fn new(pure_fns: BTreeMap<String, FnDecl>) -> Self {
+    pub fn new(pure_fns: impl Into<Arc<BTreeMap<String, FnDecl>>>) -> Self {
         Self {
-            pure_fns,
-            pure_fn_overloads: BTreeMap::new(),
-            type_aliases: BTreeMap::new(),
+            pure_fns: pure_fns.into(),
+            pure_fn_overloads: Arc::new(BTreeMap::new()),
+            type_aliases: Arc::new(BTreeMap::new()),
+            precomputed_float_fns: None,
+            precomputed_fn_param_sorts: None,
             vars: BTreeMap::new(),
             premises: Vec::new(),
             goal: "true".into(),
@@ -560,16 +565,29 @@ impl SmtQuery {
         }
     }
 
-    pub fn with_type_aliases(mut self, type_aliases: BTreeMap<String, TypeAliasDecl>) -> Self {
-        self.type_aliases = type_aliases;
+    pub fn with_type_aliases(
+        mut self,
+        type_aliases: impl Into<Arc<BTreeMap<String, TypeAliasDecl>>>,
+    ) -> Self {
+        self.type_aliases = type_aliases.into();
         self
     }
 
     pub fn with_pure_fn_overloads(
         mut self,
-        pure_fn_overloads: BTreeMap<String, Vec<String>>,
+        pure_fn_overloads: impl Into<Arc<BTreeMap<String, Vec<String>>>>,
     ) -> Self {
-        self.pure_fn_overloads = pure_fn_overloads;
+        self.pure_fn_overloads = pure_fn_overloads.into();
+        self
+    }
+
+    pub fn with_precomputed_sorts(
+        mut self,
+        float_fns: Arc<BTreeMap<String, SmtSort>>,
+        fn_param_sorts: Arc<BTreeMap<String, Vec<SmtSort>>>,
+    ) -> Self {
+        self.precomputed_float_fns = Some(float_fns);
+        self.precomputed_fn_param_sorts = Some(fn_param_sorts);
         self
     }
 
@@ -662,21 +680,38 @@ impl SmtQuery {
             .collect()
     }
 
-    pub fn float_fn_sorts(&self) -> BTreeMap<String, SmtSort> {
-        self.pure_fns
-            .iter()
-            .filter_map(|(name, f)| {
-                let s = f
-                    .ret_ty
-                    .as_ref()
-                    .and_then(|t| type_to_smt_sort_enum_with_aliases(t, &self.type_aliases).ok())?;
-                if s.is_float_like() { Some((name.clone(), s)) } else { None }
-            })
-            .collect()
+    pub fn float_fn_sorts(&self) -> Cow<'_, BTreeMap<String, SmtSort>> {
+        if let Some(pre) = &self.precomputed_float_fns {
+            return Cow::Borrowed(pre.as_ref());
+        }
+        Cow::Owned(
+            self.pure_fns
+                .iter()
+                .filter_map(|(name, f)| {
+                    let s = f
+                        .ret_ty
+                        .as_ref()
+                        .and_then(|t| {
+                            type_to_smt_sort_enum_with_aliases(t, &self.type_aliases).ok()
+                        })?;
+                    if s.is_float_like() {
+                        Some((name.clone(), s))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        )
     }
 
-    pub fn fn_param_sorts(&self) -> BTreeMap<String, Vec<SmtSort>> {
-        fn_param_sorts_from_map_with_aliases(&self.pure_fns, &self.type_aliases)
+    pub fn fn_param_sorts(&self) -> Cow<'_, BTreeMap<String, Vec<SmtSort>>> {
+        if let Some(pre) = &self.precomputed_fn_param_sorts {
+            return Cow::Borrowed(pre.as_ref());
+        }
+        Cow::Owned(fn_param_sorts_from_map_with_aliases(
+            &self.pure_fns,
+            &self.type_aliases,
+        ))
     }
 
     pub fn real_var_set(&self) -> BTreeSet<String> {
@@ -687,7 +722,7 @@ impl SmtQuery {
     }
 
     pub fn real_fn_set(&self) -> BTreeSet<String> {
-        self.float_fn_sorts().into_keys().collect()
+        self.float_fn_sorts().keys().cloned().collect()
     }
 
     fn is_builtin_smt_fn(fname: &str) -> bool {
@@ -1537,39 +1572,45 @@ impl SmtQuery {
         // recursive pure functions get sound bounded fuel unrolling (k=4).
         let query_tokens = self.collect_query_tokens();
         let ref_pure_fns = self.referenced_pure_fns_from_tokens(&query_tokens);
-        let ordered = order_pure_fns(&self.pure_fns);
-        let float_fns = self.float_fn_sorts();
-        let fn_param_sorts = self.fn_param_sorts();
-        let mut emitted = BTreeSet::new();
-        for f in ordered {
-            if !ref_pure_fns.contains(&f.name) {
-                continue;
-            }
-            let mut deps = Vec::new();
-            collect_calls_in_block(&f.body, &mut deps);
-            let is_rec = deps.iter().any(|d| d == &f.name);
-            let other_deps_ready = deps.iter().all(|d| d == &f.name || emitted.contains(d));
-            if !other_deps_ready {
-                continue;
-            }
-            if !is_rec {
-                if let Ok(def) =
-                    encode_pure_fn_with_aliases(&f, &float_fns, &fn_param_sorts, &self.type_aliases)
-                {
-                    out.push_str(&def);
+        if !ref_pure_fns.is_empty() {
+            let subset: BTreeMap<String, FnDecl> = ref_pure_fns
+                .iter()
+                .filter_map(|n| self.pure_fns.get(n).map(|f| (n.clone(), f.clone())))
+                .collect();
+            let ordered = order_pure_fns(&subset);
+            let float_fns = self.float_fn_sorts();
+            let fn_param_sorts = self.fn_param_sorts();
+            let mut emitted = BTreeSet::new();
+            for f in ordered {
+                let mut deps = Vec::new();
+                collect_calls_in_block(&f.body, &mut deps);
+                let is_rec = deps.iter().any(|d| d == &f.name);
+                let other_deps_ready = deps.iter().all(|d| d == &f.name || emitted.contains(d));
+                if !other_deps_ready {
+                    continue;
+                }
+                if !is_rec {
+                    if let Ok(def) = encode_pure_fn_with_aliases(
+                        &f,
+                        &float_fns,
+                        &fn_param_sorts,
+                        &self.type_aliases,
+                    ) {
+                        out.push_str(&def);
+                        out.push('\n');
+                        emitted.insert(f.name.clone());
+                    }
+                } else if let Ok(defs) = encode_recursive_pure_fn_with_aliases(
+                    &f,
+                    4,
+                    &float_fns,
+                    &fn_param_sorts,
+                    &self.type_aliases,
+                ) {
+                    out.push_str(&defs);
                     out.push('\n');
                     emitted.insert(f.name.clone());
                 }
-            } else if let Ok(defs) = encode_recursive_pure_fn_with_aliases(
-                &f,
-                4,
-                &float_fns,
-                &fn_param_sorts,
-                &self.type_aliases,
-            ) {
-                out.push_str(&defs);
-                out.push('\n');
-                emitted.insert(f.name.clone());
             }
         }
 
@@ -1662,8 +1703,16 @@ impl SmtQuery {
         if outcome == SmtOutcome::Proved {
             maybe_record_proved_cert(&hash, &script);
         }
-        // Only cache definite answers (Proved / Counterexample); never cache transient errors!
-        if matches!(outcome, SmtOutcome::Proved | SmtOutcome::Counterexample(_)) {
+        // Cache definite answers (Proved / Counterexample) AND deterministic Z3 solver-limit
+        // unknowns (`z3 returned \`unknown\` (Fail-Closed)` for a fixed `:rlimit` & `:smt.random_seed`),
+        // while NEVER caching transient/environment errors (missing `z3`, spawn failure, EOF, syntax error)!
+        let is_deterministic_unknown = matches!(
+            &outcome,
+            SmtOutcome::Unknown(msg) if msg == "z3 returned `unknown` (Fail-Closed)"
+        );
+        if matches!(outcome, SmtOutcome::Proved | SmtOutcome::Counterexample(_))
+            || is_deterministic_unknown
+        {
             insert_vc_cache(hash, outcome.clone());
         }
         outcome

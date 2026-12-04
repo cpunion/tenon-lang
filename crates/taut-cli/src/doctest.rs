@@ -9,7 +9,7 @@ use taut_syntax::{
     has_literate_directive, has_no_run_directive, is_html_path, is_literate_module_path,
     is_markdown_path, load_package, load_package_with_overlays, parse,
 };
-use taut_verify::check_program;
+use crate::verify_program_cached;
 
 static DOCTEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -210,7 +210,7 @@ fn run_file_doctests(path: &Path, check_only: bool, verbose: bool, stats: &mut D
         let run_allowed = !check_only && !has_no_run_directive(&raw);
         match load_package(path, LoadMode::Test) {
             Ok(prog) => {
-                let rep = check_program(&prog);
+                let (rep, _) = verify_program_cached(&prog);
                 if !rep.ok {
                     eprintln!("FAIL `{}` (literate module):", path.display());
                     for d in &rep.diagnostics {
@@ -449,7 +449,7 @@ fn verify_positive_snippet(
             return;
         }
     };
-    let rep = check_program(&prog);
+    let (rep, _) = verify_program_cached(&prog);
     if !rep.ok {
         eprintln!(
             "FAIL `{}:{}` [{}]: verification failed:",
@@ -532,7 +532,7 @@ fn verify_compile_fail_snippet(
             }
         }
         Ok(prog) => {
-            let rep = check_program(&prog);
+            let (rep, _) = verify_program_cached(&prog);
             if rep.ok {
                 eprintln!(
                     "FAIL `{}:{}` [{}]: marked `compile_fail`{} but compiled & verified cleanly!",
