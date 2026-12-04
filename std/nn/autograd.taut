@@ -951,7 +951,7 @@ impl Parameter {
     pub fn set_data(self, data List[Float]) {
         var pd = mutex_get(self.cell)
         pd.data = data
-        let _ = mutex_set(self.cell, pd)
+        mutex_set(self.cell, pd)
     }
 
     pub fn grad(self) List[Float] {
@@ -961,7 +961,7 @@ impl Parameter {
     pub fn zero_grad(self) {
         var pd = mutex_get(self.cell)
         pd.grad = ag_zeros_f64(len(pd.data))
-        let _ = mutex_set(self.cell, pd)
+        mutex_set(self.cell, pd)
     }
 
     pub fn tensor(self) GradTensor
@@ -1061,12 +1061,12 @@ fn ag_new_graph() Mutex[AutogradGraph] {
 fn ag_same_graph(g1 Mutex[AutogradGraph], g2 Mutex[AutogradGraph]) Bool {
     var a1 = mutex_get(g1)
     a1.merge_probe = 1
-    let _ = mutex_set(g1, a1)
+    mutex_set(g1, a1)
     let a2 = mutex_get(g2)
     let same = a2.merge_probe == 1
     var a1_reset = mutex_get(g1)
     a1_reset.merge_probe = 0
-    let _ = mutex_set(g1, a1_reset)
+    mutex_set(g1, a1_reset)
     same
 }
 
@@ -1089,7 +1089,7 @@ fn ag_attach(g_cell Mutex[AutogradGraph], t GradTensor) Int {
                 }
                 None => {}
             }
-            let _ = mutex_set(g_cell, ag)
+            mutex_set(g_cell, ag)
             nid
         }
         Some(tg) => {
@@ -1126,7 +1126,7 @@ fn ag_attach(g_cell Mutex[AutogradGraph], t GradTensor) Int {
                 })
                 j += 1
             }
-            let _ = mutex_set(g_cell, dst)
+            mutex_set(g_cell, dst)
             t.id + off
         }
     }
@@ -1179,7 +1179,7 @@ impl GradTensor {
         let (g, aid, bid) = ag_ensure_pair(self, rhs)
         var ag = mutex_get(g)
         let id = tape_matmul(ag.tape, aid, bid)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, rhs.cols)
     }
 
@@ -1195,7 +1195,7 @@ impl GradTensor {
         } else {
             tape_add(ag.tape, aid, bid)
         }
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, self.cols)
     }
 
@@ -1207,7 +1207,7 @@ impl GradTensor {
         let (g, aid, bid) = ag_ensure_pair(self, rhs)
         var ag = mutex_get(g)
         let id = tape_sub(ag.tape, aid, bid)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, self.cols)
     }
 
@@ -1219,7 +1219,7 @@ impl GradTensor {
         let (g, aid, bid) = ag_ensure_pair(self, rhs)
         var ag = mutex_get(g)
         let id = tape_mul(ag.tape, aid, bid)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, self.cols)
     }
 
@@ -1231,7 +1231,7 @@ impl GradTensor {
         let (g, aid, bid) = ag_ensure_pair(self, rhs)
         var ag = mutex_get(g)
         let id = tape_div(ag.tape, aid, bid)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, self.cols)
     }
 
@@ -1249,7 +1249,7 @@ impl GradTensor {
         let (g, aid) = ag_ensure_unary(self)
         var ag = mutex_get(g)
         let id = tape_scale(ag.tape, aid, factor)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, self.cols)
     }
 
@@ -1260,7 +1260,7 @@ impl GradTensor {
         let (g, aid) = ag_ensure_unary(self)
         var ag = mutex_get(g)
         let id = tape_transpose(ag.tape, aid)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.cols, self.rows)
     }
 
@@ -1277,7 +1277,7 @@ impl GradTensor {
         let (g, aid) = ag_ensure_unary(self)
         var ag = mutex_get(g)
         let id = tape_relu(ag.tape, aid)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, self.cols)
     }
 
@@ -1287,7 +1287,7 @@ impl GradTensor {
         let (g, aid) = ag_ensure_unary(self)
         var ag = mutex_get(g)
         let id = tape_gelu(ag.tape, aid)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, self.cols)
     }
 
@@ -1297,7 +1297,7 @@ impl GradTensor {
         let (g, aid) = ag_ensure_unary(self)
         var ag = mutex_get(g)
         let id = tape_softmax(ag.tape, aid)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, self.cols)
     }
 
@@ -1307,7 +1307,7 @@ impl GradTensor {
         let (g, aid) = ag_ensure_unary(self)
         var ag = mutex_get(g)
         let id = tape_layer_norm(ag.tape, aid, eps)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, self.rows, self.cols)
     }
 
@@ -1319,7 +1319,7 @@ impl GradTensor {
         let (g, aid) = ag_ensure_unary(self)
         var ag = mutex_get(g)
         let id = tape_cross_entropy(ag.tape, aid, targets)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, 1, 1)
     }
 
@@ -1331,7 +1331,7 @@ impl GradTensor {
         let (g, pid, tid) = ag_ensure_pair(self, target)
         var ag = mutex_get(g)
         let id = tape_mse_loss(ag.tape, pid, tid)
-        let _ = mutex_set(g, ag)
+        mutex_set(g, ag)
         ag_make_node(g, id, 1, 1)
     }
 
@@ -1407,10 +1407,10 @@ impl GradTensor {
                         pd.grad[k] = pd.grad[k] + ng[k]
                         k += 1
                     }
-                    let _ = mutex_set(b.param.cell, pd)
+                    mutex_set(b.param.cell, pd)
                     i += 1
                 }
-                let _ = mutex_set(g, ag)
+                mutex_set(g, ag)
             }
             None => {}
         }

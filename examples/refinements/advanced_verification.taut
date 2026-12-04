@@ -21,7 +21,7 @@ pub pure fn widen_via_refine_cast(x Range3to5) Range2to6 {
     let direct Range2to6 = x as Range2to6
     let widened = refine_cast[Range2to6](x)
     let _ Range2to6 = widened
-    let _ = direct
+    direct
     widened
 }
 

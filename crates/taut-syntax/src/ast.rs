@@ -700,6 +700,8 @@ pub enum Stmt {
     },
     Expr {
         expr: Expr,
+        #[serde(default)]
+        is_discard: bool,
         span: Span,
     },
 }

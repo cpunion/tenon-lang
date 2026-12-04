@@ -326,6 +326,6 @@ pure fn render_vnode_tui_rec(inout buf TuiBuffer, node vdom.VNode, x Int, y Int,
 /// Renders a unified `VNode` tree into a `TuiBuffer` of size `w x h`.
 pub pure fn render_vdom_to_tui(node vdom.VNode, w Int where 1 <= self && self <= 512, h Int where 1 <= self && self <= 256) TuiBuffer {
     var buf = tui_buffer_new(w, h)
-    let _ = render_vnode_tui_rec(buf, node, 0, 0, w, h, 32)
+    render_vnode_tui_rec(buf, node, 0, 0, w, h, 32)
     buf
 }

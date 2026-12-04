@@ -25,7 +25,7 @@ test fn os_reactor_kqueue_readiness_loopback() {
     assert lfd >= 0
     let port = net_tcp_local_port(lfd)
     assert port > 0
-    let _ = net_set_nonblocking(lfd, true)
+    net_set_nonblocking(lfd, true)
     let r = match reactor_open() {
         Ok(x) => x
         Err(_) => {
@@ -43,11 +43,11 @@ test fn os_reactor_kqueue_readiness_loopback() {
     assert event_is_readable(evs[0])
     let sfd = net_tcp_accept(lfd)
     assert sfd >= 0
-    let _ = net_close(sfd)
-    let _ = net_close(cfd)
-    let _ = r.unregister(lfd)
+    net_close(sfd)
+    net_close(cfd)
+    r.unregister(lfd)
     r.close()
-    let _ = net_close(lfd)
+    net_close(lfd)
 }
 
 test fn http_reactor_server_and_keepalive_client_zero_leaks() {

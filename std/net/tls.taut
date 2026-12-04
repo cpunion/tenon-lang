@@ -188,7 +188,7 @@ impl TlsContext {
                         i += 1
                     }
                     let rc = SSL_CTX_set_alpn_protos(self.raw, buf as Ptr[UInt8], wlen as CUInt)
-                    let _ = raw_free(buf, wlen)
+                    raw_free(buf, wlen)
                     if rc != 0 {
                         Err("SSL_CTX_set_alpn_protos failed")
                     } else {
@@ -205,10 +205,10 @@ impl TlsContext {
             if ptr_is_null(ssl) {
                 return Err("SSL_new failed")
             }
-            let _ = SSL_set_fd(ssl, sock_fd as CInt)
+            SSL_set_fd(ssl, sock_fd as CInt)
             if len(sni_host) > 0 {
                 let hp = text_cstr_ptr(sni_host)
-                let _ = SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME as CInt, 0, hp as Ptr[CVoid])
+                SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME as CInt, 0, hp as Ptr[CVoid])
             }
             let rc = SSL_connect(ssl)
             if rc != 1 {
@@ -229,7 +229,7 @@ impl TlsContext {
             if ptr_is_null(ssl) {
                 return Err("SSL_new failed")
             }
-            let _ = SSL_set_fd(ssl, sock_fd as CInt)
+            SSL_set_fd(ssl, sock_fd as CInt)
             let rc = SSL_accept(ssl)
             if rc != 1 {
                 SSL_free(ssl)
@@ -273,8 +273,8 @@ impl TlsStream {
             let data_slot MutPtr[Ptr[UInt8]] = raw_alloc(8) as MutPtr[Ptr[UInt8]]
             let len_slot MutPtr[CUInt] = raw_alloc(4) as MutPtr[CUInt]
             if ptr_is_null(data_slot) || ptr_is_null(len_slot) {
-                if !ptr_is_null(data_slot) { let _ = raw_free(data_slot as MutPtr[UInt8], 8) }
-                if !ptr_is_null(len_slot) { let _ = raw_free(len_slot as MutPtr[UInt8], 4) }
+                if !ptr_is_null(data_slot) { raw_free(data_slot as MutPtr[UInt8], 8) }
+                if !ptr_is_null(len_slot) { raw_free(len_slot as MutPtr[UInt8], 4) }
                 return ""
             }
             ptr_write(data_slot, 0 as Ptr[UInt8])
@@ -282,8 +282,8 @@ impl TlsStream {
             SSL_get0_alpn_selected(self.raw as Ptr[CVoid], data_slot, len_slot)
             let p = ptr_read(data_slot)
             let n = ptr_read(len_slot) as Int
-            let _ = raw_free(data_slot as MutPtr[UInt8], 8)
-            let _ = raw_free(len_slot as MutPtr[UInt8], 4)
+            raw_free(data_slot as MutPtr[UInt8], 8)
+            raw_free(len_slot as MutPtr[UInt8], 4)
             if ptr_is_null(p) || n <= 0 {
                 return ""
             }
@@ -300,7 +300,7 @@ impl TlsStream {
             }
             ptr_write(ptr_add(tmp, n), 0 as UInt8)
             let out = cstr_to_text(tmp as Ptr[UInt8])
-            let _ = raw_free(tmp, n + 1)
+            raw_free(tmp, n + 1)
             out
         }
     }
@@ -336,13 +336,13 @@ impl TlsStream {
             }
             let n = SSL_read(self.raw, buf, cap as CInt) as Int
             if n <= 0 {
-                let _ = raw_free(buf, cap + 1)
+                raw_free(buf, cap + 1)
                 return ""
             }
             let end_p = ptr_add(buf, n)
             ptr_write(end_p, 0 as UInt8)
             let s = cstr_to_text(buf as Ptr[UInt8])
-            let _ = raw_free(buf, cap + 1)
+            raw_free(buf, cap + 1)
             s
         }
     }
@@ -363,25 +363,25 @@ impl TlsStream {
                     let end_p = ptr_add(buf, n)
                     ptr_write(end_p, 0 as UInt8)
                     let s = cstr_to_text(buf as Ptr[UInt8])
-                    let _ = raw_free(buf, cap + 1)
+                    raw_free(buf, cap + 1)
                     return Ok(s)
                 }
                 let err = SSL_get_error(self.raw, rc) as Int
                 if err == SSL_ERROR_WANT_READ {
-                    let _ = reactor_add(rfd, self.fd, reactor.EVENT_READ, 1)
-                    let _ = reactor_wait(rfd, timeout_ms, 8)
-                    let _ = reactor_del(rfd, self.fd)
+                    reactor_add(rfd, self.fd, reactor.EVENT_READ, 1)
+                    reactor_wait(rfd, timeout_ms, 8)
+                    reactor_del(rfd, self.fd)
                 } else if err == SSL_ERROR_WANT_WRITE {
-                    let _ = reactor_add(rfd, self.fd, reactor.EVENT_WRITE, 1)
-                    let _ = reactor_wait(rfd, timeout_ms, 8)
-                    let _ = reactor_del(rfd, self.fd)
+                    reactor_add(rfd, self.fd, reactor.EVENT_WRITE, 1)
+                    reactor_wait(rfd, timeout_ms, 8)
+                    reactor_del(rfd, self.fd)
                 } else {
-                    let _ = raw_free(buf, cap + 1)
+                    raw_free(buf, cap + 1)
                     return Ok("")
                 }
                 tries += 1
             }
-            let _ = raw_free(buf, cap + 1)
+            raw_free(buf, cap + 1)
             Err("TLS read_reactor timed out")
         }
     }
@@ -394,7 +394,7 @@ impl TlsStream {
         if atomic_swap(self.open_state, 0, 3) != 0 {
             unsafe {
                 if !ptr_is_null(self.raw) {
-                    let _ = SSL_shutdown(self.raw)
+                    SSL_shutdown(self.raw)
                     SSL_free(self.raw)
                 }
             }
@@ -407,7 +407,7 @@ impl ops.Drop for TlsStream {
         if atomic_swap(self.open_state, 0, 3) != 0 {
             unsafe {
                 if !ptr_is_null(self.raw) {
-                    let _ = SSL_shutdown(self.raw)
+                    SSL_shutdown(self.raw)
                     SSL_free(self.raw)
                 }
             }
@@ -421,11 +421,11 @@ pub fn https_get_with_context(ctx TlsContext, host_port Text, sni_host Text, tar
     if fd < 0 {
         return Err("TCP connect failed: " ++ host_port)
     }
-    let _ = net_set_nodelay(fd, true)
+    net_set_nodelay(fd, true)
     let stream = match ctx.connect_fd_sni(fd, sni_host) {
         Ok(s) => s
         Err(e) => {
-            let _ = net_close(fd)
+            net_close(fd)
             return Err(e)
         }
     }
@@ -434,7 +434,7 @@ pub fn https_get_with_context(ctx TlsContext, host_port Text, sni_host Text, tar
         Ok(_) => {}
         Err(e) => {
             stream.close()
-            let _ = net_close(fd)
+            net_close(fd)
             return Err(e)
         }
     }
@@ -448,14 +448,14 @@ pub fn https_get_with_context(ctx TlsContext, host_port Text, sni_host Text, tar
         match http.parse_http_response(buf) {
             Some((res, _)) => {
                 stream.close()
-                let _ = net_close(fd)
+                net_close(fd)
                 return Ok(res)
             }
             None => {}
         }
     }
     stream.close()
-    let _ = net_close(fd)
+    net_close(fd)
     match http.parse_http_response(buf) {
         Some((res, _)) => Ok(res)
         None => Err("incomplete HTTPS response")
@@ -482,7 +482,7 @@ pub fn https_serve_stream(stream TlsStream, handler fn(http.HttpRequest) http.Ht
                     keep_alive = false
                 }
                 let wire = http.encode_http_response(res)
-                let _ = stream.write_all(wire)
+                discard stream.write_all(wire)
                 return 1
             }
             None => {}
@@ -544,7 +544,7 @@ pub fn https_serve_loop(
             }
             Err(_) => {}
         }
-        let _ = net_close(client_fd)
+        net_close(client_fd)
     }
     handled
 }

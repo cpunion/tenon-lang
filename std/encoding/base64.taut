@@ -52,29 +52,29 @@ pure fn b64_encode_impl(data Bytes, url_safe Bool, pad Bool) Text {
         let x1 = bytes_get(data, i + 1) as Int
         let x2 = bytes_get(data, i + 2) as Int
         let triple = (x0 << 16) | (x1 << 8) | x2
-        let _ = buf_push_byte(b, b64_enc_char((triple >> 18) & 63, url_safe))
-        let _ = buf_push_byte(b, b64_enc_char((triple >> 12) & 63, url_safe))
-        let _ = buf_push_byte(b, b64_enc_char((triple >> 6) & 63, url_safe))
-        let _ = buf_push_byte(b, b64_enc_char(triple & 63, url_safe))
+        buf_push_byte(b, b64_enc_char((triple >> 18) & 63, url_safe))
+        buf_push_byte(b, b64_enc_char((triple >> 12) & 63, url_safe))
+        buf_push_byte(b, b64_enc_char((triple >> 6) & 63, url_safe))
+        buf_push_byte(b, b64_enc_char(triple & 63, url_safe))
         i += 3
     }
     let rem = n - i
     if rem == 1 {
         let x0 = bytes_get(data, i) as Int
-        let _ = buf_push_byte(b, b64_enc_char((x0 >> 2) & 63, url_safe))
-        let _ = buf_push_byte(b, b64_enc_char((x0 & 3) << 4, url_safe))
+        buf_push_byte(b, b64_enc_char((x0 >> 2) & 63, url_safe))
+        buf_push_byte(b, b64_enc_char((x0 & 3) << 4, url_safe))
         if pad {
-            let _ = buf_push_byte(b, 61)
-            let _ = buf_push_byte(b, 61)
+            buf_push_byte(b, 61)
+            buf_push_byte(b, 61)
         }
     } else if rem == 2 {
         let x0 = bytes_get(data, i) as Int
         let x1 = bytes_get(data, i + 1) as Int
-        let _ = buf_push_byte(b, b64_enc_char((x0 >> 2) & 63, url_safe))
-        let _ = buf_push_byte(b, b64_enc_char(((x0 & 3) << 4) | ((x1 >> 4) & 15), url_safe))
-        let _ = buf_push_byte(b, b64_enc_char((x1 & 15) << 2, url_safe))
+        buf_push_byte(b, b64_enc_char((x0 >> 2) & 63, url_safe))
+        buf_push_byte(b, b64_enc_char(((x0 & 3) << 4) | ((x1 >> 4) & 15), url_safe))
+        buf_push_byte(b, b64_enc_char((x1 & 15) << 2, url_safe))
         if pad {
-            let _ = buf_push_byte(b, 61)
+            buf_push_byte(b, 61)
         }
     }
     buf_finish(b)

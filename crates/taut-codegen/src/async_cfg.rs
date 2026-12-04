@@ -412,6 +412,7 @@ impl<'a> AsyncCfgBuilder<'a> {
                 if let Some(tv) = tail_v {
                     self.push_stmt(Stmt::Expr {
                         expr: tv,
+                        is_discard: false,
                         span: body.span,
                     });
                 }
@@ -421,7 +422,11 @@ impl<'a> AsyncCfgBuilder<'a> {
                 self.loop_stack.pop();
                 self.switch_to(exit_bb);
             }
-            Stmt::Expr { expr, span } => {
+            Stmt::Expr {
+                expr,
+                is_discard,
+                span,
+            } => {
                 if let ExprKind::Await(inner) = &expr.kind {
                     let child = self.lower_expr_to_sync(inner, rename);
                     let next_bb = self.new_block();
@@ -436,6 +441,7 @@ impl<'a> AsyncCfgBuilder<'a> {
                 } else {
                     self.push_stmt(Stmt::Expr {
                         expr: rename_expr(expr, rename),
+                        is_discard: *is_discard,
                         span: *span,
                     });
                 }
@@ -445,6 +451,7 @@ impl<'a> AsyncCfgBuilder<'a> {
                 if let Some(tv) = tail_v {
                     self.push_stmt(Stmt::Expr {
                         expr: tv,
+                        is_discard: false,
                         span: body.span,
                     });
                 }
@@ -1194,8 +1201,13 @@ fn rename_stmt(stmt: &Stmt, rename: &mut BTreeMap<String, String>) -> Stmt {
             cond: rename_expr(cond, rename),
             span: *span,
         },
-        Stmt::Expr { expr, span } => Stmt::Expr {
+        Stmt::Expr {
+            expr,
+            is_discard,
+            span,
+        } => Stmt::Expr {
             expr: rename_expr(expr, rename),
+            is_discard: *is_discard,
             span: *span,
         },
         Stmt::While {

@@ -46,9 +46,9 @@ fn send_http(fd Int, status Int, reason Text, ctype Text, body Text) {
         "\r\nAccess-Control-Allow-Headers: Content-Type, Authorization" ++
         "\r\nContent-Length: " ++ text.int_to_text(len(body)) ++
         "\r\nConnection: close\r\n\r\n"
-    let _ = write_all(fd, hdr)
+    write_all(fd, hdr)
     if len(body) > 0 {
-        let _ = write_all(fd, body)
+        write_all(fd, body)
     }
 }
 
@@ -147,10 +147,10 @@ pub fn main() Int {
         if cfd < 0 {
             continue
         }
-        let _ = net_set_nodelay(cfd, true)
+        net_set_nodelay(cfd, true)
         match read_http_req(cfd) {
             None => {
-                let _ = net_close(cfd)
+                net_close(cfd)
             }
             Some(req) => {
                 req_seq += 1
@@ -216,7 +216,7 @@ pub fn main() Int {
 
                         if is_stream {
                             let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-                            let _ = write_all(cfd, sse_hdr)
+                            write_all(cfd, sse_hdr)
                         }
 
                         var gen_tb = builder.TextBuilder.new()
@@ -262,7 +262,7 @@ pub fn main() Int {
 
                         if is_stream {
                             let done = studio_core.format_sse_done_chunk(cid, use_model, n_prompt, n_gen, safe_ttft, safe_tps)
-                            let _ = write_all(cfd, done)
+                            write_all(cfd, done)
                         } else {
                             let resp_json = studio_core.format_chat_completion_json(cid, use_model, gen_tb.finish(), n_prompt, n_gen, safe_ttft, safe_tps)
                             send_http(cfd, 200, "OK", "application/json", resp_json)
@@ -331,12 +331,12 @@ pub fn main() Int {
                 } else {
                     send_http(cfd, 404, "Not Found", "application/json", "{\"error\":\"route not found\"}")
                 }
-                let _ = net_close(cfd)
+                net_close(cfd)
             }
         }
     }
 
-    let _ = net_close(lfd)
+    net_close(lfd)
     llm.free()
     0
 }

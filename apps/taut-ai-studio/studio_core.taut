@@ -203,7 +203,7 @@ pub fn call_diffusion_worker(
         ",\"save_path\":\"" ++ ai_json_escape(save_path) ++ "\"}"
     let hdrs = [http.HttpHeader { name = "Content-Type", value = "application/json" }]
     let res = conn.send_request("POST", "/generate", hdrs, payload, false)
-    let _ = net_close(conn.fd)
+    net_close(conn.fd)
     match res {
         Ok(r) => {
             if r.status == 200 { Ok(r.body) }

@@ -271,36 +271,22 @@ Full finite-difference gradient checks, XOR MLP convergence, Transformer trainin
 
 ---
 
-### 6. LLM: Pure-Taut Llama-3 inference, LoRA & training (`gpu_nn`, `std/nn/train`)
+### 6. LLM: 100% Pure-Taut GPU inference (`std/ai/llm`) & training (`std/nn/train`)
 
-Taut's GPU neural stack composes PyTorch/Candle-style modules (`GpuModule`, `Sequential`, `VarBuilder`, `RMSNorm`, `PagedGQAAttn`, `SwiGLUMLP`, `LoRALinear`, `LlamaModel`) directly over zero-copy mmap'd GGUF weights — delivering **612.9 tok/s (`B=16`)** on `Llama-3.2-1B-Q8` in a **520 KiB** native binary ([`apps/taut-ai-bench/pure_taut/gpu_nn.taut`](apps/taut-ai-bench/pure_taut/gpu_nn.taut), [`pure_vllm.taut`](apps/taut-ai-bench/pure_taut/pure_vllm.taut)):
+Taut's built-in `std/ai/llm` runs quantized GGUF LLMs (Q4_0 / Q4_1 / Q6_K / Q8_0) in **100% Pure Taut** across Metal and CUDA — surpassing our legacy 20,283-line Objective-C engine on every metric (**415+ tok/s Q4_0 decode**, **5.4 ms TTFT**, **157 ms load**, **290 tok/s Q8_0 decode** on Apple M4 Max `Llama-3.2-1B`, zero AI C/ObjC shims; [`std/ai/llm.taut`](std/ai/llm.taut), [`std/ai/kernels.taut`](std/ai/kernels.taut)):
 
-```taut
-// Excerpt from apps/taut-ai-bench/pure_taut/gpu_nn.taut & pure_vllm.taut
-pub record LlamaBlock {
-    attn_norm RMSNorm
-    attn      PagedGQAAttn
-    ffn_norm  RMSNorm
-    mlp       SwiGLUMLP
+```taut,no_run
+import std.ai.llm
+import std.os.io
+
+// 100% Pure-Taut GPU LLM inference (Metal / CUDA, zero AI C/ObjC code):
+pub fn run_local_llm(gguf_path Text, prompt Text) Result[Int, Text] {
+    let model = llm.LLM.load(gguf_path, max_ctx=2048)?
+    let out   = model.generate(prompt, max_tokens=64, temperature=0.7, top_p=0.9)
+    io.println(out.text)
+    model.free()
+    Ok(len(out.tokens))
 }
-
-impl GpuModule for LlamaBlock {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
-        let mark = ctx.arena.mark()
-        let h = self.attn_norm.forward(ctx, x)
-        let _ = self.attn.forward_add(ctx, h, x)   // fused GQA + residual add
-        ctx.arena.rewind(mark)
-        let f = self.ffn_norm.forward(ctx, x)
-        let _ = self.mlp.forward_add(ctx, f, x)    // fused SwiGLU + residual add
-        ctx.arena.rewind(mark)
-        x
-    }
-}
-
-// Hierarchical Candle/PyTorch-style GGUF weight loading + single-CommandBuffer inference:
-//   let vb    = VarBuilder.from_gguf(mmap_buf, meta)
-//   let model = LlamaModel.load(vb, meta)?   // EmbeddingQ8 + Sequential(16 x LlamaBlock) + LM head
-//   model.forward_argmax(ctx, x_in, logits_dst, true)
 ```
 
 For LLM **training & fine-tuning**, Taut pairs declarative `@gpu_graph` optimizer/cross-entropy graphs (master-weight-free FP16 AdamW with Philox stochastic rounding & auto-padded vocab) with verified analytical reverse-mode VJP, stateless RNG activation recomputation, overflow-skip, and multi-rank AllReduce in [`std/nn/train.taut`](std/nn/train.taut) and [`examples/showcase/taut_stage5_llmc_bench.taut`](examples/showcase/taut_stage5_llmc_bench.taut):
@@ -346,7 +332,7 @@ Want to try a real multilingual quantized small LLM right in your browser? Open 
 
 Reuse the entire Python ML/data ecosystem from native Taut binaries without extra linker flags (`libpython3` is loaded dynamically at runtime). Share `List[Float32]` buffers **zero-copy** via Python `memoryview`, and even subclass Python classes with native LLVM-compiled `@export` Taut methods ([`examples/showcase/python_and_objc_interop.taut`](examples/showcase/python_and_objc_interop.taut)):
 
-```taut
+```taut,no_run
 import std.os.io
 import std.interop.python
 
@@ -375,9 +361,9 @@ pub fn main() Int {
     // 2. Zero-copy memoryview: share Taut Float32 buffer directly with Python / NumPy
     var buf List[Float32] = [1.5 as Float32, 2.5 as Float32, 3.5 as Float32, 4.5 as Float32]
     let mv = python.py_memoryview_from_f32_list(buf, true)
-    let _ = python.py_set_global("taut_mv", mv)
+    python.py_set_global("taut_mv", mv)
     // Python (or np.frombuffer(taut_mv, dtype=np.float32)) mutates Taut memory in-place!
-    let _ = python.py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
+    python.py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
     io.println("Taut sees in-place edit: buf[2] = " ++ float_to_text(buf[2] as Float))
     mv.drop()
     0
@@ -417,7 +403,7 @@ pub fn main() Int {
 
 ### Standard Library, Tooling & Polyglot Interop
 - **21 Pure-Taut `std/` Namespaces**: `core`, `collections`, `text`, `math`, `simd`, `gpu`, `nn` (SafeTensors / GGUF / DLPack / autograd), `os`, `net` (HTTP/1.1, HTTP/2, WS, SSE, TLS), `web`, `db` (SQLite / PostgreSQL), `encoding` (JSON / TOML / CSV), `crypto`, `sync`, `ui` (GPU desktop UI & TUI), `regex`, `time`, `random`, `log`, `interop`, `testing`.
-- **Polyglot Bindings & Tooling**: Export C headers, ABI JSON, zero-copy Python N-D DLPack, C++17, and Safe Rust (`taut bindgen`); built-in LSP server (`taut lsp`), canonical formatter (`taut fmt`), and VS Code extension (`editors/vscode/`).
+- **Polyglot Bindings & Tooling**: Export C headers, ABI JSON, zero-copy Python N-D DLPack, C++17, and Safe Rust (`taut bindgen`); first-class **Literate Markdown** (`.md` / `.taut.md`) execution/compilation and `taut doctest` for zero-drift documentation; built-in LSP server (`taut lsp`), canonical formatter (`taut fmt`), and VS Code extension (`editors/vscode/`).
 
 ---
 
@@ -460,6 +446,8 @@ taut run examples/refinements/percent.taut                   # Cranelift JIT exe
 taut build --opt O3 -o percent examples/refinements/percent.taut  # Native LLVM AOT binary
 taut modelcheck examples/protocols/effect_budget_protocol.taut    # Shared-MIR BFS + liveness
 taut test std/testing/stdlib_phase1_test.taut                # Run tests with Perceus leak check
+taut run examples/literate/verified_wallet.md                # Run Literate Markdown directly!
+taut doctest README.md docs/ site/                           # Compile-verify all doc & website code blocks
 taut fmt src/main.taut                                       # Format source
 taut lsp                                                   # Start Language Server over stdio
 ```

@@ -278,7 +278,7 @@ fn test_hashdos_and_dense_store() Int {
         let k = "k_" ++ text.int_to_text(i)
         km.set(k, i * 10)
         rm.set(i, i * i)
-        let _ = ks.insert(k)
+        ks.insert(k)
         i += 1
     }
     assert_mod.assert_eq_int(km.len(), 64, "keyed map len")

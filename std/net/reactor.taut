@@ -64,7 +64,7 @@ impl Reactor {
 
     pub fn close(self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = reactor_close(self.fd)
+            reactor_close(self.fd)
         }
     }
 }
@@ -72,7 +72,7 @@ impl Reactor {
 impl ops.Drop for Reactor {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = reactor_close(self.fd)
+            reactor_close(self.fd)
         }
     }
 }

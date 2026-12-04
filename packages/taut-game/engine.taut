@@ -48,7 +48,7 @@ impl GameWorld {
         var h = store.Handle { index = 0, gen = 0 }
         mutate self {
             h = self.transforms.insert(pos)
-            let _ = self.velocities.insert(vel)
+            self.velocities.insert(vel)
             self.entities = push(self.entities, h)
         }
         h
@@ -58,7 +58,7 @@ impl GameWorld {
         var removed = false
         mutate self {
             removed = self.transforms.remove(h)
-            let _ = self.velocities.remove(h)
+            self.velocities.remove(h)
         }
         removed
     }
@@ -91,7 +91,7 @@ impl GameWorld {
                                     w = tr.w,
                                     h = tr.h,
                                 }
-                                let _ = self.transforms.set(h, next_tr)
+                                self.transforms.set(h, next_tr)
                                 updated += 1
                             }
                             None => {}

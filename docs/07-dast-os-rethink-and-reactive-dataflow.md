@@ -44,7 +44,7 @@
 
 ### 3.1 防双 Worker 执行 + Branch-Aware Interrupt / Steering / Followup
 
-```taut
+```taut,ignore
 @partition(key = self.id, consistency = LinearizablePerShard, fencing = StorageAndProxyEpoch)
 @reconciled(lock_class = KernelLocks.L3_Control)
 pub record AgentSession {
@@ -112,7 +112,7 @@ pub record AgentSession {
 
 ### 3.2 `LLM 流式` → `msg_list`（Anti-Join 无闪烁交接）→ `多端 Wasm/Native & 多渠道`
 
-```taut
+```taut,ignore
 // Step 1: 易失热流（零 DB 写，绑定精确谱系，丢尾可自愈）
 @stream(durability = Volatile, db_writes = 0, slow_consumer = DropAndResync)
 stream ActiveTurnStream(sid SessionId) Delta[PartDelta] {
@@ -193,7 +193,7 @@ subscriber OutboundChannelSink(ch ChannelRef, sid SessionId) {
 
 ### 3.3 Fabric Sandbox 三层零密钥沙箱一体化
 
-```taut
+```taut,ignore
 @partition(key = self.uid, fencing = StorageAndProxyEpoch)
 @reconciled(lock_class = KernelLocks.L4_Authority.Runtime, conflict_key = self.uid)
 pub record FabricSandbox {

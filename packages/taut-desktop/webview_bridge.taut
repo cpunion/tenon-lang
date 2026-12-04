@@ -112,7 +112,7 @@ impl ops.StateMachine for DesktopState {
 
 @ipc_cmd("increment")
 pub pure fn ipc_handle_increment(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
-    let _ = payload
+    payload
     match state.step(Increment(1)) {
         Ok(ns) => Ok((ns, text.int_to_text(ns.counter)))
         Err(e) => Err(e)
@@ -129,7 +129,7 @@ pub pure fn ipc_handle_switch_view(state DesktopState, payload Text) Result[(Des
 
 @ipc_cmd("toggle_theme")
 pub pure fn ipc_handle_toggle_theme(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
-    let _ = payload
+    payload
     match state.step(ToggleTheme) {
         Ok(ns) => {
             let mode = if ns.theme_dark { "dark" } else { "light" }
@@ -141,7 +141,7 @@ pub pure fn ipc_handle_toggle_theme(state DesktopState, payload Text) Result[(De
 
 @ipc_cmd("reset")
 pub pure fn ipc_handle_reset(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
-    let _ = payload
+    payload
     match state.step(Reset) {
         Ok(ns) => Ok((ns, "reset"))
         Err(e) => Err(e)

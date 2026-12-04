@@ -1420,16 +1420,24 @@ fn check_linear_block(
                 *returned = true;
                 return;
             }
-            Stmt::Expr { expr, span } => {
+            Stmt::Expr { expr, is_discard, span } => {
                 consume_linear_expr(expr, fn_name, linear_records, infer_ty_name, is_param_borrowing, var_ty_names, live, consumed, false, diags);
                 if let Some(tname) = infer_ty_name(expr, var_ty_names) {
                     if is_linear_ty_name(&tname, linear_records) {
+                        let message = if *is_discard {
+                            format!(
+                                "cannot discard `@linear` resource of type `{}` with `discard` in `{}`",
+                                tname, fn_name
+                            )
+                        } else {
+                            format!(
+                                "unused `@linear` resource value of type `{}` in `{}`",
+                                tname, fn_name
+                            )
+                        };
                         diags.push(Diagnostic {
                             code: "E0821".into(),
-                            message: format!(
-                                "unused `@linear` / `@must_use` expression value of type `{}` in `{}`",
-                                tname, fn_name
-                            ),
+                            message,
                             span: *span,
                             notes: vec!["bind and explicitly consume or return this linear resource".into()],
                             counterexample: BTreeMap::new(),

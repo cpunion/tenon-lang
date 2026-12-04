@@ -65,10 +65,10 @@ pure fn parse_json_str(buf Bytes, n Int, p Int) (Text, Int) {
         }
         if b == 92 && i + 1 < n {
             let nb = bytes_get(buf, i + 1) as Int
-            let _ = buf_push_byte(h, nb)
+            buf_push_byte(h, nb)
             i += 2
         } else {
-            let _ = buf_push_byte(h, b)
+            buf_push_byte(h, b)
             i += 1
         }
     }

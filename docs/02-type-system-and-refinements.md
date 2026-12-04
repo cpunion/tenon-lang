@@ -21,7 +21,7 @@
 
 最常见的业务不变量，直接交由 **L0 区间求解器**在 <1ms 内静态处理：
 
-```taut
+```taut,ignore
 pub type PositiveInt = Int64 where self > 0
 pub type NonNegInt   = Int64 where self >= 0
 pub type AmountCents = Int64 where self > 0 && self <= 10_000_000_000  // 金额（分）
@@ -44,7 +44,7 @@ pub pure fn merge_amounts(a AmountCents, b AmountCents) PositiveInt {
 
 Taut 的 L0 求解器原生内置**同余域（Congruence Domain: $x \equiv r \pmod m$）**：
 
-```taut
+```taut,ignore
 pub type Even = Int64 where self % 2 == 0
 pub type Odd  = Int64 where self % 2 != 0
 pub type Aligned[comptime N USize where self > 0 && (self & (self - 1)) == 0] =
@@ -77,7 +77,7 @@ pub fn read_page(offset Aligned[4096]) Page { ... }
 
 支持**纯校验函数精化（Predicate-Backed Refinements）**与**自定义语义错误**：
 
-```taut
+```taut,ignore
 // 1. 内置可判定正则/字符串谓词（字面量在编译期 CTFE 校验，运行时编译为 DFA）
 pub type Email = Text where self.matches(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
                          && self.byte_len <= 254
@@ -106,7 +106,7 @@ let user_mail Result[Email, ValidationError] = Email.parse(req.body.email)
 
 以合法公历日期 `Date` 与账务凭证为例：
 
-```taut
+```taut,ignore
 pub pure fn is_leap_year(year Int) Bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
@@ -169,7 +169,7 @@ pub record JournalEntry {
 
 ### 2.5 原子多字段变更：`mutate` 块
 
-```taut
+```taut,ignore
 pub fn shift_range(inout r DateRange, delta_days Int) {
     // 禁止单独改 r.start 造成中间非法态
     mutate r {
@@ -184,7 +184,7 @@ pub fn shift_range(inout r DateRange, delta_days Int) {
 
 ### 2.6 容器与状态机精化
 
-```taut
+```taut,ignore
 pub type NonEmpty[T]                   = List[T] where self.len > 0
 pub type BoundedText[comptime MAX USize] = Text  where self.byte_len <= MAX
 pub type ValidMatrix[comptime R USize, comptime C USize] =

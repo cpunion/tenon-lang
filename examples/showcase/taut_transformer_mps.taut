@@ -147,8 +147,8 @@ fn main() Int {
         prefill_toks = push(prefill_toks, (pt * 13 + 7) % cfg_big.vocab_size)
         pt += 1
     }
-    let _ = llm.forward_tokens(prefill_toks)
-    let _ = llm.forward_tokens([7])
+    llm.forward_tokens(prefill_toks)
+    llm.forward_tokens([7])
     llm.reset_kv_cache()
 
     // Benchmark 64-token Prefill in ONE single MPS command buffer!

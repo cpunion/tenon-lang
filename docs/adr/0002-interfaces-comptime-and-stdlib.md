@@ -12,7 +12,7 @@
 - **显式 `impl Type { ... }`**：为任意类型（`record` / `enum` / 内置类型）提供固有方法（支持 `x.method(args)` 流畅调用）。
 - **显式 `impl Interface for Type { ... }`**：显式声明实现并作为 L0/L1 契约证明（Liskov 行为子类型检查）的编译期锚点。
 
-```taut
+```taut,ignore
 pub interface Tool {
     pure fn name(self) Text
     pure fn schema(self) JsonValue

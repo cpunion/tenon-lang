@@ -2396,19 +2396,21 @@ impl Parser {
                 self.eat_sep();
                 continue;
             }
-            if matches!(
-                self.peek().kind,
-                TokenKind::Let
-                    | TokenKind::Var
-                    | TokenKind::Return
-                    | TokenKind::Assert
-                    | TokenKind::Mutate
-                    | TokenKind::While
-                    | TokenKind::For
-                    | TokenKind::Break
-                    | TokenKind::Continue
-                    | TokenKind::Defer
-            ) {
+            if self.is_discard_stmt_start()
+                || matches!(
+                    self.peek().kind,
+                    TokenKind::Let
+                        | TokenKind::Var
+                        | TokenKind::Return
+                        | TokenKind::Assert
+                        | TokenKind::Mutate
+                        | TokenKind::While
+                        | TokenKind::For
+                        | TokenKind::Break
+                        | TokenKind::Continue
+                        | TokenKind::Defer
+                )
+            {
                 stmts.push(self.parse_stmt()?);
                 self.eat_sep();
                 continue;
@@ -2456,14 +2458,49 @@ impl Parser {
                 tail = Some(Box::new(expr));
             } else {
                 let span = expr.span;
-                stmts.push(Stmt::Expr { expr, span });
+                stmts.push(Stmt::Expr { expr, is_discard: false, span });
                 let _ = self.eat(&TokenKind::Semi);
             }
         }
     }
 
+    fn is_discard_stmt_start(&self) -> bool {
+        if !matches!(&self.peek().kind, TokenKind::Ident(s) if s == "discard") {
+            return false;
+        }
+        let next_kind = &self.tokens[(self.pos + 1).min(self.tokens.len() - 1)].kind;
+        matches!(
+            next_kind,
+            TokenKind::Ident(_)
+                | TokenKind::Int(_)
+                | TokenKind::Float(_)
+                | TokenKind::Str(_)
+                | TokenKind::FStr(_)
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::If
+                | TokenKind::Match
+                | TokenKind::Unsafe
+                | TokenKind::Comptime
+                | TokenKind::Await
+                | TokenKind::LBrace
+                | TokenKind::Bang
+                | TokenKind::Tilde
+        )
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.skip_newlines();
+        if self.is_discard_stmt_start() {
+            let start = self.bump().span;
+            let expr = self.parse_expr()?;
+            let span = start.merge(expr.span);
+            return Ok(Stmt::Expr {
+                expr,
+                is_discard: true,
+                span,
+            });
+        }
         match self.peek().kind {
             TokenKind::Let | TokenKind::Var => {
                 let start = self.peek().span;
@@ -2623,11 +2660,19 @@ impl Parser {
                 self.skip_newlines();
                 let body = if self.peek().kind == TokenKind::LBrace {
                     self.parse_block()?
+                } else if self.is_discard_stmt_start() {
+                    let st = self.parse_stmt()?;
+                    let espan = start.merge(self.peek().span);
+                    Block {
+                        stmts: vec![st],
+                        tail: None,
+                        span: espan,
+                    }
                 } else {
                     let expr = self.parse_expr()?;
                     let espan = expr.span;
                     Block {
-                        stmts: vec![Stmt::Expr { expr, span: espan }],
+                        stmts: vec![Stmt::Expr { expr, is_discard: false, span: espan }],
                         tail: None,
                         span: espan,
                     }
@@ -2638,7 +2683,7 @@ impl Parser {
             _ => {
                 let expr = self.parse_expr()?;
                 let span = expr.span;
-                Ok(Stmt::Expr { expr, span })
+                Ok(Stmt::Expr { expr, is_discard: false, span })
             }
         }
     }

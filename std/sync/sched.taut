@@ -14,7 +14,7 @@ pub fn join(handle Int) Int {
 }
 
 pub fn yield_now() {
-    let _ = task_yield()
+    task_yield()
 }
 
 pub fn workers() Int {

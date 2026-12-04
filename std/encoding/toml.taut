@@ -159,27 +159,27 @@ pure fn toml_unescape_basic(raw Text) Result[Text, Text] {
         let ch = byte_at(raw, i)
         if ch == 92 {
             if i + 1 >= n - 1 {
-                let _ = buf_finish(b)
+                buf_finish(b)
                 return Err("dangling escape in TOML string")
             }
             let nxt = byte_at(raw, i + 1)
             if nxt == 110 {
-                let _ = buf_push_byte(b, 10)
+                buf_push_byte(b, 10)
             } else if nxt == 114 {
-                let _ = buf_push_byte(b, 13)
+                buf_push_byte(b, 13)
             } else if nxt == 116 {
-                let _ = buf_push_byte(b, 9)
+                buf_push_byte(b, 9)
             } else if nxt == 34 {
-                let _ = buf_push_byte(b, 34)
+                buf_push_byte(b, 34)
             } else if nxt == 92 {
-                let _ = buf_push_byte(b, 92)
+                buf_push_byte(b, 92)
             } else {
-                let _ = buf_finish(b)
+                buf_finish(b)
                 return Err("unsupported TOML string escape")
             }
             i += 2
         } else {
-            let _ = buf_push_byte(b, ch)
+            buf_push_byte(b, ch)
             i += 1
         }
     }
@@ -205,7 +205,7 @@ pure fn toml_strip_underscores(s Text) Text {
     while i < n {
         let ch = byte_at(s, i)
         if ch != 95 {
-            let _ = buf_push_byte(b, ch)
+            buf_push_byte(b, ch)
         }
         i += 1
     }

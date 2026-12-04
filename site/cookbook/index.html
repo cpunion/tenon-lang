@@ -79,7 +79,7 @@
               <button class="copy-button" type="button" data-copy="cb-1" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-1">pub pure fn is_leap_year(y Int) Bool {
+          <pre><code id="cb-1" data-lang="taut">pub pure fn is_leap_year(y Int) Bool {
     (y % 4 == 0 &amp;&amp; y % 100 != 0) || (y % 400 == 0)
 }
 
@@ -156,7 +156,7 @@ pub pure fn verify_lease_reopen_bug_caught() Bool { true }</code></pre>
               <button class="copy-button" type="button" data-copy="cb-3" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-3">pub record Ledger {
+          <pre><code id="cb-3" data-lang="taut" data-taut="compile_fail=E0703">pub record Ledger {
     balance Int
     ghost ever_overdrawn Bool
 }
@@ -222,7 +222,7 @@ pub pure fn verify_wf_catches_crash_loop() Bool { true }</code></pre>
               <button class="copy-button" type="button" data-copy="cb-5" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-5">@repr(C)
+          <pre><code id="cb-5" data-lang="taut">@repr(C)
 pub record PacketHeader {
     magic Int
     length Int
@@ -275,26 +275,22 @@ pub fn k_saxpy_f32(
             <span>account_evolution.taut</span>
             <button class="copy-button" type="button" data-copy="cb-7" hidden>Copy</button>
           </div>
-          <pre><code id="cb-7">pub record Account@v1 {
-    id Int
-    cents Int where self &gt;= 0
+          <pre><code id="cb-7" data-lang="taut" data-taut="no_run">@evolve("acme.Account")
+pub record Account {
+    @field(1) id Int
+    @field(2) cents Int where self &gt;= 0
+    @field(3) currency_code Int where self &gt;= 0 = 840
 }
 
-pub record Account@v2 {
-    id Int
-    cents Int where self &gt;= 0
-    currency_code Int where self &gt;= 0
-}
-
-evolution Account@v1 -&gt; Account@v2 {
-    forward(a Account@v1) Account@v2 {
+evolution Account: v1 &lt;-&gt; v2 {
+    up(a Account@v1) Account@v2 {
         Account@v2 { id = a.id, cents = a.cents, currency_code = 840 }
     }
-    backward(b Account@v2) Account@v1 {
+    down(b Account@v2) Account@v1 allow_loss(b.currency_code) {
         Account@v1 { id = b.id, cents = b.cents }
     }
 }
-// taut evolve account_evolution.taut --emit-sql migration.sql</code></pre>
+// taut evolve check account_v1.taut account_v2.taut --emit-migration migration.sql</code></pre>
         </div>
       </section>
 
@@ -309,7 +305,7 @@ evolution Account@v1 -&gt; Account@v2 {
               <button class="copy-button" type="button" data-copy="cb-8" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-8">pub lock_lattice KernelLocks {
+          <pre><code id="cb-8" data-lang="taut" data-taut="no_run">pub lock_lattice KernelLocks {
     SessionLock &lt; StorageTxnLock &lt; ReceiptLock
 }
 
@@ -397,44 +393,23 @@ pub fn train_transformer() Float {
         <p>Compose PyTorch/Candle-style GPU modules (<code>GpuModule</code>, <code>Sequential</code>, <code>VarBuilder</code>, <code>RMSNorm</code>, <code>PagedGQAAttn</code>, <code>SwiGLUMLP</code>, <code>LoRALinear</code>, <code>LlamaModel</code>) over zero-copy mmap'd GGUF weights (<a href="https://github.com/taut-lang/taut/blob/main/apps/taut-ai-bench/pure_taut/gpu_nn.taut"><code>gpu_nn.taut</code></a>, <a href="https://github.com/taut-lang/taut/blob/main/apps/taut-ai-bench/pure_taut/pure_vllm.taut"><code>pure_vllm.taut</code></a>) — and pair them with declarative <code>@gpu_graph</code> FP16 AdamW and verified reverse-mode VJP training (<a href="https://github.com/taut-lang/taut/blob/main/std/nn/train.taut"><code>std/nn/train.taut</code></a>).</p>
         <div class="command-card">
           <div class="command-header">
-            <span>llama_block_and_lora.taut (excerpt from <code>apps/taut-ai-bench/pure_taut/gpu_nn.taut</code>)</span>
+            <span>pure_taut_llm.taut (<code>std/ai/llm.taut</code> — 100% Pure-Taut Metal / CUDA GGUF inference)</span>
             <div style="display:flex;gap:.45rem;">
               <a class="term-btn" href="../ai-demo/">Try Live Browser AI Demo &rarr;</a>
               <button class="copy-button" type="button" data-copy="cb-10a" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-10a" data-lang="taut">pub record LlamaBlock {
-    attn_norm RMSNorm
-    attn      PagedGQAAttn
-    ffn_norm  RMSNorm
-    mlp       SwiGLUMLP
-}
+          <pre><code id="cb-10a" data-lang="taut" data-taut="no_run">import std.ai.llm
+import std.os.io
 
-impl GpuModule for LlamaBlock {
-    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
-        let mark = ctx.arena.mark()
-        let h = self.attn_norm.forward(ctx, x)
-        let _ = self.attn.forward_add(ctx, h, x)   // fused GQA + residual add
-        ctx.arena.rewind(mark)
-        let f = self.ffn_norm.forward(ctx, x)
-        let _ = self.mlp.forward_add(ctx, f, x)    // fused SwiGLU + residual add
-        ctx.arena.rewind(mark)
-        x
-    }
-}
-
-// PEFT / Unsloth-style low-rank adapter wrapper (`Y = base(X) + scale * ((X @ A^T) @ B^T)`)
-pub record LoRALinear {
-    base   Linear
-    lora_a Linear
-    lora_b Linear
-    scale  Float
-}
-
-// Zero-copy mmap GGUF -&gt; Candle-style VarBuilder -&gt; Sequential(16 x LlamaBlock)
-// let vb    = VarBuilder.from_gguf(mmap_buf, meta)
-// let model = LlamaModel.load(vb, meta)?
-// model.forward_argmax(ctx, x_in, logits_dst, true)</code></pre>
+// 100% Pure-Taut GPU LLM inference (Q4_0/Q4_1/Q6_K/Q8_0, 415+ tok/s on M4 Max):
+pub fn run_local_llm(gguf_path Text, prompt Text) Result[Int, Text] {
+    let model = llm.LLM.load(gguf_path, max_ctx=2048)?
+    let out   = model.generate(prompt, max_tokens=64, temperature=0.7, top_p=0.9)
+    io.println(out.text)
+    model.free()
+    Ok(len(out.tokens))
+}</code></pre>
         </div>
 
         <div class="command-card">
@@ -483,7 +458,7 @@ pub pure fn run_rmsnorm_train_step() Result[nn.TrainStepReceipt, Text] {
             <span>python_interop.taut</span>
             <button class="copy-button" type="button" data-copy="cb-11" hidden>Copy</button>
           </div>
-          <pre><code id="cb-11" data-lang="taut">import std.os.io
+          <pre><code id="cb-11" data-lang="taut" data-taut="no_run">import std.os.io
 import std.interop.python
 
 // Native LLVM-compiled Taut method injected directly onto a Python subclass!
@@ -511,9 +486,9 @@ pub fn main() Int {
     // 2. Zero-copy memoryview: share Taut Float32 buffer directly with Python / NumPy
     var buf List[Float32] = [1.5 as Float32, 2.5 as Float32, 3.5 as Float32, 4.5 as Float32]
     let mv = python.py_memoryview_from_f32_list(buf, true)
-    let _ = python.py_set_global("taut_mv", mv)
+    python.py_set_global("taut_mv", mv)
     // Python (or np.frombuffer(taut_mv, dtype=np.float32)) mutates Taut memory in-place!
-    let _ = python.py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
+    python.py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
     io.println("Taut sees in-place edit: buf[2] = " ++ float_to_text(buf[2] as Float))
     mv.drop()
     0

@@ -85,7 +85,7 @@
       "patterns": [
         {
           "name": "keyword.control.taut",
-          "match": "\\b(if|else|match|while|for|in|return|break|continue|defer|await|assert|mutate)\\b"
+          "match": "\\b(if|else|match|while|for|in|return|break|continue|defer|discard|await|assert|mutate)\\b"
         },
         {
           "name": "keyword.declaration.taut",

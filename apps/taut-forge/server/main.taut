@@ -115,7 +115,7 @@ pub fn build_forge_app(store forge.ForgeStore, metrics forge.ForgeMetrics, limit
                 Ok(req) => {
                     match store.insert_order(req, claims.sub) {
                         Ok(dto) => {
-                            let _ = metrics.orders_created.fetch_add(1, sync.ORDER_RELAXED)
+                            metrics.orders_created.fetch_add(1, sync.ORDER_RELAXED)
                             ctx.json(201, dto)
                         }
                         Err(e) => ctx.bad_request("db rejected order: " ++ e)
@@ -141,7 +141,7 @@ pub fn build_forge_app(store forge.ForgeStore, metrics forge.ForgeMetrics, limit
             }
         })
         .delete("/api/orders/:id", |ctx| {
-            let _ = match forge.forge_require_role(ctx, FORGE_JWT_SECRET, 3) {
+            match forge.forge_require_role(ctx, FORGE_JWT_SECRET, 3) {
                 Ok(c) => c
                 Err(resp) => { return resp }
             }
@@ -154,7 +154,7 @@ pub fn build_forge_app(store forge.ForgeStore, metrics forge.ForgeMetrics, limit
                         match store.delete_order(oid) {
                             Ok(changes) => {
                                 if changes > 0 {
-                                    let _ = metrics.orders_deleted.fetch_add(1, sync.ORDER_RELAXED)
+                                    metrics.orders_deleted.fetch_add(1, sync.ORDER_RELAXED)
                                     ctx.json_raw(200, "{\"deleted\":true,\"id\":" ++ text.int_to_text(oid) ++ "}")
                                 } else {
                                     ctx.not_found("order not found")
@@ -204,21 +204,21 @@ fn run_self_benchmark(app webapp.WebApp) Int {
                 match conn.get("/health") {
                     Ok(r) => {
                         if r.status == 200 {
-                            let _ = cnt_copy.fetch_add(1, sync.ORDER_RELAXED)
+                            cnt_copy.fetch_add(1, sync.ORDER_RELAXED)
                         }
                     }
                     Err(_) => { break }
                 }
                 i += 1
             }
-            let _ = net_close(conn.fd)
+            net_close(conn.fd)
             1
         }))
         wi += 1
     }
     var ji = 0
     while ji < len(workers) {
-        let _ = workers[ji].join()
+        workers[ji].join()
         ji += 1
     }
     let dt_ms = types.clamp_non_neg((time_now_ns() - t0) / 1000000)
@@ -228,7 +228,7 @@ fn run_self_benchmark(app webapp.WebApp) Int {
     io.println("[taut-forge bench] completed=" ++ text.int_to_text(total) ++ "/2000 reqs in " ++
         text.int_to_text(dt_ms) ++ "ms (" ++ text.int_to_text(rps) ++ " req/sec, 4 workers, 4 clients)")
     stop_flag.store(1, sync.ORDER_SEQ_CST)
-    let _ = srv.join()
+    srv.join()
     if total == 2000 { 0 } else { 1 }
 }
 
@@ -261,6 +261,6 @@ pub fn main() Int {
     io.println("  API Docs:  http://" ++ addr ++ "/docs")
     io.println("  OpenAPI:   http://" ++ addr ++ "/openapi.json")
     io.println("  Metrics:   http://" ++ addr ++ "/metrics")
-    let _ = app.serve(addr, 4, port_box, stop_flag)
+    app.serve(addr, 4, port_box, stop_flag)
     0
 }

@@ -849,8 +849,13 @@ fn rewrite_self_fields_in_block(blk: &Block, field_names: &BTreeSet<String>) -> 
                     value: rewrite_self_fields_to_idents(value, field_names),
                     span: *span,
                 },
-                Stmt::Expr { expr: e, span } => Stmt::Expr {
+                Stmt::Expr {
+                    expr: e,
+                    is_discard,
+                    span,
+                } => Stmt::Expr {
                     expr: rewrite_self_fields_to_idents(e, field_names),
+                    is_discard: *is_discard,
                     span: *span,
                 },
                 other => other.clone(),
@@ -5067,11 +5072,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     self.builder.seal_block(exit_blk);
                 }
                 Stmt::Expr { expr, .. } => {
-                    let mut temps = Vec::new();
-                    last = self.lower_expr_borrowed(expr, &mut temps)?;
-                    if !self.terminated {
-                        self.flush_temps(&temps);
-                    }
+                    last = self.lower_expr_discarded(expr)?;
                 }
                 Stmt::LetTuple { .. } | Stmt::For { .. } | Stmt::Defer { .. } | Stmt::Ghost { .. } => {}
             }
@@ -5100,11 +5101,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         last = self.lower_expr_owned(tail, expected_tail_ty)?;
                     }
                 } else {
-                    let mut temps = Vec::new();
-                    last = self.lower_expr_borrowed(tail, &mut temps)?;
-                    if !self.terminated {
-                        self.flush_temps(&temps);
-                    }
+                    last = self.lower_expr_discarded(tail)?;
                 }
             }
             if !self.terminated {
@@ -5299,6 +5296,26 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             ExprKind::Block(blk) | ExprKind::Unsafe(blk) => self.lower_block(blk, true, expected_ty),
             _ => self.lower_expr_fresh(expr, expected_ty),
+        }
+    }
+
+    fn lower_expr_discarded(&mut self, expr: &Expr) -> Result<Value, String> {
+        match &expr.kind {
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => self.lower_if(cond, then_block, else_branch.as_deref(), false, None),
+            ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, false, None),
+            ExprKind::Block(blk) | ExprKind::Unsafe(blk) => self.lower_block(blk, false, None),
+            _ => {
+                let mut temps = Vec::new();
+                let v = self.lower_expr_borrowed(expr, &mut temps)?;
+                if !self.terminated {
+                    self.flush_temps(&temps);
+                }
+                Ok(v)
+            }
         }
     }
 

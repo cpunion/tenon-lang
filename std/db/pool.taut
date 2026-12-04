@@ -22,7 +22,7 @@ pub fn conn_pool_new[T](initial List[T]) ConnPool[T] {
     let ch Channel[T] = chan_new()
     var i = 0
     while i < len(initial) {
-        let _ = ch.send(initial[i])
+        ch.send(initial[i])
         i += 1
     }
     ConnPool {
@@ -60,7 +60,7 @@ impl[T] ConnPool[T] {
     pub fn acquire(self) Option[T] {
         match self.idle.recv() {
             Some(conn) => {
-                let _ = self.in_use.fetch_add(1, sync.ORDER_SEQ_CST)
+                self.in_use.fetch_add(1, sync.ORDER_SEQ_CST)
                 Some(conn)
             }
             None => None
@@ -93,7 +93,7 @@ impl[T] ConnPool[T] {
                         })
                     }
                     // Stale connection discarded: decrement active counter without re-enqueuing.
-                    let _ = self.in_use.fetch_sub(1, sync.ORDER_SEQ_CST)
+                    self.in_use.fetch_sub(1, sync.ORDER_SEQ_CST)
                 }
                 None => {
                     return None
@@ -105,8 +105,8 @@ impl[T] ConnPool[T] {
     }
 
     pub fn release(self, conn T) {
-        let _ = self.in_use.fetch_sub(1, sync.ORDER_SEQ_CST)
-        let _ = self.idle.send(conn)
+        self.in_use.fetch_sub(1, sync.ORDER_SEQ_CST)
+        self.idle.send(conn)
     }
 
     pub fn active_count(self) Int {

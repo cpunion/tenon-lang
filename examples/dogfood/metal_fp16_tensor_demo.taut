@@ -94,7 +94,7 @@ fn main() Int {
     assert ok
 
     var out_f32 List[Float32] = list_filled(24, 0.0 as Float32)
-    let _ = buf_out.read_into_f32(out_f32)
+    buf_out.read_into_f32(out_f32)
 
     // Verify exact FP16 * FP16 -> FP32 results: row r has [1,2,3,4] * 2*I_4 = [2, 4, 6, 8]!
     let c0 = float_to_int(out_f32[0] as Float)

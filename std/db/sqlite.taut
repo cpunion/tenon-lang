@@ -69,7 +69,7 @@ pub fn sqlite_open(path Text) Result[SqliteDb, Text] {
         let slot = raw_alloc(8) as MutPtr[MutPtr[CVoid]]
         let rc = sqlite3_open(text_cstr_ptr(path), slot) as Int
         let db = ptr_read(slot)
-        let _ = raw_free(slot as MutPtr[UInt8], 8)
+        raw_free(slot as MutPtr[UInt8], 8)
         if rc != SQLITE_OK || ptr_is_null(db) {
             Err("sqlite3_open failed")
         } else {
@@ -99,17 +99,17 @@ impl SqliteDb {
             let null_tail = null_ptr[Ptr[UInt8]]()
             let prc = sqlite3_prepare_v2(self.raw, text_cstr_ptr(sql), -1 as CInt, stmt_slot, null_tail) as Int
             let stmt = ptr_read(stmt_slot)
-            let _ = raw_free(stmt_slot as MutPtr[UInt8], 8)
+            raw_free(stmt_slot as MutPtr[UInt8], 8)
             if prc != SQLITE_OK || ptr_is_null(stmt) {
                 return Err("sqlite3_prepare_v2 failed")
             }
             let src = sqlite3_step(stmt) as Int
             if src != SQLITE_ROW {
-                let _ = sqlite3_finalize(stmt)
+                sqlite3_finalize(stmt)
                 return Err("sqlite3 query returned no row")
             }
             let v = sqlite3_column_int64(stmt, 0 as CInt) as Int
-            let _ = sqlite3_finalize(stmt)
+            sqlite3_finalize(stmt)
             Ok(v)
         }
     }
@@ -120,18 +120,18 @@ impl SqliteDb {
             let null_tail = null_ptr[Ptr[UInt8]]()
             let prc = sqlite3_prepare_v2(self.raw, text_cstr_ptr(sql), -1 as CInt, stmt_slot, null_tail) as Int
             let stmt = ptr_read(stmt_slot)
-            let _ = raw_free(stmt_slot as MutPtr[UInt8], 8)
+            raw_free(stmt_slot as MutPtr[UInt8], 8)
             if prc != SQLITE_OK || ptr_is_null(stmt) {
                 return Err("sqlite3_prepare_v2 failed")
             }
             let src = sqlite3_step(stmt) as Int
             if src != SQLITE_ROW {
-                let _ = sqlite3_finalize(stmt)
+                sqlite3_finalize(stmt)
                 return Err("sqlite3 query returned no row")
             }
             let cstr = sqlite3_column_text(stmt, 0 as CInt)
             let txt = if ptr_is_null(cstr) { "" } else { cstr_to_text(cstr) }
-            let _ = sqlite3_finalize(stmt)
+            sqlite3_finalize(stmt)
             Ok(txt)
         }
     }
@@ -144,7 +144,7 @@ impl SqliteDb {
         if atomic_swap(self.open_state, 0, 3) != 0 {
             unsafe {
                 if !ptr_is_null(self.raw) {
-                    let _ = sqlite3_close(self.raw)
+                    sqlite3_close(self.raw)
                 }
             }
         }
@@ -156,7 +156,7 @@ impl ops.Drop for SqliteDb {
         if atomic_swap(self.open_state, 0, 3) != 0 {
             unsafe {
                 if !ptr_is_null(self.raw) {
-                    let _ = sqlite3_close(self.raw)
+                    sqlite3_close(self.raw)
                 }
             }
         }

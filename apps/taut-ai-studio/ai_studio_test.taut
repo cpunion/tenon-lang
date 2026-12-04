@@ -54,7 +54,7 @@ test fn test_ai_studio_png_encoder_pbr_raytracer_and_openai_api() {
         Ok(c) => c
         Err(_) => {
             stop_flag.store(1, sync.ORDER_SEQ_CST)
-            let _ = srv.join()
+            srv.join()
             assert false
             return
         }
@@ -67,7 +67,7 @@ test fn test_ai_studio_png_encoder_pbr_raytracer_and_openai_api() {
         Ok(r) => { assert r.status == 200 && r.body.contains("\"b64_json\":\"iVBORw0KGgo") }
         Err(_) => { assert false }
     }
-    let _ = net_close(conn.fd)
+    net_close(conn.fd)
     stop_flag.store(1, sync.ORDER_SEQ_CST)
-    let _ = srv.join()
+    srv.join()
 }

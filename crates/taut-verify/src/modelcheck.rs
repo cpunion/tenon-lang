@@ -3992,6 +3992,7 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
         let mut arm_stmts = Vec::new();
         if let Some(g) = &act.guard {
             arm_stmts.push(Stmt::Expr {
+                is_discard: false,
                 expr: Expr {
                     kind: ExprKind::If {
                         cond: Box::new(Expr {

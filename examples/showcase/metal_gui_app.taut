@@ -202,9 +202,9 @@ fn render_gui_frame(
     let bg_g = if theme == 1 { 24 } else { 17 }
     let bg_b = if theme == 1 { 22 } else { 32 }
     if len(save_png_path) > 0 {
-        let _ = window.win_save_png(qf, qcount, bg_r, bg_g, bg_b, save_png_path)
+        window.win_save_png(qf, qcount, bg_r, bg_g, bg_b, save_png_path)
     } else {
-        let _ = window.win_present(qf, qcount, bg_r, bg_g, bg_b)
+        window.win_present(qf, qcount, bg_r, bg_g, bg_b)
     }
 }
 

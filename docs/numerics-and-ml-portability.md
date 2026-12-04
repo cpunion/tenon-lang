@@ -66,7 +66,7 @@
 - **不同张量表示。** 稠密、ragged、CSR/COO、分块稀疏和量化块各自携带验证条件，如 row offsets 单调、最后一个 offset 等于有效元素数、重复坐标的合并规则。算子声明能接收的表示。可能超出内存预算的隐式稠密化应在规划时报告。
 - **库分层。** 标量与统计提供稳定累加、方差及随机分布。数组层提供逐元素、切片、广播、归约和排序。线性代数、FFT、稀疏与迭代求解在其上定义领域契约。NN 层组合卷积、归一化、注意力、损失与模块；训练层再管理参数树、梯度和优化器。厂商 BLAS、FFT、图编译器和手写内核都作为可选实现接入。布局重排和临时空间计入成本。[oneDNN 布局传播](https://uxlfoundation.github.io/oneDNN/v3.10/page_memory_format_propagation_cpp.html)
 
-```taut
+```taut,ignore
 // 拟议的用户代码。科学计算由调用者选择确有必要的约束。
 let x = solve(a, b)?
 let r = norm(matvec(a, x) - b)
@@ -81,7 +81,7 @@ let totals = matmul(samples, weights, accumulate = Float64)
 
 业务默认写普通函数；部署方可请求计划和回执。下例中的 `score` 是一个纯计算图。选项沿用普通库记录和命名参数；API 名称供审阅。
 
-```taut
+```taut,ignore
 // 拟议。开发机和服务运行同一份 score。
 let y = score(input, weights)
 
@@ -129,7 +129,7 @@ let output = run.output
 
 建议初期以反向模式 VJP 覆盖训练核心算子。算子注册时声明可微输入、梯度 dtype、需要保存的值、重算条件和别名规则。广播的梯度须沿广播轴求和，重复 embedding 索引须累加。带最大值并列点、ReLU 零点和复数共轭的算子要有梯度约定。前向可执行但缺少梯度规则时，构建训练图应定位首个缺失节点。JVP、高阶导数和稀疏梯度可独立标记支持程度。[Taut 反向 autograd](../std/nn/autograd.taut) · [PyTorch 算子与梯度注册](https://docs.pytorch.org/docs/main/library.html)
 
-```taut
+```taut,ignore
 // 拟议。policy 由训练入口传入，网络层可以复用同一个 forward。
 let step_key = split_step_key(seed, global_step)
 let (loss_value, grads) = value_and_grad(loss, params, batch, step_key, policy)?

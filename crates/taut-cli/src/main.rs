@@ -1,3 +1,4 @@
+mod doctest;
 mod lsp;
 
 use std::env;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
         "cache" => cmd_cache(&args[2..]),
         "new" => cmd_new(&args[2..]),
         "doc" => cmd_doc(&args[2..]),
+        "doctest" => doctest::cmd_doctest(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "llm" => delegate_companion_bin("taut-llm", None, &args[2..]),
         "fmt" => cmd_fmt(&args[2..]),
@@ -124,6 +126,8 @@ USAGE:
                                                   Scaffold a new verified Taut project with tests & manifest
   taut doc <file_or_dir> [-o <dir>] [--format md|html|both]
                                                   Generate Markdown & HTML API reference from verified AST
+  taut doctest <file_or_dir>... [--check-only] [--verbose]
+                                                  Extract & verify (and run) Taut code blocks in Markdown & HTML docs
   taut bench <file.taut> [--iters <N>]             Compile with LLVM -O3 and run timed benchmark iterations
   taut llm <model.gguf> [--chat "..."|--serve 127.0.0.1:8080] [--max-vram-gb N] [--ctx 4096]
                                                   Run streaming GGUF LLM CLI or OpenAI `/v1/chat/completions` SSE server

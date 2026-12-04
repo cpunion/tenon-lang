@@ -93,7 +93,7 @@ fn stream_openui_from_llm(base_url Text, model Text, api_key Text, sys_prompt Te
             }
         }
     }
-    let _ = stream.close()
+    discard stream.close()
     if len(acc) == 0 {
         Err("empty SSE stream")
     } else {

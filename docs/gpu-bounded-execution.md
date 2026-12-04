@@ -27,11 +27,29 @@ Export certificates with `taut check --emit-proofs DIR FILE` and replay them wit
 
 ## Automatic hosted Float32 execution
 
-Import `std/gpu/runtime.taut`. A single-use chain of one or two dense Float32 layers in an ordinary `@gpu_graph` function can run through both Cranelift JIT and LLVM AOT. For example:
+Import `std.gpu.runtime` and `std.gpu.tensor`. A single-use chain of one or two dense Float32 layers in an ordinary `@gpu_graph` function can run through both Cranelift JIT and LLVM AOT. For example:
 
 ```taut
-let h = tg_relu(tg_add(tensor2d_matmul(a, w), bias))
-tensor2d_add_relu(tensor2d_matmul(h, w2), bias2)
+import std.gpu.runtime
+import std.gpu.tensor
+
+@gpu_graph
+pub fn two_layer_mlp(
+    a tensor.Tensor2D,
+    w tensor.Tensor2D,
+    bias tensor.Tensor2D,
+    w2 tensor.Tensor2D,
+    bias2 tensor.Tensor2D,
+) tensor.Tensor2D
+    requires a.rows <= 4096 && a.cols <= 4096 && w.cols <= 4096 && w2.cols <= 4096
+    requires a.cols == w.rows && (bias.rows == 1 || bias.rows == a.rows) && bias.cols == w.cols
+    requires w.cols == w2.rows && (bias2.rows == 1 || bias2.rows == a.rows) && bias2.cols == w2.cols
+    requires len(a.data) == a.rows * a.cols && len(w.data) == w.rows * w.cols && len(bias.data) == bias.rows * bias.cols
+    requires len(w2.data) == w2.rows * w2.cols && len(bias2.data) == bias2.rows * bias2.cols
+{
+    let h = tensor.tg_relu(tensor.tg_add(tensor.tensor2d_matmul(a, w), bias))
+    tensor.tensor2d_add_relu(tensor.tensor2d_matmul(h, w2), bias2)
+}
 ```
 
 The compiler recognizes the standard implementations in nested or named-intermediate form. Each layer accepts a row bias `[1,N]` or a full bias `[M,N]`. It checks the backing lengths and supports dimensions from 1 to 4096. The GPU performs a separate Float32 multiply and add for each dot-product term. Generic `tg_matmul` retains its wider CPU accumulator. The two-layer path keeps the intermediate on device and reads back only the final output.

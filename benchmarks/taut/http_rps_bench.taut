@@ -60,10 +60,10 @@ pub fn main() Int {
     let elapsed_ns = time_now_ns() - t0
 
     stop_flag.store(1, sync.ORDER_SEQ_CST)
-    let _ = srv_thread.join()
+    srv_thread.join()
 
     let elapsed_ms = if elapsed_ns / 1000000 > 0 { elapsed_ns / 1000000 } else { 1 }
     let rps = (ok_total * 1000000000) / (if elapsed_ns > 0 { elapsed_ns } else { 1 })
-    let _ = sys_write_stdout("HTTP/1.1 Keep-Alive 4-worker loopback: ok=" ++ text.int_to_text(ok_total) ++ " elapsed_ms=" ++ text.int_to_text(elapsed_ms) ++ " rps=" ++ text.int_to_text(rps) ++ "\n")
+    sys_write_stdout("HTTP/1.1 Keep-Alive 4-worker loopback: ok=" ++ text.int_to_text(ok_total) ++ " elapsed_ms=" ++ text.int_to_text(elapsed_ms) ++ " rps=" ++ text.int_to_text(rps) ++ "\n")
     if ok_total == per_worker * 4 { 0 } else { 1 }
 }

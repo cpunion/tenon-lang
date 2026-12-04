@@ -416,7 +416,7 @@ pub fn run_map_replay(n_events Int, lat_mode Int, inout hist_out List[Int]) Int 
                                 ask_depth[ctick] = ask_depth[ctick] - fr.filled_qty
                             }
                             if fr.remaining_qty == 0 {
-                                let _ = id_to_slot.remove(cur.id)
+                                id_to_slot.remove(cur.id)
                             }
                             book[sidx] = adjust_order_qty(cur, fr.remaining_qty)
                             rem -= fr.filled_qty
@@ -436,7 +436,7 @@ pub fn run_map_replay(n_events Int, lat_mode Int, inout hist_out List[Int]) Int 
                     } else {
                         ask_depth[ptick] = ask_depth[ptick] - prev.qty
                     }
-                    let _ = id_to_slot.remove(prev.id)
+                    id_to_slot.remove(prev.id)
                 }
                 book[ins] = Order { id = next_id, price = px, qty = rem, side = side }
                 id_to_slot.set(next_id, ins)
@@ -462,7 +462,7 @@ pub fn run_map_replay(n_events Int, lat_mode Int, inout hist_out List[Int]) Int 
                         ask_depth[ctick] = ask_depth[ctick] - fr.filled_qty
                     }
                     if fr.remaining_qty == 0 {
-                        let _ = id_to_slot.remove(cur.id)
+                        id_to_slot.remove(cur.id)
                     }
                     book[probe] = adjust_order_qty(cur, fr.remaining_qty)
                     checksum += fr.filled_qty * 5 + fee + fr.remaining_qty
@@ -484,7 +484,7 @@ pub fn run_map_replay(n_events Int, lat_mode Int, inout hist_out List[Int]) Int 
                             }
                             checksum += cur.qty * 7
                             book[slot] = adjust_order_qty(cur, 0)
-                            let _ = id_to_slot.remove(cur.id)
+                            id_to_slot.remove(cur.id)
                         }
                     }
                     None => {}
@@ -572,7 +572,7 @@ pub fn main() Int {
     let order_p99 = hist_percentile(single_hist, n_single_orders, 99, 100)
 
     let total_orders = n_throughput + n_batch_orders + n_single_orders
-    let _ = sys_write_stdout(
+    sys_write_stdout(
         "LOB mode=" ++ mode
         ++ " orders=" ++ text.int_to_text(n_throughput)
         ++ " total_orders=" ++ text.int_to_text(total_orders)

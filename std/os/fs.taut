@@ -165,7 +165,7 @@ impl ops.ByteWriter for File {
 impl ops.Drop for File {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = sys_fs_close(self.fd)
+            sys_fs_close(self.fd)
         }
     }
 }

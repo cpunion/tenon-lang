@@ -144,9 +144,9 @@ impl ops.StateMachine for BarrierProtocol {
                     return Err(ToolAlreadyDone)
                 }
                 var td = self.tool_done
-                let _ = td.insert(tid)
+                td.insert(tid)
                 var ib = self.inbox_tool_done
-                let _ = ib.insert(tid)
+                ib.insert(tid)
                 var next = self
                 mutate next {
                     next.tool_done = td

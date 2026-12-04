@@ -48,13 +48,13 @@ pub pure fn url_decode(s Text, plus_as_space Bool) Result[Text, Text] {
         let c = byte_at(s, i)
         if c == 37 { // '%'
             if i + 2 >= n {
-                let _ = tb.finish()
+                tb.finish()
                 return Err("truncated percent-encoding in URL")
             }
             let hi = hex_nibble(byte_at(s, i + 1))
             let lo = hex_nibble(byte_at(s, i + 2))
             if hi < 0 || lo < 0 {
-                let _ = tb.finish()
+                tb.finish()
                 return Err("invalid hex digit in URL percent-encoding")
             }
             tb.push_byte(((hi << 4) | lo) & 255)

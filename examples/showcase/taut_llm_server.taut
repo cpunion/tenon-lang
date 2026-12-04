@@ -42,9 +42,9 @@ fn send_http(fd Int, status Int, reason Text, ctype Text, body Text) {
         "\r\nAccess-Control-Allow-Headers: Content-Type, Authorization" ++
         "\r\nContent-Length: " ++ text.int_to_text(len(body)) ++
         "\r\nConnection: close\r\n\r\n"
-    let _ = write_all(fd, hdr)
+    write_all(fd, hdr)
     if len(body) > 0 {
-        let _ = write_all(fd, body)
+        write_all(fd, body)
     }
 }
 
@@ -179,9 +179,9 @@ pub fn main() Int {
     while true {
         let cfd = net_tcp_accept(lfd)
         if cfd < 0 { continue }
-        let _ = net_set_nodelay(cfd, true)
+        net_set_nodelay(cfd, true)
         match read_http_req(cfd) {
-            None => { let _ = net_close(cfd) }
+            None => { net_close(cfd) }
             Some(req) => {
                 req_count += 1
                 if req.method == "OPTIONS" {
@@ -207,7 +207,7 @@ pub fn main() Int {
                     let cid = "chatcmpl-" ++ text.int_to_text(req_count)
                     if stream {
                         let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-                        let _ = write_all(cfd, sse_hdr)
+                        write_all(cfd, sse_hdr)
                         let ptoks = model.tokenize(prompt, add_bos=true)
                         let t0 = ai.now_ms()
                         var tok = model.prefill(ptoks)
@@ -234,8 +234,8 @@ pub fn main() Int {
                         if dec_ms > 0.0 && g > 1 {
                             last_tps = ((g - 1) as Float) * 1000.0 / dec_ms
                         }
-                        let _ = write_all(cfd, "data: [DONE]\n\n")
-                        let _ = t0
+                        write_all(cfd, "data: [DONE]\n\n")
+                        t0
                     } else {
                         let out = model.generate(prompt, max_tokens=max_toks, temperature=0.0)
                         total_toks += len(out.tokens)
@@ -250,7 +250,7 @@ pub fn main() Int {
                 } else {
                     send_http(cfd, 404, "Not Found", "application/json", "{\"error\":\"not found\"}")
                 }
-                let _ = net_close(cfd)
+                net_close(cfd)
             }
         }
     }

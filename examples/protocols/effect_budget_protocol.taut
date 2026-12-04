@@ -263,7 +263,7 @@ impl ops.StateMachine for EffectBudget {
                     return Err(Disabled)
                 }
                 var ob = self.outbox
-                let _ = ob.insert(pack_outbox(KIND_MISSING, self.active_attempt, false, false))
+                ob.insert(pack_outbox(KIND_MISSING, self.active_attempt, false, false))
                 var next = self
                 mutate next {
                     next.effect_state = EffUnknown
@@ -276,7 +276,7 @@ impl ops.StateMachine for EffectBudget {
                     return Err(Disabled)
                 }
                 var ob = self.outbox
-                let _ = ob.insert(pack_outbox(KIND_CANCEL, 0, false, true))
+                ob.insert(pack_outbox(KIND_CANCEL, 0, false, true))
                 var next = self
                 mutate next {
                     next.effect_state = EffCancelled
@@ -414,7 +414,7 @@ impl ops.StateMachine for EffectBudget {
                     var next = self
                     if is_eff_dispatched(self.effect_state) && self.active_attempt == att {
                         var ob = self.outbox
-                        let _ = ob.insert(pack_outbox(KIND_LOCAL_DENY, att, false, true))
+                        ob.insert(pack_outbox(KIND_LOCAL_DENY, att, false, true))
                         mutate next {
                             next.effect_state = EffFailed
                             next.outbox = ob
@@ -463,7 +463,7 @@ impl ops.StateMachine for EffectBudget {
                     var next = self
                     if is_eff_dispatched(self.effect_state) && self.active_attempt == att {
                         var ob = self.outbox
-                        let _ = ob.insert(pack_outbox(KIND_LOCAL_DENY, att, false, true))
+                        ob.insert(pack_outbox(KIND_LOCAL_DENY, att, false, true))
                         mutate next {
                             next.effect_state = EffFailed
                             next.outbox = ob
@@ -518,8 +518,8 @@ impl ops.StateMachine for EffectBudget {
                 var next = self
                 if is_eff_dispatched(self.effect_state) && self.active_attempt == att {
                     var bw = self.business_winners
-                    let _ = bw.insert(att)
-                    let _ = ob.insert(pack_outbox(KIND_PRIMARY, att, false, false))
+                    bw.insert(att)
+                    ob.insert(pack_outbox(KIND_PRIMARY, att, false, false))
                     mutate next {
                         next.effect_state = EffSucceeded
                         next.business_winners = bw
@@ -528,7 +528,7 @@ impl ops.StateMachine for EffectBudget {
                         next.worker_attempt = watt
                     }
                 } else {
-                    let _ = ob.insert(pack_outbox(KIND_PRIMARY, att, true, false))
+                    ob.insert(pack_outbox(KIND_PRIMARY, att, true, false))
                     mutate next {
                         next.outbox = ob
                         next.worker_pc = wpc
@@ -565,7 +565,7 @@ impl ops.StateMachine for EffectBudget {
                 let ev_id = pack_ledger(kind, att)
 
                 var su = self.settled_unmarked
-                let _ = su.insert(item)
+                su.insert(item)
 
                 if self.ledger.contains(ev_id) && !self.allow_duplicate_settle {
                     // Production ON CONFLICT (ledger_event_id) DO NOTHING: idempotent no-op!
@@ -588,7 +588,7 @@ impl ops.StateMachine for EffectBudget {
                 let next_hold = if has_hold { 0 } else { self.rsv_hold }
 
                 var led = self.ledger
-                let _ = led.insert(ev_id)
+                led.insert(ev_id)
                 var next = self
                 mutate next {
                     next.ledger = led
@@ -607,7 +607,7 @@ impl ops.StateMachine for EffectBudget {
                     return Err(Disabled)
                 }
                 var su = self.settled_unmarked
-                let _ = su.remove(item)
+                su.remove(item)
                 var next = self
                 mutate next {
                     next.settled_unmarked = su
@@ -619,9 +619,9 @@ impl ops.StateMachine for EffectBudget {
                     return Err(Disabled)
                 }
                 var ob = self.outbox
-                let _ = ob.remove(item)
+                ob.remove(item)
                 var su = self.settled_unmarked
-                let _ = su.remove(item)
+                su.remove(item)
                 var next = self
                 mutate next {
                     next.outbox = ob

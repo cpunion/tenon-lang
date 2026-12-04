@@ -155,19 +155,19 @@ pub pure fn utf8_encode_char(cp Int) Result[Text, Text] {
     }
     let b = buf_new()
     if cp <= 127 {
-        let _ = buf_push_byte(b, cp)
+        buf_push_byte(b, cp)
     } else if cp <= 2047 {
-        let _ = buf_push_byte(b, 192 | (cp >> 6))
-        let _ = buf_push_byte(b, 128 | (cp & 63))
+        buf_push_byte(b, 192 | (cp >> 6))
+        buf_push_byte(b, 128 | (cp & 63))
     } else if cp <= 65535 {
-        let _ = buf_push_byte(b, 224 | (cp >> 12))
-        let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
-        let _ = buf_push_byte(b, 128 | (cp & 63))
+        buf_push_byte(b, 224 | (cp >> 12))
+        buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        buf_push_byte(b, 128 | (cp & 63))
     } else {
-        let _ = buf_push_byte(b, 240 | (cp >> 18))
-        let _ = buf_push_byte(b, 128 | ((cp >> 12) & 63))
-        let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
-        let _ = buf_push_byte(b, 128 | (cp & 63))
+        buf_push_byte(b, 240 | (cp >> 18))
+        buf_push_byte(b, 128 | ((cp >> 12) & 63))
+        buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        buf_push_byte(b, 128 | (cp & 63))
     }
     Ok(buf_finish(b))
 }
@@ -180,23 +180,23 @@ pub pure fn utf8_from_chars(cps List[Int]) Result[Text, Text] {
     while i < n {
         let cp = cps[i]
         if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
-            let _ = buf_finish(b)
+            buf_finish(b)
             return Err("invalid Unicode scalar value in list")
         }
         if cp <= 127 {
-            let _ = buf_push_byte(b, cp)
+            buf_push_byte(b, cp)
         } else if cp <= 2047 {
-            let _ = buf_push_byte(b, 192 | (cp >> 6))
-            let _ = buf_push_byte(b, 128 | (cp & 63))
+            buf_push_byte(b, 192 | (cp >> 6))
+            buf_push_byte(b, 128 | (cp & 63))
         } else if cp <= 65535 {
-            let _ = buf_push_byte(b, 224 | (cp >> 12))
-            let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
-            let _ = buf_push_byte(b, 128 | (cp & 63))
+            buf_push_byte(b, 224 | (cp >> 12))
+            buf_push_byte(b, 128 | ((cp >> 6) & 63))
+            buf_push_byte(b, 128 | (cp & 63))
         } else {
-            let _ = buf_push_byte(b, 240 | (cp >> 18))
-            let _ = buf_push_byte(b, 128 | ((cp >> 12) & 63))
-            let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
-            let _ = buf_push_byte(b, 128 | (cp & 63))
+            buf_push_byte(b, 240 | (cp >> 18))
+            buf_push_byte(b, 128 | ((cp >> 12) & 63))
+            buf_push_byte(b, 128 | ((cp >> 6) & 63))
+            buf_push_byte(b, 128 | (cp & 63))
         }
         i += 1
     }
@@ -241,19 +241,19 @@ pub pure fn utf8_slice_chars(s Text, start_cp types.NonNegative, end_cp types.No
 
 pure fn buf_push_utf8_cp(b Int, cp Int) {
     if cp <= 127 {
-        let _ = buf_push_byte(b, cp)
+        buf_push_byte(b, cp)
     } else if cp <= 2047 {
-        let _ = buf_push_byte(b, 192 | (cp >> 6))
-        let _ = buf_push_byte(b, 128 | (cp & 63))
+        buf_push_byte(b, 192 | (cp >> 6))
+        buf_push_byte(b, 128 | (cp & 63))
     } else if cp <= 65535 {
-        let _ = buf_push_byte(b, 224 | (cp >> 12))
-        let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
-        let _ = buf_push_byte(b, 128 | (cp & 63))
+        buf_push_byte(b, 224 | (cp >> 12))
+        buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        buf_push_byte(b, 128 | (cp & 63))
     } else {
-        let _ = buf_push_byte(b, 240 | (cp >> 18))
-        let _ = buf_push_byte(b, 128 | ((cp >> 12) & 63))
-        let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
-        let _ = buf_push_byte(b, 128 | (cp & 63))
+        buf_push_byte(b, 240 | (cp >> 18))
+        buf_push_byte(b, 128 | ((cp >> 12) & 63))
+        buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        buf_push_byte(b, 128 | (cp & 63))
     }
 }
 
@@ -362,7 +362,7 @@ pub pure fn utf8_case_fold(s Text) Result[Text, Text] {
                 i = nxt
             }
             None => {
-                let _ = buf_finish(b)
+                buf_finish(b)
                 return Err("invalid UTF-8 in utf8_case_fold")
             }
         }
@@ -418,7 +418,7 @@ pub pure fn utf8_to_upper(s Text) Result[Text, Text] {
                 i = nxt
             }
             None => {
-                let _ = buf_finish(b)
+                buf_finish(b)
                 return Err("invalid UTF-8 in utf8_to_upper")
             }
         }

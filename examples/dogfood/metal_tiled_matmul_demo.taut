@@ -35,7 +35,7 @@ pub fn tiled_matmul_4x4(
     let col = gpu_group_id_x() * 4 + lx
     tile_a[ly * 4 + lx] = a[row * (dims.k as Int) + lx]
     tile_b[ly * 4 + lx] = b[ly * (dims.n as Int) + col]
-    let _ = gpu_barrier()
+    gpu_barrier()
     var acc Float32 = 0.0 as Float32
     var p = 0
     while p < 4 {

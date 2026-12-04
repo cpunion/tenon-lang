@@ -239,10 +239,10 @@ pub fn vllm_prefill_seq(inout eng PureVllmEngine, inout req VllmReq) Bool {
     let x_dst = tensor_nn.GpuTensor.view_2d(eng.b_x, 0, tensor_nn.DTYPE_F32, n_new, eng.meta.d_model)
     let logits_dst = tensor_nn.GpuTensor.view_2d(eng.b_logits, 0, tensor_nn.DTYPE_F32, 1, eng.meta.vocab_size)
 
-    let _ = gpu_rt.gpu_cmd_begin()
+    gpu_rt.gpu_cmd_begin()
     let x = eng.model.embed.forward_batch(eng.ctx, eng.b_pids, n_new, x_dst)
     eng.model.forward_argmax(eng.ctx, x, logits_dst, true)
-    let _ = gpu_rt.gpu_cmd_commit_wait()
+    gpu_rt.gpu_cmd_commit_wait()
 
     let tok_out = gpu_rt.gpu_buf_read_i32(eng.ctx.b_tok, 0, 1)
     let first_tok = tok_out[0] as Int
@@ -322,14 +322,14 @@ pub fn vllm_decode_batch(inout eng PureVllmEngine, inout active List[VllmReq]) L
     let x_dst = tensor_nn.GpuTensor.view_2d(eng.b_x, 0, tensor_nn.DTYPE_F32, b, eng.meta.d_model)
     let logits_dst = tensor_nn.GpuTensor.view_2d(eng.b_logits, 0, tensor_nn.DTYPE_F32, b, eng.meta.vocab_size)
 
-    let _ = gpu_rt.gpu_cmd_begin()
+    gpu_rt.gpu_cmd_begin()
     let x = if b == 1 {
         eng.model.embed.forward_single(eng.ctx, tok_i32[0] as Int, x_dst)
     } else {
         eng.model.embed.forward_batch(eng.ctx, eng.b_pids, b, x_dst)
     }
     eng.model.forward_argmax(eng.ctx, x, logits_dst, false)
-    let _ = gpu_rt.gpu_cmd_commit_wait()
+    gpu_rt.gpu_cmd_commit_wait()
 
     let toks_i32 = gpu_rt.gpu_buf_read_i32(eng.ctx.b_tok, 0, b)
     let t1 = gpu_rt.gpu_now_ms()
@@ -390,9 +390,9 @@ fn vllm_send_http(fd Int, status Int, reason Text, ctype Text, body Text) {
         "\r\nAccess-Control-Allow-Origin: *" ++
         "\r\nContent-Length: " ++ txt.int_to_text(len(body)) ++
         "\r\nConnection: close\r\n\r\n"
-    let _ = vllm_write_all(fd, hdr)
+    vllm_write_all(fd, hdr)
     if len(body) > 0 {
-        let _ = vllm_write_all(fd, body)
+        vllm_write_all(fd, body)
     }
 }
 
@@ -417,7 +417,7 @@ fn vllm_send_sse_done(fd Int, req_id Int, is_comp Bool, prompt_toks Int, gen_tok
     } else {
         "data: {\"id\":\"chatcmpl-" ++ txt.int_to_text(req_id) ++ "\",\"object\":\"chat.completion.chunk\",\"model\":\"Llama-3.2-1B-Q8_0\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" ++ txt.int_to_text(prompt_toks) ++ ",\"completion_tokens\":" ++ txt.int_to_text(gen_toks) ++ ",\"total_tokens\":" ++ txt.int_to_text(prompt_toks + gen_toks) ++ "}}\n\ndata: [DONE]\n\n"
     }
-    let _ = vllm_write_all(fd, payload)
+    vllm_write_all(fd, payload)
 }
 
 fn vllm_send_final_json(fd Int, req_id Int, is_comp Bool, text Text, prompt_toks Int, gen_toks Int, cached_toks Int) {
@@ -534,9 +534,9 @@ pub fn run_pure_vllm_server() Int {
     }
     if vllm_prefill_seq(eng, w1) && vllm_prefill_seq(eng, w2) {
         var wb List[VllmReq] = [w1, w2]
-        let _ = vllm_decode_batch(eng, wb)
+        vllm_decode_batch(eng, wb)
         var wb1 List[VllmReq] = [wb[0]]
-        let _ = vllm_decode_batch(eng, wb1)
+        vllm_decode_batch(eng, wb1)
         vllm_scheduler.kv_pool_release_blocks(eng.pool, wb1[0].block_table)
         vllm_scheduler.kv_pool_release_blocks(eng.pool, wb[1].block_table)
     }
@@ -550,17 +550,17 @@ pub fn run_pure_vllm_server() Int {
         pure_vllm_free(eng)
         return 1
     }
-    let _ = net_set_nonblocking(lfd, true)
+    net_set_nonblocking(lfd, true)
     let reactor = match rct.reactor_open() {
         Ok(r) => r
         Err(e) => {
             io.println("REACTOR ERROR: " ++ e)
-            let _ = net_close(lfd)
+            net_close(lfd)
             pure_vllm_free(eng)
             return 1
         }
     }
-    let _ = reactor.register(lfd, rct.EVENT_READ, lfd)
+    reactor.register(lfd, rct.EVENT_READ, lfd)
     let port = net_tcp_local_port(lfd)
     let rss = gpu_rt.gpu_rss_mb()
     io.println("=== 100% PURE-TAUT vLLM ENGINE READY (`gpu_nn.taut` Sequential LlamaModel) ===")
@@ -576,15 +576,15 @@ pub fn run_pure_vllm_server() Int {
 
     while true {
         let wait_ms = if len(active) > 0 || len(waiting) > 0 || len(conns) > 0 { 0 } else { 5 }
-        let _ = reactor.wait(wait_ms, 64)
+        reactor.wait(wait_ms, 64)
 
         var acc_guard = 0
         while acc_guard < 64 {
             let cfd = net_tcp_accept(lfd)
             if cfd < 0 { break }
-            let _ = net_set_nonblocking(cfd, true)
-            let _ = net_set_nodelay(cfd, true)
-            let _ = reactor.register(cfd, rct.EVENT_READ, cfd)
+            net_set_nonblocking(cfd, true)
+            net_set_nodelay(cfd, true)
+            reactor.register(cfd, rct.EVENT_READ, cfd)
             conns = push(conns, PendingHttpConn { fd = cfd, buf = "" })
             acc_guard += 1
         }
@@ -610,12 +610,12 @@ pub fn run_pure_vllm_server() Int {
 
             match http.parse_http_request(c.buf) {
                 Some((hreq, _)) => {
-                    let _ = reactor.unregister(c.fd)
+                    reactor.unregister(c.fd)
                     let meth = hreq.method
                     let path = hreq.path
                     if meth == "OPTIONS" {
                         vllm_send_http(c.fd, 204, "No Content", "text/plain", "")
-                        let _ = net_close(c.fd)
+                        net_close(c.fd)
                     } else if meth == "GET" && path == "/health" {
                         let body = "{\"status\":\"ok\",\"engine\":\"pure-taut-vllm\",\"model\":\"Llama-3.2-1B-Q8_0\",\"rss_mb\":" ++
                             txt.int_to_text(gpu_rt.gpu_rss_mb()) ++ ",\"active\":" ++ txt.int_to_text(len(active)) ++
@@ -624,11 +624,11 @@ pub fn run_pure_vllm_server() Int {
                             ",\"blocks_total\":" ++ txt.int_to_text(eng.num_blocks) ++
                             ",\"prefix_hit_pct\":" ++ txt.int_to_text(vllm_scheduler.kv_pool_hit_rate_pct(eng.pool)) ++ "}"
                         vllm_send_http(c.fd, 200, "OK", "application/json", body)
-                        let _ = net_close(c.fd)
+                        net_close(c.fd)
                     } else if meth == "GET" && path == "/v1/models" {
                         let body = "{\"object\":\"list\",\"data\":[{\"id\":\"Llama-3.2-1B-Q8_0\",\"object\":\"model\",\"owned_by\":\"pure-taut-vllm\"}]}"
                         vllm_send_http(c.fd, 200, "OK", "application/json", body)
-                        let _ = net_close(c.fd)
+                        net_close(c.fd)
                     } else if meth == "GET" && path == "/metrics" {
                         let body = "{\"engine\":\"pure-taut-vllm\",\"total_reqs\":" ++ txt.int_to_text(eng.total_reqs) ++
                             ",\"total_gen_toks\":" ++ txt.int_to_text(eng.total_gen_toks) ++
@@ -640,7 +640,7 @@ pub fn run_pure_vllm_server() Int {
                             ",\"arena_peak_kb\":" ++ txt.int_to_text(eng.ctx.arena.peak_bytes / 1024) ++
                             ",\"rss_mb\":" ++ txt.int_to_text(gpu_rt.gpu_rss_mb()) ++ "}"
                         vllm_send_http(c.fd, 200, "OK", "application/json", body)
-                        let _ = net_close(c.fd)
+                        net_close(c.fd)
                     } else if meth == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions") {
                         let is_comp = path == "/v1/completions"
                         let (ptoks, max_t, is_stream) = parse_openai_req(eng.meta, hreq.body, is_comp)
@@ -663,13 +663,13 @@ pub fn run_pure_vllm_server() Int {
                         waiting = push(waiting, req)
                     } else {
                         vllm_send_http(c.fd, 404, "Not Found", "text/plain", "not found")
-                        let _ = net_close(c.fd)
+                        net_close(c.fd)
                     }
                 }
                 None => {
                     if closed {
-                        let _ = reactor.unregister(c.fd)
-                        let _ = net_close(c.fd)
+                        reactor.unregister(c.fd)
+                        net_close(c.fd)
                     } else {
                         next_conns = push(next_conns, c)
                     }
@@ -687,7 +687,7 @@ pub fn run_pure_vllm_server() Int {
                 eng.total_reqs += 1
                 let first_tok = r.last_tok
                 if r.stream {
-                    let _ = vllm_send_sse_headers(r.client_fd)
+                    vllm_send_sse_headers(r.client_fd)
                 }
                 if vllm_is_eos(eng.meta, first_tok) {
                     if r.stream {
@@ -695,13 +695,13 @@ pub fn run_pure_vllm_server() Int {
                     } else {
                         vllm_send_final_json(r.client_fd, r.req_id, r.is_comp, "", len(r.prompt_tokens), 0, r.cached_len)
                     }
-                    let _ = net_close(r.client_fd)
+                    net_close(r.client_fd)
                     vllm_scheduler.kv_pool_release_blocks(eng.pool, r.block_table)
                 } else {
                     r.gen_tokens = push(r.gen_tokens, first_tok)
                     eng.total_gen_toks += 1
                     if r.stream {
-                        let _ = vllm_send_sse_chunk(r.client_fd, r.req_id, r.is_comp, pure_gguf.gguf_decode_token(eng.meta, first_tok))
+                        vllm_send_sse_chunk(r.client_fd, r.req_id, r.is_comp, pure_gguf.gguf_decode_token(eng.meta, first_tok))
                     }
                     if len(r.gen_tokens) >= r.max_tokens {
                         if r.stream {
@@ -710,7 +710,7 @@ pub fn run_pure_vllm_server() Int {
                             let full_txt = decode_req_text(eng.meta, r.gen_tokens)
                             vllm_send_final_json(r.client_fd, r.req_id, r.is_comp, full_txt, len(r.prompt_tokens), len(r.gen_tokens), r.cached_len)
                         }
-                        let _ = net_close(r.client_fd)
+                        net_close(r.client_fd)
                         vllm_scheduler.kv_pool_release_blocks(eng.pool, r.block_table)
                     } else {
                         active = push(active, r)
@@ -750,7 +750,7 @@ pub fn run_pure_vllm_server() Int {
                             vllm_send_final_json(r.client_fd, r.req_id, r.is_comp, full_txt, len(r.prompt_tokens), len(r.gen_tokens), r.cached_len)
                         }
                     }
-                    let _ = net_close(r.client_fd)
+                    net_close(r.client_fd)
                     vllm_scheduler.kv_pool_release_blocks(eng.pool, r.block_table)
                 } else {
                     next_active = push(next_active, r)
@@ -762,7 +762,7 @@ pub fn run_pure_vllm_server() Int {
     }
 
     reactor.close()
-    let _ = net_close(lfd)
+    net_close(lfd)
     pure_vllm_free(eng)
     0
 }
@@ -895,8 +895,8 @@ pub fn run_pure_vllm_bench() Int {
         "In two concise sentences, explain why zero-copy mmap accelerates model cold start.",
     ]
 
-    let _ = run_batch_level(eng, sys_msg, prompts, 1, 8, true)
-    let _ = run_batch_level(eng, sys_msg, prompts, 4, 8, true)
+    run_batch_level(eng, sys_msg, prompts, 1, 8, true)
+    run_batch_level(eng, sys_msg, prompts, 4, 8, true)
 
     io.println("=== 100% PURE-TAUT vLLM (`gpu_nn.taut` Sequential LlamaModel + PagedAttention + Radix Prefix Cache) ===")
     io.println("GPU: " ++ gpu_rt.gpu_device_name() ++ " | Load: " ++ vllm_fmt1(load_ms) ++ " ms | Blocks: " ++

@@ -106,7 +106,7 @@ impl GpuGraphPlan {
     pub fn zero1_saved_bytes(inout self) Int { unsafe { tn_metal_plan_info(self.handle, 8) } }
 
     pub fn destroy(self) {
-        let _ = unsafe { tn_metal_plan_free(self.handle) }
+        unsafe { tn_metal_plan_free(self.handle) }
     }
 }
 
@@ -208,7 +208,7 @@ impl GpuBuffer {
 
     /// Consumes `self` (by-value) and releases the underlying Metal `MTLBuffer`.
     pub fn destroy(self) {
-        let _ = unsafe { tn_metal_buf_free(self.handle) }
+        unsafe { tn_metal_buf_free(self.handle) }
     }
 }
 
@@ -254,7 +254,7 @@ impl GpuComputePipeline {
 
     /// Consumes `self` and releases the Metal compute pipeline state.
     pub fn destroy(self) {
-        let _ = unsafe { tn_metal_pipe_free(self.handle) }
+        unsafe { tn_metal_pipe_free(self.handle) }
     }
 }
 
@@ -291,7 +291,7 @@ impl GpuQuadPass {
     pub fn submit_offscreen(self, width Int where 1 <= self && self <= 4096, height Int where 1 <= self && self <= 4096) Bytes {
         let total = width * height * 4
         var rgba = bytes_filled(total, 0)
-        let _ = unsafe {
+        unsafe {
             tn_metal_render_quads_offscreen(
                 list_data_ptr(self.floats),
                 self.quad_count,

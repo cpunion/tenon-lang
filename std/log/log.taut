@@ -33,17 +33,17 @@ pure fn log_json_escape(s Text) Text {
     while i < n {
         let ch = byte_at(s, i)
         if ch == 34 {
-            let _ = buf_push_str(b, "\\\"")
+            buf_push_str(b, "\\\"")
         } else if ch == 92 {
-            let _ = buf_push_str(b, "\\\\")
+            buf_push_str(b, "\\\\")
         } else if ch == 10 {
-            let _ = buf_push_str(b, "\\n")
+            buf_push_str(b, "\\n")
         } else if ch == 13 {
-            let _ = buf_push_str(b, "\\r")
+            buf_push_str(b, "\\r")
         } else if ch == 9 {
-            let _ = buf_push_str(b, "\\t")
+            buf_push_str(b, "\\t")
         } else {
-            let _ = buf_push_byte(b, ch)
+            buf_push_byte(b, ch)
         }
         i += 1
     }
@@ -93,41 +93,41 @@ impl Logger {
         let nf = len(fields)
         let b = buf_new()
         if self.use_json {
-            let _ = buf_push_str(b, "{\"ts\":\"")
-            let _ = buf_push_str(b, ts)
-            let _ = buf_push_str(b, "\",\"level\":\"")
-            let _ = buf_push_str(b, lvl)
-            let _ = buf_push_str(b, "\",\"service\":\"")
-            let _ = buf_push_str(b, log_json_escape(self.service))
-            let _ = buf_push_str(b, "\",\"msg\":\"")
-            let _ = buf_push_str(b, log_json_escape(msg))
-            let _ = buf_push_str(b, "\"")
+            buf_push_str(b, "{\"ts\":\"")
+            buf_push_str(b, ts)
+            buf_push_str(b, "\",\"level\":\"")
+            buf_push_str(b, lvl)
+            buf_push_str(b, "\",\"service\":\"")
+            buf_push_str(b, log_json_escape(self.service))
+            buf_push_str(b, "\",\"msg\":\"")
+            buf_push_str(b, log_json_escape(msg))
+            buf_push_str(b, "\"")
             var i = 0
             while i < nf {
                 let (k, v) = fields[i]
-                let _ = buf_push_str(b, ",\"")
-                let _ = buf_push_str(b, log_json_escape(k))
-                let _ = buf_push_str(b, "\":\"")
-                let _ = buf_push_str(b, log_json_escape(v))
-                let _ = buf_push_str(b, "\"")
+                buf_push_str(b, ",\"")
+                buf_push_str(b, log_json_escape(k))
+                buf_push_str(b, "\":\"")
+                buf_push_str(b, log_json_escape(v))
+                buf_push_str(b, "\"")
                 i += 1
             }
-            let _ = buf_push_str(b, "}")
+            buf_push_str(b, "}")
         } else {
-            let _ = buf_push_str(b, ts)
-            let _ = buf_push_str(b, " [")
-            let _ = buf_push_str(b, lvl)
-            let _ = buf_push_str(b, "] ")
-            let _ = buf_push_str(b, self.service)
-            let _ = buf_push_str(b, ": ")
-            let _ = buf_push_str(b, msg)
+            buf_push_str(b, ts)
+            buf_push_str(b, " [")
+            buf_push_str(b, lvl)
+            buf_push_str(b, "] ")
+            buf_push_str(b, self.service)
+            buf_push_str(b, ": ")
+            buf_push_str(b, msg)
             var i = 0
             while i < nf {
                 let (k, v) = fields[i]
-                let _ = buf_push_str(b, " ")
-                let _ = buf_push_str(b, k)
-                let _ = buf_push_str(b, "=")
-                let _ = buf_push_str(b, v)
+                buf_push_str(b, " ")
+                buf_push_str(b, k)
+                buf_push_str(b, "=")
+                buf_push_str(b, v)
                 i += 1
             }
         }
@@ -139,7 +139,7 @@ impl Logger {
             return
         }
         let now_s = time_now_ms() / 1000
-        let _ = io.println(self.format_record(now_s, level, msg, fields))
+        io.println(self.format_record(now_s, level, msg, fields))
     }
 
     pub fn debug(self, msg Text) {

@@ -1085,7 +1085,7 @@ fn expand_block(
                 expand_expr(ctx, e, type_params, var_types, depth)?;
                 new_stmts.push(s);
             }
-            Stmt::Expr { expr, span } => {
+            Stmt::Expr { expr, span, .. } => {
                 // If `comptime for` is a statement, unroll into flat statements directly!
                 if let ExprKind::ComptimeFor { binding, iter, body } = &expr.kind {
                     if !expr_mentions_type_params(iter, type_params) {
@@ -1373,6 +1373,7 @@ fn expand_comptime_for_stmts(
             let sp = tail.span;
             out.push(Stmt::Expr {
                 expr: *tail,
+                is_discard: false,
                 span: sp,
             });
         }
@@ -2084,7 +2085,7 @@ impl<'a> Evaluator<'a> {
                         stmts.extend(sub.stmts);
                         if let Some(t) = sub.tail {
                             let sp = t.span;
-                            stmts.push(Stmt::Expr { expr: *t, span: sp });
+                            stmts.push(Stmt::Expr { expr: *t, is_discard: false, span: sp });
                         }
                     }
                     if let Some(p) = prev {
@@ -2112,7 +2113,7 @@ impl<'a> Evaluator<'a> {
                         stmts.extend(sub.stmts);
                         if let Some(t) = sub.tail {
                             let sp = t.span;
-                            stmts.push(Stmt::Expr { expr: *t, span: sp });
+                            stmts.push(Stmt::Expr { expr: *t, is_discard: false, span: sp });
                         }
                     } else if let Some(eb) = else_branch {
                         let mut eb_cloned = (**eb).clone();
@@ -2121,12 +2122,13 @@ impl<'a> Evaluator<'a> {
                             stmts.extend(b.stmts);
                             if let Some(t) = b.tail {
                                 let sp = t.span;
-                                stmts.push(Stmt::Expr { expr: *t, span: sp });
+                                stmts.push(Stmt::Expr { expr: *t, is_discard: false, span: sp });
                             }
                         } else {
                             let sp = eb_cloned.span;
                             stmts.push(Stmt::Expr {
                                 expr: eb_cloned,
+                                is_discard: false,
                                 span: sp,
                             });
                         }

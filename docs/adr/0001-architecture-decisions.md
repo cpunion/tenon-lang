@@ -30,7 +30,7 @@
 
 后续全部规范、示例代码与解析器均严格遵循以下 `loom/Go` 风格语法约定：
 
-```taut
+```taut,ignore
 // 1. 精化类型别名与零开销名义包装（单字段 record；详见 ADR-0006 语法收敛）
 pub type Amount = Int64 where self > 0
 pub record OrderId { raw Int64 where self > 0 }

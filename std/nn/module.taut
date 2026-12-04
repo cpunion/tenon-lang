@@ -236,7 +236,7 @@ impl MixedPrecisionLinear {
             wf16 = push(wf16, mw[i] as Float16)
             i += 1
         }
-        let _ = mutex_set(self.weight_f16, wf16)
+        mutex_set(self.weight_f16, wf16)
 
         let mb = self.bias.data()
         var bf16 List[Float16] = []
@@ -245,7 +245,7 @@ impl MixedPrecisionLinear {
             bf16 = push(bf16, mb[j] as Float16)
             j += 1
         }
-        let _ = mutex_set(self.bias_f16, bf16)
+        mutex_set(self.bias_f16, bf16)
     }
 
     pub fn weight_f16_len(self) Int {
@@ -358,7 +358,7 @@ impl AdamW {
             let wd types.NonNegFloat = if pd.rows == 1 { 0.0 } else { self.weight_decay }
             tensor.adamw_step(pd.data, pd.grad, st, self.lr, self.beta1, self.beta2, self.eps, wd)
             self.states[i] = st
-            let _ = mutex_set(self.params[i].cell, pd)
+            mutex_set(self.params[i].cell, pd)
             i += 1
         }
     }
@@ -409,7 +409,7 @@ impl SGD {
             var pd = mutex_get(self.params[i].cell)
             let wd types.NonNegFloat = if pd.rows == 1 { 0.0 } else { self.weight_decay }
             tensor.sgd_step(pd.data, pd.grad, self.lr, wd)
-            let _ = mutex_set(self.params[i].cell, pd)
+            mutex_set(self.params[i].cell, pd)
             i += 1
         }
     }
@@ -438,7 +438,7 @@ fn unscale_param_list(params List[autograd.Parameter], cur_scale tensor.PosFloat
             pd.grad[j] = v
             j += 1
         }
-        let _ = mutex_set(params[i].cell, pd)
+        mutex_set(params[i].cell, pd)
         i += 1
     }
     !overflow

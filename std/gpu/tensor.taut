@@ -512,7 +512,7 @@ pure fn _tg_gqa_attention_impl[DType](q Tensor2D[DType], k Tensor2D[DType], v Te
     var out List[DType] = list_filled(count, q.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(k.data) != s * dk || len(v.data) != s * dk {
-            let _ = tg_host_unsupported("tg_gqa_attention: invalid input length")
+            tg_host_unsupported("tg_gqa_attention: invalid input length")
             return q
         }
         let width = if dk >= 64 && dk % 64 == 0 { 64 } else { dk }
@@ -567,7 +567,7 @@ pure fn _tg_gqa_attention_impl[DType](q Tensor2D[DType], k Tensor2D[DType], v Te
             }
             row += 1
         }
-    } else { let _ = tg_host_unsupported("tg_gqa_attention") }
+    } else { tg_host_unsupported("tg_gqa_attention") }
     Tensor2D { rows = s, cols = dq, data = out }
 }
 
@@ -581,7 +581,7 @@ pub pure fn tg_rmsnorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DT
     var out List[DType] = list_filled(count, x.data[0])
     comptime if (type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float32" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(nw.data) != x.cols {
-            let _ = tg_host_unsupported("tg_rmsnorm: invalid weight length")
+            tg_host_unsupported("tg_rmsnorm: invalid weight length")
             return x
         }
         var row = 0
@@ -620,7 +620,7 @@ pub pure fn tg_rmsnorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DT
             }
             row += 1
         }
-    } else { let _ = tg_host_unsupported("tg_rmsnorm") }
+    } else { tg_host_unsupported("tg_rmsnorm") }
     Tensor2D { rows = x.rows, cols = x.cols, data = out }
 }
 
@@ -654,7 +654,7 @@ pub pure fn tg_matmul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DTyp
             i += 1
         }
     } else {
-        let _ = tg_host_unsupported("tg_matmul")
+        tg_host_unsupported("tg_matmul")
     }
     Tensor2D { rows = m, cols = n, data = out }
 }
@@ -691,7 +691,7 @@ pub pure fn tg_qmatmul[ActDType, WeightDType](a Tensor2D[ActDType], b Tensor2D[W
             i += 1
         }
     } else {
-        let _ = tg_host_unsupported("tg_qmatmul")
+        tg_host_unsupported("tg_qmatmul")
     }
     Tensor2D { rows = m, cols = n, data = out }
 }
@@ -733,7 +733,7 @@ pub pure fn tg_rope[DType](x Tensor2D[DType]) Tensor2D[DType]
             }
             row += 1
         }
-    } else { let _ = tg_host_unsupported("tg_rope") }
+    } else { tg_host_unsupported("tg_rope") }
     Tensor2D { rows = rows, cols = cols, data = out }
 }
 
@@ -755,7 +755,7 @@ pub pure fn tg_swiglu[DType](gate Tensor2D[DType], up Tensor2D[DType]) Tensor2D[
     var out List[DType] = list_filled(count, gate.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(up.data) != count {
-            let _ = tg_host_unsupported("tg_swiglu: invalid input length")
+            tg_host_unsupported("tg_swiglu: invalid input length")
             return gate
         }
         var i = 0
@@ -765,7 +765,7 @@ pub pure fn tg_swiglu[DType](gate Tensor2D[DType], up Tensor2D[DType]) Tensor2D[
             out[i] = (silu_g * (up.data[i] as Float)) as DType
             i += 1
         }
-    } else { let _ = tg_host_unsupported("tg_swiglu") }
+    } else { tg_host_unsupported("tg_swiglu") }
     Tensor2D { rows = gate.rows, cols = gate.cols, data = out }
 }
 
@@ -778,7 +778,7 @@ pub pure fn tg_add[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     var data List[DType] = list_filled(count, a.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(b.data) != b.rows*b.cols {
-            let _ = tg_host_unsupported("tg_add: invalid input length")
+            tg_host_unsupported("tg_add: invalid input length")
             return a
         }
         var i = 0
@@ -787,7 +787,7 @@ pub pure fn tg_add[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
             data[i] = ((a.data[i] as Float) + (b.data[j] as Float)) as DType
             i += 1
         }
-    } else { let _ = tg_host_unsupported("tg_add") }
+    } else { tg_host_unsupported("tg_add") }
     Tensor2D { rows = a.rows, cols = a.cols, data = data }
 }
 
@@ -800,7 +800,7 @@ pub pure fn tg_mul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     var data List[DType] = list_filled(count, a.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(b.data) != count {
-            let _ = tg_host_unsupported("tg_mul: invalid input length")
+            tg_host_unsupported("tg_mul: invalid input length")
             return a
         }
         var i = 0
@@ -808,7 +808,7 @@ pub pure fn tg_mul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
             data[i] = ((a.data[i] as Float) * (b.data[i] as Float)) as DType
             i += 1
         }
-    } else { let _ = tg_host_unsupported("tg_mul") }
+    } else { tg_host_unsupported("tg_mul") }
     Tensor2D { rows = a.rows, cols = a.cols, data = data }
 }
 
@@ -826,7 +826,7 @@ pub pure fn tg_silu[DType](x Tensor2D[DType]) Tensor2D[DType]
             data[i] = (v / (1.0 + _tg_exp_f64(-v))) as DType
             i += 1
         }
-    } else { let _ = tg_host_unsupported("tg_silu") }
+    } else { tg_host_unsupported("tg_silu") }
     Tensor2D { rows = x.rows, cols = x.cols, data = data }
 }
 
@@ -844,7 +844,7 @@ pub pure fn tg_relu[DType](x Tensor2D[DType]) Tensor2D[DType]
             data[i] = (if v > 0.0 { v } else { 0.0 }) as DType
             i += 1
         }
-    } else { let _ = tg_host_unsupported("tg_relu") }
+    } else { tg_host_unsupported("tg_relu") }
     Tensor2D { rows = x.rows, cols = x.cols, data = data }
 }
 
@@ -865,7 +865,7 @@ pub pure fn tg_gelu[DType](x Tensor2D[DType]) Tensor2D[DType]
             data[i] = (0.5 * v * (1.0 + th)) as DType
             i += 1
         }
-    } else { let _ = tg_host_unsupported("tg_gelu") }
+    } else { tg_host_unsupported("tg_gelu") }
     Tensor2D { rows = x.rows, cols = x.cols, data = data }
 }
 
@@ -878,7 +878,7 @@ pub pure fn tg_sub[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     var data List[DType] = list_filled(count, a.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(b.data) != count {
-            let _ = tg_host_unsupported("tg_sub: invalid input length")
+            tg_host_unsupported("tg_sub: invalid input length")
             return a
         }
         var i = 0
@@ -886,7 +886,7 @@ pub pure fn tg_sub[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
             data[i] = ((a.data[i] as Float) - (b.data[i] as Float)) as DType
             i += 1
         }
-    } else { let _ = tg_host_unsupported("tg_sub") }
+    } else { tg_host_unsupported("tg_sub") }
     Tensor2D { rows = a.rows, cols = a.cols, data = data }
 }
 
@@ -912,7 +912,7 @@ pub pure fn tg_scale[DType](x Tensor2D[DType], factor Float) Tensor2D[DType]
                 data[i] = ((x.data[i] as Float32) * scale) as DType
                 i += 1
             }
-        } else { let _ = tg_host_unsupported("tg_scale") }
+        } else { tg_host_unsupported("tg_scale") }
     }
     Tensor2D { rows = x.rows, cols = x.cols, data = data }
 }
@@ -926,7 +926,7 @@ pub pure fn tg_layernorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[
     var out List[DType] = list_filled(count, x.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(nw.data) != x.cols {
-            let _ = tg_host_unsupported("tg_layernorm: invalid weight length")
+            tg_host_unsupported("tg_layernorm: invalid weight length")
             return x
         }
         var row = 0
@@ -955,7 +955,7 @@ pub pure fn tg_layernorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[
             }
             row += 1
         }
-    } else { let _ = tg_host_unsupported("tg_layernorm") }
+    } else { tg_host_unsupported("tg_layernorm") }
     Tensor2D { rows = x.rows, cols = x.cols, data = out }
 }
 
@@ -992,7 +992,7 @@ pub pure fn tg_softmax[DType](x Tensor2D[DType]) Tensor2D[DType]
             }
             row += 1
         }
-    } else { let _ = tg_host_unsupported("tg_softmax") }
+    } else { tg_host_unsupported("tg_softmax") }
     Tensor2D { rows = x.rows, cols = x.cols, data = out }
 }
 
@@ -1028,7 +1028,7 @@ pub pure fn tg_ragged_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], valid_
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
-    let _ = valid_pct
+    valid_pct
     tg_matmul(a, b)
 }
 
@@ -1037,8 +1037,8 @@ pub pure fn tg_block_sparse_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], 
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
-    let _ = density_pct
-    let _ = block_size
+    density_pct
+    block_size
     tg_matmul(a, b)
 }
 
@@ -1071,7 +1071,7 @@ pub pure fn tg_qkv_proj[DType](
     var out List[DType] = list_filled(total, x.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(wq.data) != k * d || len(wk.data) != k * d || len(wv.data) != k * d {
-            let _ = tg_host_unsupported("tg_qkv_proj: invalid weight length")
+            tg_host_unsupported("tg_qkv_proj: invalid weight length")
             return Tensor2D { rows = m, cols = out_cols, data = out }
         }
         var r = 0
@@ -1096,7 +1096,7 @@ pub pure fn tg_qkv_proj[DType](
             }
             r += 1
         }
-    } else { let _ = tg_host_unsupported("tg_qkv_proj") }
+    } else { tg_host_unsupported("tg_qkv_proj") }
     Tensor2D { rows = m, cols = out_cols, data = out }
 }
 
@@ -1117,7 +1117,7 @@ pub pure fn tg_adamw_step[DType](
     var out List[DType] = list_filled(count, param.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(grad.data) != count || len(m.data) != count || len(v.data) != count {
-            let _ = tg_host_unsupported("tg_adamw_step: invalid input length")
+            tg_host_unsupported("tg_adamw_step: invalid input length")
             return param
         }
         var i = 0
@@ -1130,7 +1130,7 @@ pub pure fn tg_adamw_step[DType](
             out[i] = upd as DType
             i += 1
         }
-    } else { let _ = tg_host_unsupported("tg_adamw_step") }
+    } else { tg_host_unsupported("tg_adamw_step") }
     Tensor2D { rows = param.rows, cols = param.cols, data = out }
 }
 
@@ -1147,7 +1147,7 @@ pub pure fn tg_cross_entropy[DType](
     var out List[DType] = list_filled(count, probs.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(targets.data) != logits.rows {
-            let _ = tg_host_unsupported("tg_cross_entropy: invalid target length")
+            tg_host_unsupported("tg_cross_entropy: invalid target length")
             return logits
         }
         var r = 0
@@ -1163,7 +1163,7 @@ pub pure fn tg_cross_entropy[DType](
             }
             r += 1
         }
-    } else { let _ = tg_host_unsupported("tg_cross_entropy") }
+    } else { tg_host_unsupported("tg_cross_entropy") }
     Tensor2D { rows = logits.rows, cols = logits.cols, data = out }
 }
 
@@ -1206,7 +1206,7 @@ pub pure fn tg_conv2d_3x3[DType](
     var out List[DType] = list_filled(total, x.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(w.data) != w.rows * cout || in_h <= 0 || in_w <= 0 {
-            let _ = tg_host_unsupported("tg_conv2d_3x3: invalid dimensions")
+            tg_host_unsupported("tg_conv2d_3x3: invalid dimensions")
             return Tensor2D { rows = x.rows, cols = cout, data = out }
         }
         var oh = 0
@@ -1246,7 +1246,7 @@ pub pure fn tg_conv2d_3x3[DType](
             }
             oh += 1
         }
-    } else { let _ = tg_host_unsupported("tg_conv2d_3x3") }
+    } else { tg_host_unsupported("tg_conv2d_3x3") }
     Tensor2D { rows = x.rows, cols = cout, data = out }
 }
 
@@ -1259,7 +1259,7 @@ pub pure fn tg_scan[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     var out List[DType] = list_filled(count, a.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
         if len(b.data) != count {
-            let _ = tg_host_unsupported("tg_scan: invalid input length")
+            tg_host_unsupported("tg_scan: invalid input length")
             return a
         }
         var r = 0
@@ -1274,6 +1274,6 @@ pub pure fn tg_scan[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
             }
             r += 1
         }
-    } else { let _ = tg_host_unsupported("tg_scan") }
+    } else { tg_host_unsupported("tg_scan") }
     Tensor2D { rows = a.rows, cols = a.cols, data = out }
 }

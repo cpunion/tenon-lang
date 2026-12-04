@@ -9897,3 +9897,116 @@ pub fn main() Int / io {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn implicit_discard_and_must_use_jit_aot_zero_leak_parity() {
+    let src = r#"
+@must_use("check error code")
+pub type Errno = Int
+
+pub fn alloc_text(tag Text) Text {
+    "heap-" ++ tag ++ "-value"
+}
+
+pub fn alloc_list(n Int) List[Int] {
+    var xs List[Int] = []
+    var i = 0
+    while i < n {
+        xs = push(xs, i * 10)
+        i += 1
+    }
+    xs
+}
+
+pub fn fallible_heap(ok Bool) Result[Text, Text] {
+    if ok {
+        Ok("ok-" ++ "payload")
+    } else {
+        Err("err-" ++ "payload")
+    }
+}
+
+pub fn get_errno(v Int) Errno { v }
+
+pub fn unit_implicit_tail(tag Text) {
+    alloc_text("mid-" ++ tag)
+    alloc_list(4)
+    discard fallible_heap(true)
+    discard fallible_heap(false)
+    discard get_errno(0)
+    alloc_text("tail-" ++ tag)
+}
+
+pub fn unit_explicit_tail() Unit {
+    alloc_list(3)
+    alloc_text("explicit-unit-tail")
+}
+
+pub fn main() Int / io {
+    unit_implicit_tail("a")
+    unit_explicit_tail()
+    alloc_text("stmt-drop")
+    alloc_list(5)
+    if true { alloc_text("one-armed-if") }
+    if true { alloc_text("mixed-then") } else { 42 }
+    if false { alloc_text("mixed-else") } else { 42 }
+    let opt Option[Text] = Some("matched")
+    match opt {
+        Some(s) => alloc_text(s)
+        None => 0
+    }
+    discard fallible_heap(true)
+    discard fallible_heap(false)
+    print("discard-ok")
+    77
+}
+"#;
+    let prog = taut_syntax::parse(src).expect("parse implicit discard parity test");
+    let rep = taut_verify::check_program(&prog);
+    assert!(
+        rep.ok,
+        "verify implicit discard parity test failed: {:?}",
+        rep.diagnostics
+    );
+
+    // 1. Cranelift JIT + Perceus leak check (`live_objects == 0` when dropping heap Text/List/Result!)
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        taut_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile implicit discard");
+        let rv = jit.call_0("main").expect("JIT run implicit discard");
+        assert_eq!(rv, 77);
+        let stats = taut_rt::perceus::snapshot_stats();
+        assert_eq!(
+            stats.live_objects, 0,
+            "JIT implicit discard leaked Perceus objects: {:?}",
+            stats
+        );
+    }
+
+    // 2. LLVM AOT -O2 + exact stdout + Perceus leak check (`live_objects == 0`)
+    let aot_bin = std::env::temp_dir().join(format!(
+        "taut_implicit_discard_aot_{}",
+        std::process::id()
+    ));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &aot_bin, &opts).expect("AOT implicit discard");
+    let _ = fs::remove_file(&aot_bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && aot_out.contains("discard-ok\n")
+            && aot_out.contains("main() => 77")
+            && aot_out.contains("live_objects=0"),
+        "AOT implicit discard mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

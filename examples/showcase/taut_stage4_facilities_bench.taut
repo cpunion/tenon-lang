@@ -266,20 +266,20 @@ fn main() Int {
     var o4k1 = gpu.GpuBuffer.uninit(4096 * 4096 * 2)
 
     var p_swz0 = gpu.GpuGraphPlan.compile(msl_no_swz, pln_no_swz, "gemm_4096")
-    let _ = p_swz0.bind_input(0, ba4k)
-    let _ = p_swz0.bind_input(1, bb4k)
-    let _ = p_swz0.bind_output(0, o4k0)
+    p_swz0.bind_input(0, ba4k)
+    p_swz0.bind_input(1, bb4k)
+    p_swz0.bind_output(0, o4k0)
     let swz_ms0 = p_swz0.bench_ms(2, 8)
     var h4k0 List[Float16] = list_filled(4096 * 4096, 0.0 as Float16)
-    let _ = o4k0.read_into_f16(h4k0)
+    o4k0.read_into_f16(h4k0)
 
     var p_swz1 = gpu.GpuGraphPlan.compile(msl_all, pln_all, "gemm_4096")
-    let _ = p_swz1.bind_input(0, ba4k)
-    let _ = p_swz1.bind_input(1, bb4k)
-    let _ = p_swz1.bind_output(0, o4k1)
+    p_swz1.bind_input(0, ba4k)
+    p_swz1.bind_input(1, bb4k)
+    p_swz1.bind_output(0, o4k1)
     let swz_ms1 = p_swz1.bench_ms(2, 8)
     var h4k1 List[Float16] = list_filled(4096 * 4096, 0.0 as Float16)
-    let _ = o4k1.read_into_f16(h4k1)
+    o4k1.read_into_f16(h4k1)
     let swz_err = verify_matmul_sample(a4k, b4k, h4k1, 4096, 4096, 4096, 2, 16)
     let swz_diff = max_diff_f16(h4k0, h4k1, 4096 * 16)
     assert(swz_err < 0.25 && swz_diff < 0.01)
@@ -309,18 +309,18 @@ fn main() Int {
     var qo1 = gpu.GpuBuffer.uninit(512 * 6144 * 2)
 
     var p_hp0 = gpu.GpuGraphPlan.compile(msl_no_hpack, pln_no_hpack, "qkv_proj_512")
-    let _ = p_hp0.bind_input(0, bqx); let _ = p_hp0.bind_input(1, bqwq); let _ = p_hp0.bind_input(2, bqwk); let _ = p_hp0.bind_input(3, bqwv)
-    let _ = p_hp0.bind_output(0, qo0)
+    p_hp0.bind_input(0, bqx); p_hp0.bind_input(1, bqwq); p_hp0.bind_input(2, bqwk); p_hp0.bind_input(3, bqwv)
+    p_hp0.bind_output(0, qo0)
     let hp_ms0 = p_hp0.bench_ms(4, 25)
     var qh0 List[Float16] = list_filled(512 * 6144, 0.0 as Float16)
-    let _ = qo0.read_into_f16(qh0)
+    qo0.read_into_f16(qh0)
 
     var p_hp1 = gpu.GpuGraphPlan.compile(msl_all, pln_all, "qkv_proj_512")
-    let _ = p_hp1.bind_input(0, bqx); let _ = p_hp1.bind_input(1, bqwq); let _ = p_hp1.bind_input(2, bqwk); let _ = p_hp1.bind_input(3, bqwv)
-    let _ = p_hp1.bind_output(0, qo1)
+    p_hp1.bind_input(0, bqx); p_hp1.bind_input(1, bqwq); p_hp1.bind_input(2, bqwk); p_hp1.bind_input(3, bqwv)
+    p_hp1.bind_output(0, qo1)
     let hp_ms1 = p_hp1.bench_ms(4, 25)
     var qh1 List[Float16] = list_filled(512 * 6144, 0.0 as Float16)
-    let _ = qo1.read_into_f16(qh1)
+    qo1.read_into_f16(qh1)
     let hp_diff = max_diff_f16(qh0, qh1, 512 * 6144)
     assert(hp_diff < 0.02)
     let flops_qkv = 2.0 * 512.0 * 2048.0 * 6144.0
@@ -350,11 +350,11 @@ fn main() Int {
     var bav0 = gpu.GpuBuffer.from_f32_list(av)
     var bao0 = gpu.GpuBuffer.uninit(n_adam * 4)
     var p_ad0 = gpu.GpuGraphPlan.compile(msl_no_don, pln_no_don, "adamw_4m")
-    let _ = p_ad0.bind_input(0, bap0); let _ = p_ad0.bind_input(1, bag0); let _ = p_ad0.bind_input(2, bam0); let _ = p_ad0.bind_input(3, bav0)
-    let _ = p_ad0.bind_output(0, bao0)
+    p_ad0.bind_input(0, bap0); p_ad0.bind_input(1, bag0); p_ad0.bind_input(2, bam0); p_ad0.bind_input(3, bav0)
+    p_ad0.bind_output(0, bao0)
     let ad_ms0 = p_ad0.bench_ms(5, 30)
     var ah0 List[Float32] = list_filled(n_adam, 0.0 as Float32)
-    let _ = bao0.read_into_f32(ah0)
+    bao0.read_into_f32(ah0)
 
     // Exact 1-step CPU verification + Zero-Copy In-Place Donation (`buffer_donation = true`)
     var bap1_chk = gpu.GpuBuffer.from_f32_list(ap)
@@ -362,10 +362,10 @@ fn main() Int {
     var bam1_chk = gpu.GpuBuffer.from_f32_list(am)
     var bav1_chk = gpu.GpuBuffer.from_f32_list(av)
     var p_ad1 = gpu.GpuGraphPlan.compile(msl_all, pln_all, "adamw_4m")
-    let _ = p_ad1.bind_input(0, bap1_chk); let _ = p_ad1.bind_input(1, bag1); let _ = p_ad1.bind_input(2, bam1_chk); let _ = p_ad1.bind_input(3, bav1_chk)
-    let _ = p_ad1.bench_ms(0, 1)
+    p_ad1.bind_input(0, bap1_chk); p_ad1.bind_input(1, bag1); p_ad1.bind_input(2, bam1_chk); p_ad1.bind_input(3, bav1_chk)
+    p_ad1.bench_ms(0, 1)
     var ah1 List[Float32] = list_filled(n_adam, 0.0 as Float32)
-    let _ = bap1_chk.read_into_f32(ah1)
+    bap1_chk.read_into_f32(ah1)
     let ad_diff = max_diff_f32(ah0, ah1, 4096)
     // Verify against exact CPU FP64 AdamW formula on first 256 params
     var ad_cpu_err = 0.0
@@ -408,16 +408,16 @@ fn main() Int {
     var ro1 = gpu.GpuBuffer.uninit(16 * 256 * 2)
 
     var p_rep0 = gpu.GpuGraphPlan.compile(msl_no_rep, pln_no_rep, "step_micro_gemm")
-    let _ = p_rep0.bind_input(0, bra); let _ = p_rep0.bind_input(1, brb); let _ = p_rep0.bind_output(0, ro0)
+    p_rep0.bind_input(0, bra); p_rep0.bind_input(1, brb); p_rep0.bind_output(0, ro0)
     let rep_ms0 = p_rep0.bench_replay_ms(128, 20)
     var rh0 List[Float16] = list_filled(16 * 256, 0.0 as Float16)
-    let _ = ro0.read_into_f16(rh0)
+    ro0.read_into_f16(rh0)
 
     var p_rep1 = gpu.GpuGraphPlan.compile(msl_all, pln_all, "step_micro_gemm")
-    let _ = p_rep1.bind_input(0, bra); let _ = p_rep1.bind_input(1, brb); let _ = p_rep1.bind_output(0, ro1)
+    p_rep1.bind_input(0, bra); p_rep1.bind_input(1, brb); p_rep1.bind_output(0, ro1)
     let rep_ms1 = p_rep1.bench_replay_ms(128, 20)
     var rh1 List[Float16] = list_filled(16 * 256, 0.0 as Float16)
-    let _ = ro1.read_into_f16(rh1)
+    ro1.read_into_f16(rh1)
     let rep_err = verify_matmul_sample(ra, rb, rh1, 16, 256, 256, 4, 16)
     let rep_diff = max_diff_f16(rh0, rh1, 16 * 256)
     assert(p_rep1.icb_active() == 1 && rep_err < 0.08 && rep_diff < 0.01)
@@ -447,23 +447,23 @@ fn main() Int {
 
     // Naive 2-pass materializing 32 MB FP32 probs scratch
     var p_ce0 = gpu.GpuGraphPlan.compile(msl_no_ce, pln_no_ce, "xent_256x32k")
-    let _ = p_ce0.bind_input(0, bcel0); let _ = p_ce0.bind_input(1, bcet); let _ = p_ce0.bind_output(0, bceo0)
+    p_ce0.bind_input(0, bcel0); p_ce0.bind_input(1, bcet); p_ce0.bind_output(0, bceo0)
     let ce_ms0 = p_ce0.bench_ms(4, 25)
     var ceh0 List[Float32] = list_filled(ce_rows * ce_vocab, 0.0 as Float32)
-    let _ = bceo0.read_into_f32(ceh0)
+    bceo0.read_into_f32(ceh0)
 
     // Fused Online Monoid + In-Place Buffer Donation (0 KB probs scratch!)
     var bcel1_chk = gpu.GpuBuffer.from_f32_list(ce_logits)
     var p_ce1 = gpu.GpuGraphPlan.compile(msl_all, pln_all, "xent_256x32k")
-    let _ = p_ce1.bind_input(0, bcel1_chk); let _ = p_ce1.bind_input(1, bcet)
-    let _ = p_ce1.bench_ms(0, 1)
+    p_ce1.bind_input(0, bcel1_chk); p_ce1.bind_input(1, bcet)
+    p_ce1.bench_ms(0, 1)
     var ceh1 List[Float32] = list_filled(ce_rows * ce_vocab, 0.0 as Float32)
-    let _ = bcel1_chk.read_into_f32(ceh1)
+    bcel1_chk.read_into_f32(ceh1)
     let ce_diff = max_diff_f32(ceh0, ceh1, 4 * ce_vocab)
     assert(ce_diff < 1.0e-5)
     // Steady-state timing
     var bcel1_bench = gpu.GpuBuffer.from_f32_list(ce_logits)
-    let _ = p_ce1.bind_input(0, bcel1_bench)
+    p_ce1.bind_input(0, bcel1_bench)
     let ce_ms1 = p_ce1.bench_ms(4, 25)
     io.println(
         "S4_5_ONLINE_MONOID_XENT off_ms=" ++ float_to_text(ce_ms0) ++ " (scratch_KB=" ++ text.int_to_text(p_ce0.arena_bytes() / 1024) ++ ")"
@@ -486,16 +486,16 @@ fn main() Int {
     var bamo1 = gpu.GpuBuffer.uninit(32 * 8192 * 2)
 
     var p_amp0 = gpu.GpuGraphPlan.compile(msl_no_amp, pln_no_amp, "amp_int8_32")
-    let _ = p_amp0.bind_input(0, bamx); let _ = p_amp0.bind_input(1, bamnw); let _ = p_amp0.bind_input(2, bamw); let _ = p_amp0.bind_output(0, bamo0)
+    p_amp0.bind_input(0, bamx); p_amp0.bind_input(1, bamnw); p_amp0.bind_input(2, bamw); p_amp0.bind_output(0, bamo0)
     let amp_ms0 = p_amp0.bench_ms(4, 20)
     var amh0 List[Float16] = list_filled(32 * 8192, 0.0 as Float16)
-    let _ = bamo0.read_into_f16(amh0)
+    bamo0.read_into_f16(amh0)
 
     var p_amp1 = gpu.GpuGraphPlan.compile(msl_all, pln_all, "amp_int8_32")
-    let _ = p_amp1.bind_input(0, bamx); let _ = p_amp1.bind_input(1, bamnw); let _ = p_amp1.bind_input(2, bamw); let _ = p_amp1.bind_output(0, bamo1)
+    p_amp1.bind_input(0, bamx); p_amp1.bind_input(1, bamnw); p_amp1.bind_input(2, bamw); p_amp1.bind_output(0, bamo1)
     let amp_ms1 = p_amp1.bench_ms(4, 20)
     var amh1 List[Float16] = list_filled(32 * 8192, 0.0 as Float16)
-    let _ = bamo1.read_into_f16(amh1)
+    bamo1.read_into_f16(amh1)
     let amp_cos = cosine_sim_f16(amh0, amh1, 32 * 8192)
     assert(amp_cos > 0.999)
     io.println(
@@ -518,12 +518,12 @@ fn main() Int {
 
     // Padded static baseline (always executes full M=512!)
     var p_dyn0 = gpu.GpuGraphPlan.compile(msl_no_dyn, pln_no_dyn, "dyn_mm_512")
-    let _ = p_dyn0.bind_input(0, bdyna); let _ = p_dyn0.bind_input(1, bdynb); let _ = p_dyn0.bind_output(0, bdyno0)
+    p_dyn0.bind_input(0, bdyna); p_dyn0.bind_input(1, bdynb); p_dyn0.bind_output(0, bdyno0)
     let dyn_pad_ms = p_dyn0.bench_ms(4, 30)
 
     // Dynamic 3-bucket plan (switches bucket O(1) with ZERO JIT recompile!)
     var p_dyn1 = gpu.GpuGraphPlan.compile(msl_all, pln_all, "dyn_mm_512")
-    let _ = p_dyn1.bind_input(0, bdyna); let _ = p_dyn1.bind_input(1, bdynb); let _ = p_dyn1.bind_output(0, bdyno1)
+    p_dyn1.bind_input(0, bdyna); p_dyn1.bind_input(1, bdynb); p_dyn1.bind_output(0, bdyno1)
     let test_ms List[Int] = [1, 16, 48, 256]
     var ti = 0
     while ti < len(test_ms) {
@@ -531,7 +531,7 @@ fn main() Int {
         assert(p_dyn1.set_dyn_m(mv))
         let dms = p_dyn1.bench_ms(4, 30)
         var dh List[Float16] = list_filled(512 * 2048, 0.0 as Float16)
-        let _ = bdyno1.read_into_f16(dh)
+        bdyno1.read_into_f16(dh)
         let derr = verify_matmul_sample(dyna, dynb, dh, mv, 2048, 2048, if mv < 4 { mv } else { 4 }, 16)
         assert(derr < 0.15)
         io.println(
@@ -556,16 +556,16 @@ fn main() Int {
     var bcvo1 = gpu.GpuBuffer.uninit(1024 * 128 * 2)
 
     var p_cv0 = gpu.GpuGraphPlan.compile(msl_no_nontf, pln_no_nontf, "conv3x3_32x32")
-    let _ = p_cv0.bind_input(0, bcvx); let _ = p_cv0.bind_input(1, bcvw); let _ = p_cv0.bind_output(0, bcvo0)
+    p_cv0.bind_input(0, bcvx); p_cv0.bind_input(1, bcvw); p_cv0.bind_output(0, bcvo0)
     let cv_ms0 = p_cv0.bench_ms(5, 40)
     var cvh0 List[Float16] = list_filled(1024 * 128, 0.0 as Float16)
-    let _ = bcvo0.read_into_f16(cvh0)
+    bcvo0.read_into_f16(cvh0)
 
     var p_cv1 = gpu.GpuGraphPlan.compile(msl_all, pln_all, "conv3x3_32x32")
-    let _ = p_cv1.bind_input(0, bcvx); let _ = p_cv1.bind_input(1, bcvw); let _ = p_cv1.bind_output(0, bcvo1)
+    p_cv1.bind_input(0, bcvx); p_cv1.bind_input(1, bcvw); p_cv1.bind_output(0, bcvo1)
     let cv_ms1 = p_cv1.bench_ms(5, 40)
     var cvh1 List[Float16] = list_filled(1024 * 128, 0.0 as Float16)
-    let _ = bcvo1.read_into_f16(cvh1)
+    bcvo1.read_into_f16(cvh1)
     let cv_diff = max_diff_f16(cvh0, cvh1, 1024 * 128)
     assert(cv_diff < 0.02)
     io.println(
@@ -584,16 +584,16 @@ fn main() Int {
     var bsco1 = gpu.GpuBuffer.uninit(512 * 1024 * 4)
 
     var p_sc0 = gpu.GpuGraphPlan.compile(msl_no_nontf, pln_no_nontf, "ssm_scan_512x1024")
-    let _ = p_sc0.bind_input(0, bsca); let _ = p_sc0.bind_input(1, bscb); let _ = p_sc0.bind_output(0, bsco0)
+    p_sc0.bind_input(0, bsca); p_sc0.bind_input(1, bscb); p_sc0.bind_output(0, bsco0)
     let sc_ms0 = p_sc0.bench_ms(5, 40)
     var sch0 List[Float32] = list_filled(512 * 1024, 0.0 as Float32)
-    let _ = bsco0.read_into_f32(sch0)
+    bsco0.read_into_f32(sch0)
 
     var p_sc1 = gpu.GpuGraphPlan.compile(msl_all, pln_all, "ssm_scan_512x1024")
-    let _ = p_sc1.bind_input(0, bsca); let _ = p_sc1.bind_input(1, bscb); let _ = p_sc1.bind_output(0, bsco1)
+    p_sc1.bind_input(0, bsca); p_sc1.bind_input(1, bscb); p_sc1.bind_output(0, bsco1)
     let sc_ms1 = p_sc1.bench_ms(5, 40)
     var sch1 List[Float32] = list_filled(512 * 1024, 0.0 as Float32)
-    let _ = bsco1.read_into_f32(sch1)
+    bsco1.read_into_f32(sch1)
     // Verify against exact CPU FP64 recurrence on first 8 batch rows x full 1024 seq!
     var sc_cpu_err = 0.0
     var br = 0
@@ -629,11 +629,11 @@ fn main() Int {
     var bsto = gpu.GpuBuffer.uninit(256 * 4096 * 2)
 
     var p_st = gpu.GpuGraphPlan.compile(msl_all, pln_all, "stream_layer_4k")
-    let _ = p_st.bind_input(0, bsta); let _ = p_st.bind_input(1, bstw); let _ = p_st.bind_output(0, bsto)
+    p_st.bind_input(0, bsta); p_st.bind_input(1, bstw); p_st.bind_output(0, bsto)
     let st_ms0 = p_st.bench_stream_ms(1, 8, false, 8)
     let st_ms1 = p_st.bench_stream_ms(1, 8, true, 8)
     var sth List[Float16] = list_filled(256 * 4096, 0.0 as Float16)
-    let _ = bsto.read_into_f16(sth)
+    bsto.read_into_f16(sth)
     let st_err = verify_matmul_sample(sta, stw, sth, 256, 4096, 4096, 4, 16)
     assert(st_err < 0.2)
     io.println(

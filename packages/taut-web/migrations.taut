@@ -28,7 +28,7 @@ pure fn _sql_escape_single_quotes(s Text) Text {
 }
 
 pub fn run_sqlite_migrations(db sqlite.SqliteDb, steps List[MigrationStep]) Result[Int, Text] {
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS _taut_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+    db.exec("CREATE TABLE IF NOT EXISTS _taut_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
     var applied = 0
     var i = 0
     while i < len(steps) {
@@ -37,19 +37,19 @@ pub fn run_sqlite_migrations(db sqlite.SqliteDb, steps List[MigrationStep]) Resu
             "SELECT COUNT(*) FROM _taut_migrations WHERE version = " ++ text.int_to_text(st.version)
         )?
         if cnt == 0 {
-            let _ = db.exec("BEGIN IMMEDIATE")?
+            db.exec("BEGIN IMMEDIATE")?
             match db.exec(st.up_sql) {
                 Ok(_) => {
                     let safe_name = _sql_escape_single_quotes(st.name)
-                    let _ = db.exec(
+                    db.exec(
                         "INSERT INTO _taut_migrations (version, name) VALUES (" ++
                             text.int_to_text(st.version) ++ ", '" ++ safe_name ++ "')"
                     )?
-                    let _ = db.exec("COMMIT")?
+                    db.exec("COMMIT")?
                     applied += 1
                 }
                 Err(e) => {
-                    let _ = db.exec("ROLLBACK")
+                    discard db.exec("ROLLBACK")
                     return Err("migration v" ++ text.int_to_text(st.version) ++ " (" ++ st.name ++ ") failed: " ++ e)
                 }
             }

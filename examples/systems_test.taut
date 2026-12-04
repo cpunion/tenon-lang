@@ -103,7 +103,7 @@ fn test_defer_order(early Bool) Int {
 
 fn test_defer_early_via_atomic() Int {
     let a = atomic_new(0)
-    let _ = {
+    {
         defer { atomic_store(a, atomic_load(a, sync.ORDER_SEQ_CST) * 10 + 1, sync.ORDER_SEQ_CST) }
         defer { atomic_store(a, atomic_load(a, sync.ORDER_SEQ_CST) * 10 + 2, sync.ORDER_SEQ_CST) }
         42
@@ -372,7 +372,7 @@ pub fn main() Int {
         match listener.accept() {
             Ok(conn) => {
                 let req = conn.read(64)
-                let _ = conn.write(req)
+                conn.write(req)
                 conn.close()
                 req.len()
             }

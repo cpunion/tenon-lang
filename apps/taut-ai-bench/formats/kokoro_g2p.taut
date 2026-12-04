@@ -81,7 +81,7 @@ pure fn bytes_slice_to_text(buf Bytes, off Int, slen Int) Text {
     let h = buf_new()
     var i = 0
     while i < slen {
-        let _ = buf_push_byte(h, bytes_get(buf, off + i) as Int)
+        buf_push_byte(h, bytes_get(buf, off + i) as Int)
         i += 1
     }
     buf_finish(h)
@@ -94,7 +94,7 @@ pure fn text_slice(s Text, start Int, end_excl Int) Text {
     let h = buf_new()
     var i = st
     while i < en {
-        let _ = buf_push_byte(h, byte_at(s, i))
+        buf_push_byte(h, byte_at(s, i))
         i += 1
     }
     buf_finish(h)
@@ -107,7 +107,7 @@ pure fn to_lower_ascii(s Text) Text {
     while i < n {
         let b = byte_at(s, i)
         let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
-        let _ = buf_push_byte(h, lb)
+        buf_push_byte(h, lb)
         i += 1
     }
     buf_finish(h)
@@ -176,19 +176,19 @@ pure fn text_ends_with(s Text, suf Text) Bool {
 
 pure fn push_utf8_cp(h Int, cp Int) {
     if cp < 128 {
-        let _ = buf_push_byte(h, cp)
+        buf_push_byte(h, cp)
     } else if cp < 2048 {
-        let _ = buf_push_byte(h, 192 | (cp >> 6))
-        let _ = buf_push_byte(h, 128 | (cp & 63))
+        buf_push_byte(h, 192 | (cp >> 6))
+        buf_push_byte(h, 128 | (cp & 63))
     } else if cp < 65536 {
-        let _ = buf_push_byte(h, 224 | (cp >> 12))
-        let _ = buf_push_byte(h, 128 | ((cp >> 6) & 63))
-        let _ = buf_push_byte(h, 128 | (cp & 63))
+        buf_push_byte(h, 224 | (cp >> 12))
+        buf_push_byte(h, 128 | ((cp >> 6) & 63))
+        buf_push_byte(h, 128 | (cp & 63))
     } else {
-        let _ = buf_push_byte(h, 240 | (cp >> 18))
-        let _ = buf_push_byte(h, 128 | ((cp >> 12) & 63))
-        let _ = buf_push_byte(h, 128 | ((cp >> 6) & 63))
-        let _ = buf_push_byte(h, 128 | (cp & 63))
+        buf_push_byte(h, 240 | (cp >> 18))
+        buf_push_byte(h, 128 | ((cp >> 12) & 63))
+        buf_push_byte(h, 128 | ((cp >> 6) & 63))
+        buf_push_byte(h, 128 | (cp & 63))
     }
 }
 
@@ -241,12 +241,12 @@ pure fn g2p_parse_json_str(buf Bytes, n Int, p Int) (Text, Int) {
                          hex_val(bytes_get(buf, i + 5) as Int)
                 push_utf8_cp(h, cp)
                 i += 6
-            } else if nb == 110 { let _ = buf_push_byte(h, 10); i += 2 }
-            else if nb == 114 { let _ = buf_push_byte(h, 13); i += 2 }
-            else if nb == 116 { let _ = buf_push_byte(h, 9); i += 2 }
-            else { let _ = buf_push_byte(h, nb); i += 2 }
+            } else if nb == 110 { buf_push_byte(h, 10); i += 2 }
+            else if nb == 114 { buf_push_byte(h, 13); i += 2 }
+            else if nb == 116 { buf_push_byte(h, 9); i += 2 }
+            else { buf_push_byte(h, nb); i += 2 }
         } else {
-            let _ = buf_push_byte(h, b)
+            buf_push_byte(h, b)
             i += 1
         }
     }
@@ -743,12 +743,12 @@ pure fn demote_stress(s Text) Text {
         let en = if i + cl <= n { i + cl } else { n }
         let sym = text_slice(s, i, en)
         if sym == "ˈ" {
-            let _ = buf_push_byte(h, 203)
-            let _ = buf_push_byte(h, 140)
+            buf_push_byte(h, 203)
+            buf_push_byte(h, 140)
         } else {
             var j = i
             while j < en {
-                let _ = buf_push_byte(h, byte_at(s, j))
+                buf_push_byte(h, byte_at(s, j))
                 j += 1
             }
         }
@@ -1031,20 +1031,20 @@ pure fn tokenize_english(text Text) List[G2pTok] {
             while i < n {
                 let c = byte_at(text, i)
                 if g2p_is_ascii_alpha(c) {
-                    let _ = buf_push_byte(hb, c)
+                    buf_push_byte(hb, c)
                     i += 1
                 } else if c == 39 && i + 1 < n && g2p_is_ascii_alpha(byte_at(text, i + 1)) {
-                    let _ = buf_push_byte(hb, 39)
+                    buf_push_byte(hb, 39)
                     i += 1
                 } else if c == 226 && i + 3 < n && byte_at(text, i + 1) == 128 && byte_at(text, i + 2) == 153 && g2p_is_ascii_alpha(byte_at(text, i + 3)) {
                     // Normalize curly apostrophe `’` inside contractions to ASCII `'`
-                    let _ = buf_push_byte(hb, 39)
+                    buf_push_byte(hb, 39)
                     i += 3
                 } else {
                     break
                 }
             }
-            let _ = st
+            st
             let w = buf_finish(hb)
             let has_sp = i < n && (byte_at(text, i) == 32 || byte_at(text, i) == 10 || byte_at(text, i) == 9 || byte_at(text, i) == 45)
             toks = push(toks, G2pTok { text = w, is_punct = false, space_after = has_sp })
@@ -1056,7 +1056,7 @@ pure fn tokenize_english(text Text) List[G2pTok] {
             while i < n {
                 let c = byte_at(text, i)
                 if g2p_is_ascii_digit(c) {
-                    let _ = buf_push_byte(hb, c)
+                    buf_push_byte(hb, c)
                     i += 1
                 } else if c == 44 && i + 1 < n && g2p_is_ascii_digit(byte_at(text, i + 1)) {
                     // Strip thousands comma inside numbers
@@ -1128,13 +1128,13 @@ pure fn normalize_us_flaps(ps Text) Text {
         let en = if i + cl <= n { i + cl } else { n }
         let sym = text_slice(ps, i, en)
         if sym == "ɾ" {
-            let _ = buf_push_byte(h, 84) // 'T'
+            buf_push_byte(h, 84) // 'T'
         } else if sym == "ʔ" {
-            let _ = buf_push_byte(h, 116) // 't'
+            buf_push_byte(h, 116) // 't'
         } else {
             var j = i
             while j < en {
-                let _ = buf_push_byte(h, byte_at(ps, j))
+                buf_push_byte(h, byte_at(ps, j))
                 j += 1
             }
         }

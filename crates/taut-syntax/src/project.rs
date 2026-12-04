@@ -375,7 +375,13 @@ pub fn find_enclosing_manifest(start: &Path) -> Result<Option<TautManifest>, Str
 pub fn is_test_source_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with("_test.taut"))
+        .is_some_and(|n| n.ends_with("_test.taut") || n.ends_with("_test.taut.md"))
+}
+
+fn is_package_source_file(path: &Path) -> bool {
+    path.is_file()
+        && (path.extension().and_then(|e| e.to_str()) == Some("taut")
+            || crate::literate::is_literate_module_path(path))
 }
 
 /// Discover all Taut package directories recursively under `root`, stopping at nested
@@ -390,7 +396,10 @@ pub fn discover_test_packages(root: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn discover_packages_rec(dir: &Path, is_root: bool, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if !dir.is_dir() {
-        if dir.is_file() && dir.extension().and_then(|e| e.to_str()) == Some("taut") {
+        if dir.is_file()
+            && (dir.extension().and_then(|e| e.to_str()) == Some("taut")
+                || crate::literate::is_markdown_path(dir))
+        {
             out.push(dir.to_path_buf());
         }
         return Ok(());
@@ -411,7 +420,7 @@ fn discover_packages_rec(dir: &Path, is_root: bool, out: &mut Vec<PathBuf>) -> R
         if name.starts_with('.') || name == "target" || name == "node_modules" {
             continue;
         }
-        if path.is_file() && name.ends_with(".taut") {
+        if is_package_source_file(&path) {
             has_tn = true;
         } else if path.is_dir() {
             subdirs.push(path);
@@ -593,7 +602,9 @@ pub fn load_package_with_overlays(
         // so sibling files share private declarations (Loom directory-as-package semantics!).
         let has_manifest_in_parent = manifest.is_some();
         let is_test_entry = mode == LoadMode::Test && is_test_source_file(&canon);
-        if has_manifest_in_parent || is_test_entry {
+        let is_standalone_md =
+            crate::literate::is_markdown_path(&canon) && !crate::literate::is_literate_module_path(&canon);
+        if !is_standalone_md && (has_manifest_in_parent || is_test_entry) {
             let parent_canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
             loader.load_dir_package(&parent_canon, mode, manifest.as_ref(), true)?;
         } else {
@@ -623,6 +634,18 @@ enum ResolvedImportTarget {
     /// (e.g. `import std.text.contains` or `import codec.parser.answer`).
     ItemInDir { dir: PathBuf, item: String },
     ItemInFile { file: PathBuf, item: String },
+}
+
+fn source_file_stem(path: &Path) -> String {
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        if let Some(base) = name.strip_suffix(".taut.md") {
+            return base.to_string();
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 impl ProjectLoader {
@@ -657,7 +680,7 @@ impl ProjectLoader {
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let p = entry.path();
-            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("taut") {
+            if is_package_source_file(&p) {
                 let is_test_file = is_test_source_file(&p);
                 if is_test_file && mode != LoadMode::Test {
                     continue;
@@ -707,11 +730,7 @@ impl ProjectLoader {
         let active_manifest = own_manifest.as_ref().or(manifest);
         let parent = file.parent().unwrap_or_else(|| Path::new("."));
         let pkg_id = self.alloc_package_id();
-        let stem = file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
+        let stem = source_file_stem(file);
         let exp = self.load_package_files(
             parent,
             &[file.to_path_buf()],
@@ -770,11 +789,16 @@ impl ProjectLoader {
             if is_test {
                 self.test_file_ids.push(file_id);
             }
-            let src = if let Some(ov) = self.file_overlays.get(&canon) {
+            let raw_src = if let Some(ov) = self.file_overlays.get(&canon) {
                 ov.clone()
             } else {
                 fs::read_to_string(&canon)
                     .map_err(|e| format!("failed to read `{}`: {}", canon.display(), e))?
+            };
+            let src = if crate::literate::is_markdown_path(&canon) {
+                crate::literate::extract_literate_taut(&raw_src)
+            } else {
+                raw_src
             };
             let prog = parse_with_file_id(&src, file_id)
                 .map_err(|e| format!("{}: {}", canon.display(), e))?;
@@ -813,12 +837,7 @@ impl ProjectLoader {
         if parsed_files.len() > 1 {
             for pf in &parsed_files {
                 let mut sexp = PackageExports::default();
-                sexp.stem = pf
-                    .path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
+                sexp.stem = source_file_stem(&pf.path);
                 sexp.included_pkgs.insert(pkg_id);
                 for item in &pf.items {
                     let (name, is_pub) = match item {
@@ -1432,14 +1451,20 @@ fn resolve_under_base(
     for seg in tail {
         p.push(seg);
     }
-    // 1. Exact `.taut` file match (e.g. `std/collections/map.taut` or `demo/math.taut`)
+    // 1. Exact `.taut` or literate `.taut.md` file match (e.g. `std/collections/map.taut` or `demo/math.taut.md`)
     let as_file = p.with_extension("taut");
     if as_file.is_file() {
         return Some(ResolvedImportTarget::File(
             fs::canonicalize(&as_file).unwrap_or(as_file),
         ));
     }
-    // 2. Directory package match (containing at least one `.taut` file!)
+    let as_lit_md = PathBuf::from(format!("{}.taut.md", p.display()));
+    if as_lit_md.is_file() {
+        return Some(ResolvedImportTarget::File(
+            fs::canonicalize(&as_lit_md).unwrap_or(as_lit_md),
+        ));
+    }
+    // 2. Directory package match (containing at least one `.taut` or `.taut.md` file!)
     if p.is_dir() && dir_has_tn_files(&p) {
         return Some(ResolvedImportTarget::Dir(
             fs::canonicalize(&p).unwrap_or(p),
@@ -1460,6 +1485,13 @@ fn resolve_under_base(
                 item,
             });
         }
+        let parent_lit_md = PathBuf::from(format!("{}.taut.md", parent_p.display()));
+        if parent_lit_md.is_file() {
+            return Some(ResolvedImportTarget::ItemInFile {
+                file: fs::canonicalize(&parent_lit_md).unwrap_or(parent_lit_md),
+                item,
+            });
+        }
         if parent_p.is_dir() && dir_has_tn_files(&parent_p) {
             return Some(ResolvedImportTarget::ItemInDir {
                 dir: fs::canonicalize(&parent_p).unwrap_or(parent_p),
@@ -1476,7 +1508,7 @@ fn dir_has_tn_files(dir: &Path) -> bool {
     };
     for e in rd.flatten() {
         let p = e.path();
-        if p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("taut") {
+        if is_package_source_file(&p) {
             return true;
         }
     }

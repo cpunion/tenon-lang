@@ -28,7 +28,7 @@ fn http_post_json(addr Text, path Text, body Text) Result[Text, Text] {
         "Content-Type: application/json\r\n" ++
         "Content-Length: " ++ text.int_to_text(len(body)) ++ "\r\n" ++
         "Connection: close\r\n\r\n" ++ body
-    let _ = stream.write(text_to_raw_bytes(req))
+    stream.write(text_to_raw_bytes(req))
     var resp = ""
     var reads = 0
     while reads < 256 {
