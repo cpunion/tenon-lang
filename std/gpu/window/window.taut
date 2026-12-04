@@ -3,6 +3,7 @@
 // Zero Rust dependencies: links directly against macOS Cocoa + Metal + QuartzCore + CoreGraphics + CoreText + ImageIO.
 
 import std.core.types
+import std.ffi
 
 @ffi.c_src("metal_window.m")
 @ffi.link(framework = "Cocoa")

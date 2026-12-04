@@ -3,6 +3,7 @@
 
 import std.core.types.{NonNegative, Positive, NonNegFloat, clamp_non_neg}
 import std.math.sqrt.{sqrt_nonnegative_float}
+import std.mem
 
 pub const PI Float = 3.141592653589793
 pub const TAU Float = 6.283185307179586

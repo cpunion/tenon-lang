@@ -6,6 +6,7 @@
 
 import std.core.types
 import std.text.text
+import std.ffi
 
 pub const TPU_F32  Int = 0
 pub const TPU_BF16 Int = 1

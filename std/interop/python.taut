@@ -8,6 +8,7 @@
 //   - Subclassing ANY Python class inside Taut and injecting native LLVM-compiled Taut methods!
 
 import std.core.types
+import std.ffi
 
 @ffi.c_src("python_shim.c")
 extern "C" {

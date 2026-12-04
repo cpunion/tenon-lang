@@ -1,4 +1,6 @@
 // Benchmark 01: Recursive Fibonacci — pure scalar compute & call convention
+import std.mem
+
 @mem.no_heap
 pub pure fn fib(n Int) Int {
     if n <= 1 {

@@ -18,6 +18,7 @@
 
 import std.core.types
 import std.math.sqrt
+import std.nn.gpu
 
 /// Quantized & low-precision dependent element DType markers for declarative `@gpu.graph` tensors.
 /// The compiler automatically lowers these to hardware-optimal packed layouts per target:

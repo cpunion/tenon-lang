@@ -8,6 +8,7 @@
 import std.core.types
 import std.core.ops
 import std.math.math
+import std.mem
 
 pub record BitVec {
     words List[Int]

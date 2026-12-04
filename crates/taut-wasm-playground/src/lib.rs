@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use taut_mir::{eval_mir_fn_with_output, format_mir, lower_program_to_mir, verify_mir_program};
 use taut_syntax::{
     Item, LayoutEngine, Program, eval_cfg_attrs, expand_comptime_and_macros, expand_derives,
-    format_taut_source, parse,
+    format_taut_source, parse, parse_with_file_id, virtual_std::resolve_virtual_std_imports,
 };
 use taut_verify::{
     Diagnostic, ModelCheckCaseResult, ProofTier, check_program, check_program_protocols,
@@ -201,7 +201,7 @@ fn collect_ghost_records(prog: &Program) -> Vec<GhostErasureRecordOut> {
 }
 
 fn parse_and_expand(source: &str, resp: &mut PlaygroundResponse) -> Option<Program> {
-    let mut prog = match parse(source) {
+    let mut prog = match parse_with_file_id(source, 0) {
         Ok(p) => p,
         Err(e) => {
             resp.parse_error = Some(ParseErrorOut {
@@ -214,12 +214,16 @@ fn parse_and_expand(source: &str, resp: &mut PlaygroundResponse) -> Option<Progr
             return None;
         }
     };
+    if let Err(e) = resolve_virtual_std_imports(&mut prog) {
+        resp.error = Some(e);
+        return None;
+    }
     eval_cfg_attrs(&mut prog);
-    expand_derives(&mut prog);
     if let Err(e) = expand_comptime_and_macros(&mut prog) {
         resp.error = Some(format!("comptime/macro expansion error: {}", e));
         return None;
     }
+    expand_derives(&mut prog);
     Some(prog)
 }
 
@@ -301,6 +305,16 @@ fn handle_modelcheck(source: &str) -> PlaygroundResponse {
     for d in &ghost_diags {
         resp.diagnostics.push(map_diag(d));
     }
+    for cd in &prog.comptime_diagnostics {
+        let d = Diagnostic {
+            code: cd.code.clone(),
+            message: cd.message.clone(),
+            span: cd.span,
+            notes: cd.notes.clone(),
+            counterexample: BTreeMap::new(),
+        };
+        resp.diagnostics.push(map_diag(&d));
+    }
 
     let mc_report = check_program_protocols(&prog);
     let ghost_records = collect_ghost_records(&prog);
@@ -315,7 +329,7 @@ fn handle_modelcheck(source: &str) -> PlaygroundResponse {
         wasm_smt_deferred_count: 0,
         ghost_records,
     });
-    resp.ok = ghost_diags.is_empty() && mc_report.ok;
+    resp.ok = ghost_diags.is_empty() && prog.comptime_diagnostics.is_empty() && mc_report.ok;
     resp.model_check_cases = mc_report.cases;
     resp
 }
@@ -675,6 +689,7 @@ pub pure fn bad_branch(l Ledger) Int {
     #[test]
     fn wasm_playground_shared_mir_modelcheck_and_tla_and_format() {
         let sm = r#"
+import std.verify
 pub enum LeaseEvent {
     Acquire
     Revoke

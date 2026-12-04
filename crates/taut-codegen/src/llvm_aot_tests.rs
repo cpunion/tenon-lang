@@ -392,6 +392,7 @@ return (int64_t)h->ver * 10000 + (int64_t)h->port + (int64_t)p->tag;
 
     let taut_caller = parse(
         r#"
+import std.ffi
 @ffi.packed
 pub record PackedHdr {
 ver  UInt8
@@ -445,6 +446,7 @@ assert pt.x == 123
     // Direction 2: C calls Taut static library (`--lib static` + `--emit-header`) via `@ffi.export`!
     let taut_lib = parse(
         r#"
+import std.ffi
 @ffi.repr(C)
 pub record CPoint {
 tag UInt8
@@ -2706,6 +2708,7 @@ fn llvm_aot_m2_realloc_arena_loop_hoist_int32_field_and_pdqsort_adversarial() {
         .parent()
         .unwrap();
     let src = r#"
+import std.mem
 import std.core.types
 import std.core.ops
 import std.collections.algo
@@ -3176,6 +3179,7 @@ fn p0_tg_matmul_exact_and_unimplemented_tg_host_fail_closed_jit_and_aot() {
     // 1. Exact `tg_matmul([2], [3]) => 6` across Float32, Float, Float16, BFloat16 + 2x3 @ 3x2,
     //    AND coexist with an unexecuted `@gpu.graph` using `tg_rmsnorm`/`tg_add` for shader export!
     let ok_src = r#"
+import std.nn.gpu
 import std.core.types
 import std.gpu.tensor
 
@@ -3697,6 +3701,7 @@ pub pure fn compute() Int {
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -3755,6 +3760,7 @@ pub record Box {
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 
 @evolve.schema("parity.Box")
@@ -3847,6 +3853,7 @@ pub pure fn compute() Int {
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity8.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -3895,6 +3902,7 @@ pub record Box {
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 @evolve.schema("parity8.Box")
 pub record Box {{
@@ -3939,6 +3947,7 @@ pub fn main() Int { compute() }
     );
     let mixed_v2 = parse(
         r#"
+import std.evolve
 pub pure fn compute() Int {
     let a Int64 = 4
     let b Int8 = 3
@@ -4030,6 +4039,7 @@ pub pure fn compute() Int {
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity9.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -4078,6 +4088,7 @@ pub record Box {
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 @evolve.schema("parity9.Box")
 pub record Box {{
@@ -4125,6 +4136,7 @@ pub fn main() Int { compute() }
     );
     let bad_eq_v2 = parse(
         r#"
+import std.evolve
 impl Int64 {
     pure fn eq(self, other Int8) Bool { true }
 }
@@ -4262,6 +4274,7 @@ pub pure fn compute() Int {
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity10.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -4310,6 +4323,7 @@ pub record Box {
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 @evolve.schema("parity10.Box")
 pub record Box {{
@@ -4360,6 +4374,7 @@ pub pure fn compute() Int { let t (Int64, Int) = (1, 2); take_tup(t) }
         );
         let v2 = parse(&format!(
             r#"
+import std.evolve
 {body}
 @evolve.schema("parity10.Box")
 pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
@@ -4383,6 +4398,7 @@ fn evolve_round11_jit_aot_verifier_parity_for_if_sign_nested_match_two_ifaces_an
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity11.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -4570,6 +4586,7 @@ pub pure fn compute() Int {
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 @evolve.schema("parity11.Box")
 pub record Box {{
@@ -4653,6 +4670,7 @@ pub pure fn compute() Int {
         );
         let v2 = parse(&format!(
             r#"
+import std.evolve
 {body}
 @evolve.schema("parity11.Box")
 pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
@@ -4676,6 +4694,7 @@ fn evolve_round12_jit_aot_verifier_parity_for_tuple_match_if_none_let_tuple_ret_
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity12.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -4825,6 +4844,7 @@ pub pure fn compute() Int {
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 @evolve.schema("parity12.Box")
 pub record Box {{
@@ -4905,6 +4925,7 @@ pub pure fn compute() Int {
         );
         let v2 = parse(&format!(
             r#"
+import std.evolve
 {body}
 @evolve.schema("parity12.Box")
 pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
@@ -4928,6 +4949,7 @@ fn evolve_round13_jit_aot_verifier_parity_for_some_first_let_tuple_ann_arity_and
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity13.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -5104,6 +5126,7 @@ pub pure fn compute() Int {
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 @evolve.schema("parity13.Box")
 pub record Box {{
@@ -5167,6 +5190,7 @@ pub pure fn compute() Int {
         );
         let v2 = parse(&format!(
             r#"
+import std.evolve
 {body}
 @evolve.schema("parity13.Box")
 pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
@@ -5190,6 +5214,7 @@ fn evolve_round14_jit_aot_verifier_parity_for_u64_pat_result_any_bitwise_arm_and
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity14.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -5416,6 +5441,7 @@ pub pure fn compute() Int { pick(None) }
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 @evolve.schema("parity14.Box")
 pub record Box {{
@@ -5472,6 +5498,7 @@ pub pure fn compute() Int {
         );
         let v2 = parse(&format!(
             r#"
+import std.evolve
 {body}
 @evolve.schema("parity14.Box")
 pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
@@ -5495,6 +5522,7 @@ fn evolve_round15_jit_aot_verifier_parity_for_nested_any_dead_none_and_user_fn_n
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity15.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -5592,6 +5620,7 @@ pub pure fn compute() Int {
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 @evolve.schema("parity15.Box")
 pub record Box {{
@@ -5642,6 +5671,7 @@ pub pure fn compute() Int {{
         );
         let v2 = parse(&format!(
             r#"
+import std.evolve
 {body}
 @evolve.schema("parity15.Box")
 pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
@@ -5666,6 +5696,7 @@ fn evolve_round16_jit_aot_verifier_parity_for_tuple_any_if_true_any_user_some_ok
 
     let v1 = parse(
         r#"
+import std.evolve
 @evolve.schema("parity16.Box")
 pub record Box {
     @evolve.field(1) v Int
@@ -5838,6 +5869,7 @@ pub pure fn compute() Int {
         let make_v2 = |target: i64| {
             parse(&format!(
                 r#"
+import std.evolve
 {shared_defs}
 @evolve.schema("parity16.Box")
 pub record Box {{
@@ -5891,6 +5923,7 @@ pub pure fn compute() Int {{
         );
         let v2 = parse(&format!(
             r#"
+import std.evolve
 {body}
 @evolve.schema("parity16.Box")
 pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == 7 }}
@@ -5917,6 +5950,7 @@ fn adr0004_generic_refinements_tuple_exhaustiveness_and_state_machine_replay() {
     //    - Complete tuple match exhaustiveness on `(Door, DoorEvent)`
     //    - Associated types `type Event` / `type Rejection` on `StateMachine` + generic `replay`
     let positive_src = r#"
+import std.verify
 interface Zero {
     pure fn zero() Self
 }
@@ -6103,6 +6137,7 @@ pure fn handle(c Cmd) Int {
     // 5. Negative control: `@verify.strict_match` rejects catch-all `_` -> E0302!
     let bad_strict = parse(
         r#"
+import std.verify
 enum Door { Closed, Open }
 @verify.strict_match
 pure fn f(d Door) Int {
@@ -6347,6 +6382,7 @@ fn stdlib_iterators_unicode_and_freestanding_profile() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
     let src = r#"
+import std.mem
 import std.core.iter
 import std.core.freestanding
 import std.collections.deque
@@ -6525,6 +6561,7 @@ pub fn main() Int {
     // Negative control: violating `@mem.no_heap` inside a freestanding embedded function must fail with E0701!
     let bad_embed = taut_syntax::parse(
         r#"
+import std.mem
 @mem.no_heap
 pure fn bad_embedded(x Int) Int {
     let heap_list = [x, x + 1]
@@ -7831,6 +7868,7 @@ int64_t c_call_taut_exports(void) {
     fs::write(&c_path, c_helper).expect("write step6 C helper");
 
     let abi_src = r#"
+import std.ffi
 @ffi.repr(C)
 record Vec2 { x Int32, y Int32 }
 
@@ -8380,7 +8418,8 @@ Big32 c_jit_shift_big32(Big32 x, int64_t delta) {
     );
 
     let tn_src = format!(
-        r#"@ffi.repr(C)
+        r#"import std.ffi
+@ffi.repr(C)
 pub record Vec2 {{
     x Float32
     y Float32
@@ -8782,6 +8821,7 @@ pub fn main() Int {{
 #[test]
 fn mir_modelcheck_narrow_int_wrapping_and_rejection_parity_with_jit_and_aot() {
     let src = r#"
+import std.verify
 interface StateMachine {
     type Event
     type Rejection

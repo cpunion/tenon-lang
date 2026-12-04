@@ -3,6 +3,7 @@
 
 import std.core.types
 import kernels.ai_kernels
+import std.ffi
 
 @ffi.c_src("../../../std/gpu/metal/metal_hal.m")
 @ffi.link(framework = "Metal")

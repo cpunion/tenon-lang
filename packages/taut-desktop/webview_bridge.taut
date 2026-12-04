@@ -5,6 +5,7 @@ import std.core.types
 import std.core.ops
 import std.encoding.json
 import std.text.text
+import std.ffi
 
 /// Comptime IPC payload safety limit (1 MiB) enforced on every WebView <-> Native message.
 pub const MAX_IPC_PAYLOAD_BYTES types.Positive = comptime { 1048576 }
@@ -24,7 +25,7 @@ comptime {
     ""
 }
 
-pub attr desktop.ipc_cmd(name Text)
+pub attr ipc_cmd(name Text)
 
 /// Verified WebView shell configuration.
 pub record WebViewConfig {
@@ -110,7 +111,7 @@ impl ops.StateMachine for DesktopState {
     }
 }
 
-@desktop.ipc_cmd("increment")
+@ipc_cmd("increment")
 pub pure fn ipc_handle_increment(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
     payload
     match state.step(Increment(1)) {
@@ -119,7 +120,7 @@ pub pure fn ipc_handle_increment(state DesktopState, payload Text) Result[(Deskt
     }
 }
 
-@desktop.ipc_cmd("switch_view")
+@ipc_cmd("switch_view")
 pub pure fn ipc_handle_switch_view(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
     match state.step(SwitchView(payload)) {
         Ok(ns) => Ok((ns, ns.active_view))
@@ -127,7 +128,7 @@ pub pure fn ipc_handle_switch_view(state DesktopState, payload Text) Result[(Des
     }
 }
 
-@desktop.ipc_cmd("toggle_theme")
+@ipc_cmd("toggle_theme")
 pub pure fn ipc_handle_toggle_theme(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
     payload
     match state.step(ToggleTheme) {
@@ -139,7 +140,7 @@ pub pure fn ipc_handle_toggle_theme(state DesktopState, payload Text) Result[(De
     }
 }
 
-@desktop.ipc_cmd("reset")
+@ipc_cmd("reset")
 pub pure fn ipc_handle_reset(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
     payload
     match state.step(Reset) {
@@ -148,10 +149,10 @@ pub pure fn ipc_handle_reset(state DesktopState, payload Text) Result[(DesktopSt
     }
 }
 
-/// Pure-Taut compile-time IPC router generator scanning `@desktop.ipc_cmd(...)` via `fns_with_attr`!
+/// Pure-Taut compile-time IPC router generator scanning `@ipc_cmd(...)` via `fns_with_attr(attr_id(ipc_cmd))`!
 /// Zero runtime reflection, zero hand-maintained string dispatch tables.
 pub comptime fn generate_ipc_router() Text {
-    let cmds = fns_with_attr("desktop.ipc_cmd")
+    let cmds = fns_with_attr(attr_id(ipc_cmd))
     var dispatch = "pub pure fn dispatch_registered_ipc(state DesktopState, cmd Text, payload Text) Result[(DesktopState, Text), Text] {\n"
     var names_lit = ""
     var i = 0

@@ -9,6 +9,7 @@ pub mod literate;
 pub mod parser;
 pub mod project;
 pub mod span;
+pub mod virtual_std;
 
 pub use ast::*;
 pub use comptime::{ComptimeContext, eval_comptime_in_fn, expand_comptime_and_macros};
@@ -33,6 +34,38 @@ pub use project::{
     taut_cache_root, unpack_package_json, vendor_dependencies, verify_lockfile,
 };
 pub use span::{ParseError, Span};
+
+/// Single source of truth for core unprefixed language attributes that require no `import`.
+/// ALL domain attributes (`@gpu.*`, `@mem.*`, `@ffi.*`, `@verify.*`, `@evolve.*`, `@lock.*`,
+/// `@sync.*`, `@web.*`, `@db.*`, and user domains) MUST be imported via `import` (zero unimported fallback!).
+pub fn is_builtin_attr_name(name: &str) -> bool {
+    matches!(
+        name,
+        "test"
+            | "ghost"
+            | "bitfield"
+            | "bits"
+            | "must_use"
+            | "linear"
+            | "borrow"
+            | "consume"
+            | "derive"
+            | "derive_impl"
+            | "cfg"
+            | "inline"
+            | "cold"
+            | "doc"
+            | "redact"
+            | "preemptible"
+            | "rename"
+            | "tag"
+            | "skip_if_none"
+            | "builtin_attr"
+            | "comptime"
+            | "comptime.check"
+            | "__effects"
+    )
+}
 
 use std::path::Path;
 
@@ -105,6 +138,7 @@ fn eval_cfg_attr(attr: &Attr) -> bool {
                 if fname == "not" && args.len() == 1 {
                     let inner_attr = Attr {
                         name: "cfg".into(),
+                        source_name: None,
                         args: vec![AttrArg {
                             key: args[0].name.clone(),
                             value: args[0].value.clone(),
@@ -202,6 +236,8 @@ pub record Date {
     #[test]
     fn parses_evolution_and_distributed_views() {
         let src = r#"
+import std.evolve
+import std.sync.topology as sync
 @evolve.schema("billing.Order", storage = "orders")
 pub record Order {
     @evolve.field(1) id Int64
@@ -233,7 +269,16 @@ pub record TasksListView {
 }
 "#;
         let prog = parse(src).expect("should parse @evolve.* and @sync.view");
-        assert_eq!(prog.items.len(), 5);
+        let user_items = prog
+            .items
+            .iter()
+            .filter(|it| match it {
+                Item::Record(r) => r.span.file_id == 0,
+                Item::Fn(f) => f.span.file_id == 0,
+                _ => false,
+            })
+            .count();
+        assert_eq!(user_items, 5);
     }
 
     #[test]
@@ -277,6 +322,7 @@ pub record TasksListView {
     #[test]
     fn parses_systems_syntax_and_computes_exact_c_layouts() {
         let src = r#"
+import std.ffi
 pub const MAGIC UInt32 = 0xDEAD_BEEF
 
 @ffi.repr(C)
@@ -383,14 +429,16 @@ comptime {
     "pub pure fn comptime_generated() Int { " ++ int_to_text(field_count[User]()) ++ " }"
 }
 
-@web.get("/ping")
+pub attr route_get(path Text)
+
+@route_get("/ping")
 pub fn ping() Int { 200 }
 
 pub fn main() Int {
     let a = comptime { 20 + 1 }
     let b = double_val!(a)
     let c = comptime if has_field[User]("name") { 1 } else { 0 }
-    let r = comptime { len(routes_of()) }
+    let r = comptime { len(fns_with_attr(attr_id(route_get))) }
     b + c + r + MAGIC_NUM + comptime_generated()
 }
 "#;
@@ -516,6 +564,7 @@ pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, disti
             ("removed test fn keyword", "test fn t() { assert true }\n"),
             ("removed bare ghost fn", "ghost pure fn g() Int { 0 }\n"),
             ("removed bare ghost field", "pub record R { ghost g Bool }\n"),
+            ("legacy dotted pub attr decl", "pub attr my_domain.cmd(x Text)\n"),
         ] {
             assert!(
                 parse(bad_src).is_err(),
@@ -527,13 +576,16 @@ pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, disti
     #[test]
     fn generic_comptime_reflection_layout_and_derive_impl_precedence() {
         let src = r#"
-pub attr my_domain.tag(label Text)
-pub attr my_domain.cmd(name Text, mode Text)
+import std.ffi
+import std.db.ddl as db
+
+pub attr tag(label Text)
+pub attr cmd(name Text, mode Text)
 
 pub type Port = Int where self >= 1 && self <= 65535
 
 @ffi.repr(C)
-@my_domain.tag("gpu_ubo")
+@tag("gpu_ubo")
 @derive(Eq)
 pub record Vec4Ubo {
     x Float32
@@ -542,14 +594,14 @@ pub record Vec4Ubo {
     w Float32
 }
 
-@my_domain.tag("entity")
+@tag("entity")
 pub record ServerCfg {
     @db.col("listen_port")
     port Port
     max_conns Int where self > 0
 }
 
-@my_domain.cmd("ping", mode = "fast")
+@cmd("ping", mode = "fast")
 pub fn handle_ping(x Int) Int { x }
 
 @derive_impl(Eq)
@@ -563,19 +615,19 @@ comptime {
     comptime_assert(offset_of(Vec4Ubo, "w") == 12, "w offset must be 12")
     comptime_assert(offset_of[Vec4Ubo]("z") == 8, "z offset must be 8")
 
-    let cmds = fns_with_attr("my_domain.cmd")
-    comptime_assert(len(cmds) == 1, "expected 1 my_domain.cmd fn")
+    let cmds = fns_with_attr(attr_id(cmd))
+    comptime_assert(len(cmds) == 1, "expected 1 cmd fn")
     comptime_assert(cmds[0].name == "handle_ping", "cmd fn name")
     comptime_assert(cmds[0].arg == "ping", "cmd arg0")
-    comptime_assert(attr_named_arg(cmds[0], "my_domain.cmd", "mode") == "fast", "named arg mode")
+    comptime_assert(attr_named_arg(cmds[0], attr_id(cmd), "mode") == "fast", "named arg mode")
 
-    let recs = records_with_attr("my_domain.tag")
-    comptime_assert(len(recs) == 2, "expected 2 my_domain.tag records")
+    let recs = records_with_attr(attr_id(tag))
+    comptime_assert(len(recs) == 2, "expected 2 tag records")
 
     let cfg = type_info[ServerCfg]()
     comptime_assert(cfg.fields[0].base_ty == "Int", "Port base_ty must be Int")
     comptime_assert(contains(cfg.fields[0].refinement, "65535"), "Port refinement exposed")
-    comptime_assert(attr_arg(cfg.fields[0], "db.col") == "listen_port", "field attr_arg")
+    comptime_assert(attr_arg(cfg.fields[0], attr_id(db.col)) == "listen_port", "field attr_arg")
     comptime_assert(contains(cfg.fields[1].refinement, "self > 0"), "inline refinement exposed")
     ""
 }

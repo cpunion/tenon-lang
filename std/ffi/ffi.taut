@@ -1,0 +1,20 @@
+// Taut Standard Library — std/ffi/ffi.taut
+// Importable FFI & C-ABI layout attributes (`import std.ffi` -> `@ffi.repr(C)`, `@ffi.export`, `@ffi.link`, ...).
+
+@builtin_attr("ffi.repr")
+pub attr repr(...args Any)
+
+@builtin_attr("ffi.packed")
+pub attr packed()
+
+@builtin_attr("ffi.align")
+pub attr align(...args Any)
+
+@builtin_attr("ffi.export")
+pub attr export(...args Any)
+
+@builtin_attr("ffi.link")
+pub attr link(...args Any)
+
+@builtin_attr("ffi.c_src")
+pub attr c_src(...args Any)

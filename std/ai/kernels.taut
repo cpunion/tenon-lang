@@ -10,6 +10,7 @@
 //           and Sparse MoE Top-K Softmax/Sigmoid+Bias Router + Weighted Expert Accumulation.
 
 import std.core.types
+import std.nn.gpu
 
 @gpu.struct("std430")
 pub record GpuParams {

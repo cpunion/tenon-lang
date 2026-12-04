@@ -19,6 +19,7 @@ import std.text.text
 import std.gpu.tensor
 import std.gpu.tpu.tpu
 import std.nn.gpu.transformer_tpu
+import std.nn.gpu
 
 // Pure Declarative Dependent-Typed Tensor Dataflow Graph (ZERO thread indices, ZERO hand-written MLIR!):
 // Z3 statically verifies every Matrix dimension & DType; Taut's compiler fuses 6 ops -> 2 stages

@@ -48,7 +48,7 @@
     <header class="guide-intro syntax-intro">
       <h1>Syntax quick-reference</h1>
       <p>Compact source-linked inventory of Taut grammar forms. For the normative full specification (including executable <code>StateMachine</code>, <code>ghost</code> fields &amp; <code>E0703</code>, Tarjan-SCC <code>WF</code>/<code>SF</code> liveness, and unified protocol desugaring), see the <a href="../spec/">Language Specification</a> or try syntax live in the <a href="../playground/">Playground</a>.</p>
-      <p class="reference-note">Synced with <code>main</code>: hygienic <code>quote</code>, generic refinements, executable <code>StateMachine</code> + <code>@verify.model_check</code>, contextual <code>ghost</code> fields with compile-time non-interference (<code>E0703</code>) &amp; runtime erasure, and unified legacy <code>protocol</code> desugaring are now implemented on <code>main</code>.</p>
+      <p class="reference-note">Synced with <code>main</code>: hygienic <code>quote</code>, generic refinements, executable <code>StateMachine</code> + <code>@verify.model_check</code>, <code>@ghost</code> fields with compile-time non-interference (<code>E0703</code>) &amp; runtime erasure, and importable module-qualified domain attributes (<code>import std.nn.gpu</code>, <code>import std.lock</code>, <code>import std.sync.topology as sync</code>, <code>import std.ffi</code>, <code>import std.mem</code>, <code>import std.verify</code>, <code>import std.evolve</code>) with pure-Taut <code>@comptime.check</code> metaprogramming are now active on <code>main</code>.</p>
     </header>
     <nav class="syntax-index" aria-label="Reference sections">
       <h2>In this reference</h2>
@@ -249,11 +249,17 @@ answer!()</code></pre>
           <p>At item scope a generator or comptime block can return Text or a list of source strings. The compiler parses those strings as declarations. In expressions, a typed generator can inspect argument TypeInfo and return a source template such as "$0 + 1". The expander substitutes printed argument text and reparses the expression. Repeating a placeholder can evaluate the argument more than once.</p>
         </div>
         <div class="syntax-entry" id="attributes">
-          <h3><a href="#attributes">Namespaced attributes and derivation</a></h3>
-          <pre><code>pub attr web.get(path Text)
+          <h3><a href="#attributes">Importable domain attributes and metaprogramming</a></h3>
+          <pre><code>// Library &amp; user domains export bare `pub attr` symbols resolved through modules:
+pub attr get(path Text)
+import std.web.app as web
 @web.get("/orders")
-@derive(Eq, Hash, ToJson, FromJson, JsonSchema)</code></pre>
-          <p>The attribute grammar accepts <code>@name</code> and dotted domain-namespaced paths <code>@domain.name</code> (<code>@gpu.*</code>, <code>@mem.*</code>, <code>@ffi.*</code>, <code>@verify.*</code>, <code>@lock.*</code>, <code>@evolve.*</code>, <code>@sync.*</code>, <code>@web.*</code>, <code>@db.*</code>) with optional positional or named arguments. A user-declared <code>pub attr</code> supplies metadata. The standard web library declares <code>web.get</code>, <code>web.post</code>, <code>web.put</code>, <code>web.delete</code>, <code>web.patch</code>, <code>web.ws</code> and <code>web.sse</code> this way. Record derives include <code>Eq</code>, <code>Hash</code> and <code>JsonSchema</code>, plus JSON serialization derives customized by <code>@rename</code>, <code>@tag</code> and <code>@skip_if_none</code>.</p>
+@derive(Eq, Hash, ToJson, FromJson, JsonSchema)
+
+// User-defined static verification hooks (`@comptime.check`):
+@comptime.check
+pub comptime fn verify_rules() { /* fns_with_attr, types_with_attr, callees_of, compile_error_at */ }</code></pre>
+          <p>Attributes use <code>@name</code> or module-qualified <code>@mod.name</code> paths resolved via standard <code>import</code> rules (<code>import std.web.app as web</code>, <code>import std.lock</code>, <code>import std.sync.topology as sync</code>, <code>import std.nn.gpu</code>, <code>import std.nn.gpu as g</code>). Unknown or unimported attributes fail statically with <code>E0216</code>. Library authors can build complete domain verifiers and manifest generators in pure Taut via <code>pub attr</code>, <code>attr_id(...)</code>, <code>types_with_attr</code>, <code>fns_with_attr</code>, <code>impls_with_attr</code>, <code>callees_of</code>, <code>@comptime.check</code>, <code>compile_error_at</code>, and <code>comptime_emit_artifact</code>.</p>
         </div>
         <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L390">Macro syntax</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/comptime.rs#L391">Expansion</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.taut">Working generators</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/derive.rs#L202">Built-in derives</a></p>
       </section>
@@ -275,7 +281,9 @@ union Word { f Float32, u UInt32 }</code></pre>
         </div>
         <div class="syntax-entry" id="kernel">
           <h3><a href="#kernel">Raw GPU kernels</a></h3>
-          <pre><code>@gpu.kernel(grid_x = 8, grid_y = 2, grid_z = 1)
+          <pre><code>import std.nn.gpu
+
+@gpu.kernel(grid_x = 8, grid_y = 2, grid_z = 1)
 pub fn clear(inout out List[Float32]) {
     out[gpu_global_id_y() * 8 + gpu_global_id_x()] = 0.0 as Float32
 }</code></pre>
@@ -292,7 +300,9 @@ pub fn clear(inout out List[Float32]) {
         <h2 id="domains">Domain attributes (zero dedicated DSL keywords)</h2>
         <div class="syntax-entry" id="protocol">
           <h3><a href="#protocol">Executable state machines (<code>@verify.model_check</code>)</a></h3>
-          <pre><code>@verify.model_check(name = "safe", init = init_s, events = evs, invariants = [inv], max_states = 256)
+          <pre><code>import std.verify
+
+@verify.model_check(name = "safe", init = init_s, events = evs, invariants = [inv], max_states = 256)
 impl StateMachine for Counter {
     type Event = CounterEvent
     type Rejection = CounterReject
@@ -301,30 +311,34 @@ impl StateMachine for Counter {
           <p>All protocol verification uses ordinary executable <code>impl StateMachine</code> code annotated with <code>@verify.model_check(...)</code>. <code>taut modelcheck</code> explores transitions directly on Shared-MIR with fail-closed 4-state verdicts (<code>ExhaustiveInModel</code>, <code>InductivelyProved</code>, <code>CounterexampleFound</code>, <code>Unknown</code>) and exports standard <code>.tla</code> + <code>.cfg</code> modules.</p>
         </div>
         <div class="syntax-entry" id="locks">
-          <h3><a href="#locks">Lock orders (<code>@lock.*</code>)</a></h3>
-          <pre><code>@lock.lattice
+          <h3><a href="#locks">Lock orders (<code>import std.lock</code> — pure-Taut metaprogramming)</a></h3>
+          <pre><code>import std.lock
+@lock.lattice
 pub enum KernelLocks { SessionLock, StorageTxnLock, ReceiptLock }
-@lock.acquires("SessionLock", "StorageTxnLock")
+@lock.acquires(KernelLocks.SessionLock, KernelLocks.StorageTxnLock)
 pub fn step(x Int) Int { x }</code></pre>
-          <p><code>@lock.lattice</code> marks an enum whose declaration order defines a strict deadlock-free lock hierarchy. Functions annotated with <code>@lock.acquires(...)</code> are verified against this order (<code>E0953</code> on inversion).</p>
+          <p>Implemented 100% in pure Taut (<code>std/lock/lock.taut</code>) via <code>@comptime.check</code>, <code>enums_with_attr</code>, <code>fns_with_attr</code>, and <code>callees_of</code> — statically catching both direct and cross-function transitive lock inversions (<code>E0953</code>).</p>
         </div>
         <div class="syntax-entry" id="evolution">
-          <h3><a href="#evolution">Schema evolution (<code>@evolve.*</code>)</a></h3>
-          <pre><code>@evolve.schema("shop.Order")
+          <h3><a href="#evolution">Schema evolution (<code>@evolve.*</code> / <code>import std.evolve</code>)</a></h3>
+          <pre><code>import std.evolve
+
+@evolve.schema("shop.Order")
 pub record Order { @evolve.field(1) id Int }
 @evolve.migration(entity = "Order", from = "v1", to = "v2", down = down_order)
 pub pure fn up_order(old Order@v1) Order@v2 { … }</code></pre>
           <p>Versioned records carry <code>@evolve.schema</code> and optional <code>@evolve.field(N)</code>; pure migration lenses use <code>@evolve.migration</code>, <code>@evolve.archive</code>, <code>@evolve.retain(...)</code>, and <code>@evolve.allow_loss(...)</code>. The version suffix (<code>Order@v1</code>, <code>Order@v2</code>) appears on lens types and literals, and <code>taut evolve check</code> proves all 4 lens laws via SMT.</p>
         </div>
         <div class="syntax-entry" id="reactive">
-          <h3><a href="#reactive">Streams, views and subscribers (<code>@sync.*</code>)</a></h3>
-          <pre><code>@sync.stream(durability = "Durable", partition_key = "id")
+          <h3><a href="#reactive">Streams, views and subscribers (<code>import std.sync.topology as sync</code> — pure-Taut metaprogramming)</a></h3>
+          <pre><code>import std.sync.topology as sync
+@sync.stream(durability = "Durable", partition_key = "id")
 pub record Events { id Text }
-@sync.view(name = "timeline", offline_recovery = "BoundedReset", max_items = 50)
+@sync.view("timeline", offline_recovery = "BoundedReset", max_items = 50)
 pub record Timeline { id Text }
-@sync.subscriber(bind = "Timeline", pacing_ms = 200)
+@sync.subscriber(bind = "Timeline", coalesce_ms = 33)
 pub record Feed { id Text }</code></pre>
-          <p>Distributed reactive topology is declared purely on records via <code>@sync.stream</code>, <code>@sync.view</code>, <code>@sync.subscriber</code>, <code>@sync.channel</code>, <code>@sync.client</code>, <code>@sync.partition</code>, <code>@sync.reconciled</code>, and <code>@sync.axis</code> — verified statically for bounded recovery and dead-stream elimination.</p>
+          <p>Implemented 100% in pure Taut (<code>std/sync/topology.taut</code>) via <code>@comptime.check</code> + <code>comptime_emit_artifact("sync.manifest", ...)</code> — statically rejecting <code>P2010</code>/<code>P2014</code> contradictions and deriving Universal SyncKernel manifests with zero hardcoded compiler sync logic.</p>
         </div>
         <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/examples/protocols/fenced_lease.taut">Protocol and locking example</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-verify/src/modelcheck.rs">State explorer</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/evolution/order_v2.taut">Evolution example</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/dast_mini/app.taut">Reactive example</a></p>
       </section>
@@ -334,6 +348,9 @@ pub record Feed { id Text }</code></pre>
         <div class="syntax-entry" id="quote">
           <h3><a href="#quote">Landed · hygienic <code>quote</code>, generic refinements &amp; executable <code>StateMachine</code></a></h3>
           <pre><code>// Contextual ghost field (erased in JIT/AOT, checked by E0703)
+
+import std.verify
+
 pub record Lease {
     owner Int
     @ghost ever_revoked Bool

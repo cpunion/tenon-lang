@@ -1,0 +1,13 @@
+// Taut Standard Library — std/gpu/attr.taut
+// Importable GPU domain attributes (`import std.gpu.attr as gpu` or `import std.nn.gpu`).
+// Compiler-intrinsic GPU backends lower `@gpu.kernel`, `@gpu.graph`, and `@gpu.struct`
+// to Metal (MSL), CUDA, Vulkan SPIR-V, WebGPU (WGSL), and AMD ROCm (HIPRTC).
+
+@builtin_attr("gpu.kernel")
+pub attr kernel(...args Any)
+
+@builtin_attr("gpu.graph")
+pub attr graph(...args Any)
+
+@builtin_attr("gpu.struct")
+pub attr struct(...args Any)

@@ -1,5 +1,7 @@
 // Evolution V1: Order permits `amount >= 0`.
 
+import std.evolve
+
 @evolve.schema("billing.Order")
 @evolve.supports_cap("checkout", "basic_payment")
 pub record Order {

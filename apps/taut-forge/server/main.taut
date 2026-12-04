@@ -17,7 +17,7 @@ import std.encoding.json
 import std.net.http
 import std.web.router
 import std.web.middleware
-import std.web.app as webapp
+import std.web.app as web
 import std.web.app.{mount_annotated_routes}
 import forge
 
@@ -85,7 +85,7 @@ pub fn login_handler(ctx router.Context) http.HttpResponse {
 // Compile-time metaprogramming generates zero-reflection `mount_routes(app)` & `generated_openapi_json()`!
 mount_annotated_routes!()
 
-pub fn build_forge_app(store forge.ForgeStore, metrics forge.ForgeMetrics, limiter forge.RateLimiter) webapp.WebApp {
+pub fn build_forge_app(store forge.ForgeStore, metrics forge.ForgeMetrics, limiter forge.RateLimiter) web.WebApp {
     let base_spec = generated_openapi_json()
     let extra_paths = ",\"GET /metrics\":{\"operationId\":\"metrics_handler\",\"x-return-type\":\"HttpResponse\"}," ++
         "\"GET /api/orders\":{\"operationId\":\"list_orders_handler\",\"x-return-type\":\"HttpResponse\"}," ++
@@ -98,7 +98,7 @@ pub fn build_forge_app(store forge.ForgeStore, metrics forge.ForgeMetrics, limit
         base_spec
     }
 
-    mount_routes(webapp.web_app_new())
+    mount_routes(web.web_app_new())
         .with_openapi(full_spec)
         .get("/metrics", |ctx| {
             http.http_text(200, forge.render_prometheus_metrics(metrics, limiter))
@@ -175,7 +175,7 @@ pub fn build_forge_app(store forge.ForgeStore, metrics forge.ForgeMetrics, limit
         .use_mw(forge.rate_limit_middleware(limiter))
 }
 
-fn run_self_benchmark(app webapp.WebApp) Int {
+fn run_self_benchmark(app web.WebApp) Int {
     let port_box = atomic_new(0)
     let stop_flag = atomic_new(0)
     let srv = sync.thread_start(|| app.serve("127.0.0.1:0", 4, port_box, stop_flag))

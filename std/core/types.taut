@@ -1,6 +1,8 @@
 // Taut Standard Library — Layer 0: std/core/types.taut
 // Zero-OS pure refined primitives, range invariants, and `@mem.no_heap` integer contracts.
 
+import std.mem
+
 pub type NonNegative = Int where self >= 0
 pub type Positive    = Int where self >= 1
 pub type NonZero     = Int where self != 0

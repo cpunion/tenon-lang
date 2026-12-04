@@ -86,6 +86,8 @@ pub fn main() Int {
 // The EXACT SAME step MIR runs in production AND in the exhaustive model checker.
 // @ghost ever_revoked Bool exists only for proof invariants and is ERASED in Cranelift & LLVM!
 
+import std.verify
+
 pub enum LeaseEvent {
     Acquire
     Revoke
@@ -215,6 +217,8 @@ pub pure fn bad_branch(l Ledger) Int {
 // Under Strong Fairness (SF), MarkSettled eventually fires despite crash interruptions.
 // Under Weak Fairness (WF) alone, Taut's Tarjan-SCC checker finds the exact crash-loop lasso!
 
+import std.verify
+
 pub enum OutboxEvent {
     Enqueue
     Settle
@@ -315,8 +319,11 @@ pub pure fn verify_wf_catches_crash_loop() Bool { true }
     pillar: "Code-as-Verification",
     defaultAction: "modelcheck",
     description: "Deadlock-free `@lock.lattice` enum + executable `impl StateMachine` with `@verify.model_check` + instant TLA+ export.",
-    source: `// Deadlock-Free @lock.lattice + Executable StateMachine + TLA+ Export
+    source: `// Deadlock-Free @lock.lattice (pure-Taut std.lock) + Executable StateMachine + TLA+ Export
 // Click "Model Check" to run Shared-MIR BFS, or click "TLA+" to view generated TLA+!
+
+import std.lock
+import std.verify
 
 @lock.lattice
 pub enum KernelLocks {
@@ -407,6 +414,9 @@ impl StateMachine for FencedLease {
     description: "Deterministic `@ffi.repr(C)` layout, `@mem.no_heap` zero-GC numeric loop, and value semantics verified and executed in Shared-MIR.",
     source: `// Pillar 3: Zero-GC Perceus Systems & Deterministic C-ABI Layout
 // Click "Run" to execute in Shared-MIR, or "MIR" to inspect typed SSA blocks!
+
+import std.ffi
+import std.mem
 
 @ffi.repr(C)
 pub record PacketHeader {

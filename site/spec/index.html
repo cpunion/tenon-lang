@@ -188,7 +188,9 @@ let p = x as? Percent   // Result[Percent, Text] if partial; statically `Percent
         <p>Taut implements <strong>Code-as-Verification</strong>: the exact <code>impl StateMachine for MyRecord</code> compiled to production Cranelift/LLVM code is lowered into Shared-MIR and exhaustively explored by the built-in Rust model checker — eliminating TLA+-to-code drift.</p>
         <div class="command-card">
           <div class="command-header"><span>@verify.model_check Parameter Schema</span></div>
-          <pre><code>@verify.model_check(
+          <pre><code>import std.verify
+
+@verify.model_check(
     init             = init_fn,              // pure fn() S
     events           = events_fn,            // pure fn(S) List[Event]
     invariants       = [inv1, inv2],         // safety predicates: pure fn(S) Bool
@@ -222,9 +224,9 @@ pub pure fn verify_protocol() Bool { true }</code></pre>
       </section>
 
       <section class="guide-section" id="protocols">
-        <h2>10. Deadlock-Free <code>@lock.lattice</code> &amp; TLA+ Export</h2>
+        <h2>10. Deadlock-Free <code>@lock.lattice</code> (<code>std.lock</code>) &amp; TLA+ Export</h2>
         <p>Executable <code>impl StateMachine</code> + <code>@verify.model_check</code> runs through the <strong>Shared-MIR BFS &amp; Tarjan-SCC engine</strong> and exports standard <code>.tla</code> + <code>.cfg</code> modules for external TLC cross-checking.</p>
-        <p><code>@lock.lattice pub enum KernelLocks { SessionLock, StorageTxnLock, ReceiptLock }</code> paired with <code>@lock.acquires("SessionLock", "StorageTxnLock")</code> statically proves acyclicity and deadlock-free lock acquisition order across call graphs (<code>E0953</code> on violation).</p>
+        <p><code>import std.lock</code> brings <code>@lock.lattice</code> and <code>@lock.acquires(...)</code> into scope — implemented 100% in pure Taut metaprogramming (<code>std/lock/lock.taut</code> via <code>@comptime.check</code> and <code>callees_of</code>) to prove acyclicity and both direct &amp; cross-function transitive lock ordering (<code>E0953</code> on violation).</p>
       </section>
 
       <section class="guide-section" id="evolution">

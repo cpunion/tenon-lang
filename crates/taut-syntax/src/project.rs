@@ -450,6 +450,11 @@ struct PackageExports {
     pub_symbol_pkgs: BTreeMap<String, BTreeSet<u32>>,
     /// All top-level symbol names defined in this package (pub + private) for clearer diagnostics.
     all_symbols: BTreeSet<String>,
+    /// Publicly exported attribute short name -> canonical resolved attribute ID
+    /// (e.g. `"get" -> "std.web.app.get"` or `"kernel" -> "gpu.kernel"`).
+    pub_attrs: BTreeMap<String, String>,
+    /// All attribute short names declared in this package (pub + private) for `E0105` privacy checks.
+    all_attrs: BTreeSet<String>,
 }
 
 impl PackageExports {
@@ -480,6 +485,9 @@ struct LocalBindings {
     /// Direct unqualified symbol aliases (from `import pkg.{A as B}` or collision-mangled imports):
     /// local_name -> (target_name, allowed_pkg_ids; empty = same-package collision rename)
     direct_aliases: BTreeMap<String, (String, Vec<u32>)>,
+    /// Direct unqualified attributes visible in this file (from same package, `import pkg.*`,
+    /// `import pkg.{attr}`, or `import pkg.{attr as local}`): local_name -> canonical_attr_id.
+    direct_attrs: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -490,6 +498,10 @@ enum PackageKey {
 
 struct ProjectLoader {
     visited: BTreeMap<PackageKey, PackageExports>,
+    /// Per-file pre-indexed exports populated in Phase 1b so transitive imports back into an
+    /// already-parsed sibling file of an in-progress directory package (e.g. `std/nn/gpu.taut`
+    /// imported from `std/gpu/tensor.taut` while `std/nn/` is loading) still resolve cleanly!
+    file_exports: BTreeMap<PathBuf, PackageExports>,
     loading: BTreeSet<PackageKey>,
     loaded_files: BTreeSet<PathBuf>,
     source_files: Vec<String>,
@@ -512,6 +524,8 @@ struct ProjectLoader {
     root_patches: BTreeMap<String, (PathBuf, DepSpec)>,
     /// Workspace member name -> directory map (for zero-config monorepo imports).
     workspace_members_map: BTreeMap<String, PathBuf>,
+    /// Diagnostics collected during module-qualified attribute resolution (`E0216` / `E0105`).
+    attr_diagnostics: Vec<ComptimeDiagnostic>,
 }
 
 /// Load a `.taut` file OR a Taut package directory in `Production` or `Test` mode, resolving all
@@ -573,6 +587,7 @@ pub fn load_package_with_overlays(
 
     let mut loader = ProjectLoader {
         visited: BTreeMap::new(),
+        file_exports: BTreeMap::new(),
         loading: BTreeSet::new(),
         loaded_files: BTreeSet::new(),
         source_files: vec!["<inline>".to_string()],
@@ -589,6 +604,7 @@ pub fn load_package_with_overlays(
         file_overlays: canon_overlays,
         root_patches,
         workspace_members_map,
+        attr_diagnostics: Vec::new(),
     };
 
     if entry.is_dir() {
@@ -620,6 +636,8 @@ pub fn load_package_with_overlays(
         file_visibility: loader.file_visibility,
         build_config: loader.build_config,
         comptime_items: Vec::new(),
+        comptime_diagnostics: loader.attr_diagnostics,
+        comptime_artifacts: BTreeMap::new(),
     };
     crate::eval_cfg_attrs(&mut prog);
     crate::comptime::expand_comptime_and_macros(&mut prog)?;
@@ -634,6 +652,55 @@ enum ResolvedImportTarget {
     /// (e.g. `import std.text.contains` or `import codec.parser.answer`).
     ItemInDir { dir: PathBuf, item: String },
     ItemInFile { file: PathBuf, item: String },
+}
+
+fn canonical_attr_id(a: &AttrDecl, file_path: &Path, manifest: Option<&TautManifest>) -> String {
+    for ma in &a.attrs {
+        if ma.name == "builtin_attr" {
+            if let Some(arg) = ma.args.first() {
+                if let ExprKind::Str(s) = &arg.value.kind {
+                    return s.clone();
+                }
+            }
+        }
+    }
+    if a.name.contains('.') {
+        return a.name.clone();
+    }
+    let rel_dotted = |base: &Path, fp: &Path| -> Option<String> {
+        let rel = fp.strip_prefix(base).ok()?;
+        let s = rel.to_string_lossy().replace('\\', "/");
+        let s = s
+            .strip_suffix(".taut.md")
+            .or_else(|| s.strip_suffix(".taut"))
+            .unwrap_or(&s);
+        let dotted = s.replace('/', ".");
+        if dotted.is_empty() {
+            None
+        } else {
+            Some(dotted)
+        }
+    };
+    if let Some(std_root) = find_std_root(file_path) {
+        let std_canon = fs::canonicalize(&std_root).unwrap_or(std_root);
+        if let Some(d) = rel_dotted(&std_canon, file_path) {
+            return format!("std.{}.{}", d, a.name);
+        }
+    }
+    if let Some(m) = manifest {
+        if !m.name.is_empty() {
+            let m_canon = fs::canonicalize(&m.root_dir).unwrap_or_else(|_| m.root_dir.clone());
+            if let Some(d) = rel_dotted(&m_canon, file_path) {
+                return format!("{}.{}.{}", m.name, d, a.name);
+            }
+        }
+    }
+    let stem = source_file_stem(file_path);
+    if !stem.is_empty() {
+        format!("{}.{}", stem, a.name)
+    } else {
+        a.name.clone()
+    }
 }
 
 fn source_file_stem(path: &Path) -> String {
@@ -771,6 +838,8 @@ impl ProjectLoader {
             if !self.loaded_files.insert(canon.clone()) {
                 if let Some(prev) = self.visited.get(&PackageKey::File(canon.clone())) {
                     preloaded_exports.push(prev.clone());
+                } else if let Some(prev) = self.file_exports.get(&canon) {
+                    preloaded_exports.push(prev.clone());
                 } else if let Some(parent) = canon.parent() {
                     if let Some(prev) = self.visited.get(&PackageKey::Dir(parent.to_path_buf())) {
                         preloaded_exports.push(prev.clone());
@@ -851,7 +920,16 @@ impl ProjectLoader {
                         Item::TypeAlias(t) => (Some(t.name.as_str()), t.is_pub && !pf.is_test),
                         Item::Interface(i) => (Some(i.name.as_str()), i.is_pub && !pf.is_test),
                         Item::Macro(m) => (Some(m.name.as_str()), m.is_pub && !pf.is_test),
-                        Item::AttrDecl(a) => (Some(a.name.as_str()), a.is_pub && !pf.is_test),
+                        Item::AttrDecl(a) => {
+                            let canon = canonical_attr_id(a, &pf.path, manifest);
+                            sexp.all_attrs.insert(a.name.clone());
+                            if a.is_pub && !pf.is_test {
+                                sexp.pub_attrs.insert(a.name.clone(), canon.clone());
+                                sexp.pub_symbols.insert(a.name.clone(), canon);
+                                sexp.pub_symbol_pkgs.entry(a.name.clone()).or_default().insert(pkg_id);
+                            }
+                            (Some(a.name.as_str()), false)
+                        }
                         _ => (None, false),
                     };
                     if let Some(nm) = name {
@@ -862,6 +940,7 @@ impl ProjectLoader {
                         }
                     }
                 }
+                self.file_exports.insert(pf.path.clone(), sexp.clone());
                 sibling_file_exports.insert(pf.path.clone(), sexp);
             }
         }
@@ -956,6 +1035,11 @@ impl ProjectLoader {
                                 let target_sym = resolve_imported_item(&dep_exp, &item, raw_path)?;
                                 let pkgs = dep_exp.pkgs_for_symbol(&item);
                                 let local_name = alias.clone().unwrap_or_else(|| item.clone());
+                                if let Some(canon_attr) = dep_exp.pub_attrs.get(&item) {
+                                    bindings
+                                        .direct_attrs
+                                        .insert(local_name.clone(), canon_attr.clone());
+                                }
                                 if local_name != target_sym {
                                     bindings
                                         .direct_aliases
@@ -978,6 +1062,11 @@ impl ProjectLoader {
                                 let target_sym = resolve_imported_item(&dep_exp, &item, raw_path)?;
                                 let pkgs = dep_exp.pkgs_for_symbol(&item);
                                 let local_name = alias.clone().unwrap_or_else(|| item.clone());
+                                if let Some(canon_attr) = dep_exp.pub_attrs.get(&item) {
+                                    bindings
+                                        .direct_attrs
+                                        .insert(local_name.clone(), canon_attr.clone());
+                                }
                                 if local_name != target_sym {
                                     bindings
                                         .direct_aliases
@@ -1037,6 +1126,9 @@ impl ProjectLoader {
                                 );
                             }
                         }
+                        for (orig, canon) in &dep_exp.pub_attrs {
+                            bindings.direct_attrs.insert(orig.clone(), canon.clone());
+                        }
                     }
                     ImportKind::Selective { segments, names } => {
                         let resolved = resolve_dotted_import(
@@ -1082,6 +1174,11 @@ impl ProjectLoader {
                                 .alias
                                 .clone()
                                 .unwrap_or_else(|| named.name.clone());
+                            if let Some(canon_attr) = dep_exp.pub_attrs.get(&named.name) {
+                                bindings
+                                    .direct_attrs
+                                    .insert(local_name.clone(), canon_attr.clone());
+                            }
                             if local_name != target_sym {
                                 bindings
                                     .direct_aliases
@@ -1115,6 +1212,8 @@ impl ProjectLoader {
             pub_symbols: BTreeMap::new(),
             pub_symbol_pkgs: BTreeMap::new(),
             all_symbols: BTreeSet::new(),
+            pub_attrs: BTreeMap::new(),
+            all_attrs: BTreeSet::new(),
         };
         for prev in preloaded_exports {
             exports.included_pkgs.extend(prev.included_pkgs);
@@ -1127,7 +1226,14 @@ impl ProjectLoader {
             for s in prev.all_symbols {
                 exports.all_symbols.insert(s);
             }
+            for (k, v) in prev.pub_attrs {
+                exports.pub_attrs.entry(k).or_insert(v);
+            }
+            for a in prev.all_attrs {
+                exports.all_attrs.insert(a);
+            }
         }
+        let mut pkg_local_attrs: BTreeMap<String, String> = BTreeMap::new();
 
         // Snapshot type aliases visible to this package so `overload_sig_key` expands local aliases.
         let mut pkg_type_aliases = self.global_type_aliases.clone();
@@ -1267,10 +1373,15 @@ impl ProjectLoader {
                         }
                     }
                     Item::AttrDecl(a) => {
-                        exports.all_symbols.insert(a.name.clone());
+                        let orig = a.name.clone();
+                        let canon = canonical_attr_id(a, &pf.path, manifest);
+                        pkg_local_attrs.insert(orig.clone(), canon.clone());
+                        exports.all_symbols.insert(orig.clone());
+                        exports.all_attrs.insert(orig.clone());
                         if a.is_pub && !pf.is_test {
-                            exports.pub_symbols.insert(a.name.clone(), a.name.clone());
-                            exports.pub_symbol_pkgs.entry(a.name.clone()).or_default().insert(pkg_id);
+                            exports.pub_symbols.insert(orig.clone(), canon.clone());
+                            exports.pub_attrs.insert(orig.clone(), canon.clone());
+                            exports.pub_symbol_pkgs.entry(orig).or_default().insert(pkg_id);
                         }
                     }
                     _ => {}
@@ -1312,9 +1423,19 @@ impl ProjectLoader {
                     .entry(orig.clone())
                     .or_insert_with(|| (mangled.clone(), Vec::new()));
             }
+            for (orig, canon) in &pkg_local_attrs {
+                bindings
+                    .direct_attrs
+                    .entry(orig.clone())
+                    .or_insert_with(|| canon.clone());
+            }
             let vis = &mut self.file_visibility[pf.file_id as usize];
             for item in &mut pf.items {
-                if let Item::Fn(f) = item {
+                if let Item::AttrDecl(a) = item {
+                    let canon = canonical_attr_id(a, &pf.path, manifest);
+                    a.canonical_name = Some(canon.clone());
+                    a.name = canon;
+                } else if let Item::Fn(f) = item {
                     if let Some(mangled) = pkg_renames.get(&f.name) {
                         f.name = mangled.clone();
                     }
@@ -1327,8 +1448,11 @@ impl ProjectLoader {
                         t.name = mangled.clone();
                     }
                 }
-                if !bindings.namespaces.is_empty() || !bindings.direct_aliases.is_empty() {
-                    rewrite_item_bindings(item, &bindings, vis);
+                if !bindings.namespaces.is_empty()
+                    || !bindings.direct_aliases.is_empty()
+                    || !bindings.direct_attrs.is_empty()
+                {
+                    rewrite_item_bindings(item, &bindings, vis, &mut self.attr_diagnostics);
                 }
             }
             self.out_items.extend(pf.items);
@@ -1732,15 +1856,83 @@ fn rewrite_pattern_bindings(
     }
 }
 
+fn resolve_attr_name_only(raw: &str, bindings: &LocalBindings) -> Option<String> {
+    if let Some((ns, member)) = raw.rsplit_once('.') {
+        if let Some(dep_exp) = bindings.namespaces.get(ns) {
+            if let Some(canon) = dep_exp.pub_attrs.get(member) {
+                return Some(canon.clone());
+            }
+        }
+    } else if let Some(canon) = bindings.direct_attrs.get(raw) {
+        return Some(canon.clone());
+    }
+    None
+}
+
+fn rewrite_attrs(
+    attrs: &mut [Attr],
+    bindings: &LocalBindings,
+    vis: &mut FileVisibility,
+    attr_diags: &mut Vec<ComptimeDiagnostic>,
+) {
+    for attr in attrs {
+        let orig_name = attr.name.clone();
+        if let Some((ns, member)) = orig_name.rsplit_once('.') {
+            if let Some(dep_exp) = bindings.namespaces.get(ns) {
+                if let Some(canon) = dep_exp.pub_attrs.get(member) {
+                    if attr.source_name.is_none() {
+                        attr.source_name = Some(orig_name.clone());
+                    }
+                    attr.name = canon.clone();
+                    record_qualified_span(vis, attr.span, dep_exp.pkgs_for_symbol(member));
+                } else if dep_exp.all_attrs.contains(member) {
+                    attr_diags.push(ComptimeDiagnostic {
+                        code: "E0105".into(),
+                        message: format!(
+                            "attribute `@{}` is private in module `{}` (mark it `pub attr` to export)",
+                            orig_name, ns
+                        ),
+                        span: attr.span,
+                        notes: vec![],
+                    });
+                } else if !crate::is_builtin_attr_name(&orig_name) {
+                    let available: Vec<String> = dep_exp.pub_attrs.keys().cloned().collect();
+                    let note = if available.is_empty() {
+                        format!("module `{}` exports no attributes", ns)
+                    } else {
+                        format!("available attributes in `{}`: {}", ns, available.join(", "))
+                    };
+                    attr_diags.push(ComptimeDiagnostic {
+                        code: "E0216".into(),
+                        message: format!(
+                            "unknown attribute `@{}`: module `{}` does not export attribute `{}`",
+                            orig_name, ns, member
+                        ),
+                        span: attr.span,
+                        notes: vec![note],
+                    });
+                }
+            }
+        } else if let Some(canon) = bindings.direct_attrs.get(&orig_name) {
+            if attr.source_name.is_none() {
+                attr.source_name = Some(orig_name);
+            }
+            attr.name = canon.clone();
+        }
+    }
+}
+
 fn rewrite_item_bindings(
     item: &mut Item,
     bindings: &LocalBindings,
     vis: &mut FileVisibility,
+    attr_diags: &mut Vec<ComptimeDiagnostic>,
 ) {
     let empty_locals = BTreeSet::new();
     match item {
-        Item::Fn(f) => rewrite_fn_bindings(f, bindings, vis),
+        Item::Fn(f) => rewrite_fn_bindings(f, bindings, vis, attr_diags),
         Item::ExternFn(ef) => {
+            rewrite_attrs(&mut ef.attrs, bindings, vis, attr_diags);
             for p in &mut ef.params {
                 rewrite_type_bindings(&mut p.ty, bindings, vis);
             }
@@ -1749,6 +1941,7 @@ fn rewrite_item_bindings(
             }
         }
         Item::TypeAlias(ta) => {
+            rewrite_attrs(&mut ta.attrs, bindings, vis, attr_diags);
             rewrite_type_bindings(&mut ta.base, bindings, vis);
             if let Some(p) = &mut ta.predicate {
                 let mut locals = BTreeSet::from(["self".to_string()]);
@@ -1759,12 +1952,14 @@ fn rewrite_item_bindings(
             }
         }
         Item::Record(r) => {
+            rewrite_attrs(&mut r.attrs, bindings, vis, attr_diags);
             rewrite_type_param_bounds(&mut r.type_param_bounds, bindings);
             let mut field_locals = BTreeSet::from(["self".to_string()]);
             for f in &r.fields {
                 field_locals.insert(f.name.clone());
             }
             for f in &mut r.fields {
+                rewrite_attrs(&mut f.attrs, bindings, vis, attr_diags);
                 rewrite_type_bindings(&mut f.ty, bindings, vis);
                 if let Some(p) = &mut f.predicate {
                     rewrite_expr_bindings(p, bindings, vis, &field_locals);
@@ -1778,6 +1973,7 @@ fn rewrite_item_bindings(
             }
         }
         Item::Enum(e) => {
+            rewrite_attrs(&mut e.attrs, bindings, vis, attr_diags);
             rewrite_type_param_bounds(&mut e.type_param_bounds, bindings);
             for v in &mut e.variants {
                 for p in &mut v.fields {
@@ -1786,13 +1982,19 @@ fn rewrite_item_bindings(
             }
         }
         Item::Union(u) => {
+            rewrite_attrs(&mut u.attrs, bindings, vis, attr_diags);
             for f in &mut u.fields {
                 rewrite_type_bindings(&mut f.ty, bindings, vis);
             }
         }
+        Item::Bitfield(b) => {
+            rewrite_attrs(&mut b.attrs, bindings, vis, attr_diags);
+        }
         Item::Interface(iface) => {
+            rewrite_attrs(&mut iface.attrs, bindings, vis, attr_diags);
             rewrite_type_param_bounds(&mut iface.type_param_bounds, bindings);
             for m in &mut iface.methods {
+                rewrite_attrs(&mut m.attrs, bindings, vis, attr_diags);
                 rewrite_type_param_bounds(&mut m.type_param_bounds, bindings);
                 let mut locals = BTreeSet::new();
                 for p in &mut m.params {
@@ -1811,6 +2013,7 @@ fn rewrite_item_bindings(
             }
         }
         Item::Impl(imp) => {
+            rewrite_attrs(&mut imp.attrs, bindings, vis, attr_diags);
             rewrite_type_param_bounds(&mut imp.type_param_bounds, bindings);
             if let Some(i) = &mut imp.interface {
                 rewrite_type_bindings(i, bindings, vis);
@@ -1820,17 +2023,22 @@ fn rewrite_item_bindings(
                 rewrite_type_bindings(ty, bindings, vis);
             }
             for m in &mut imp.methods {
-                rewrite_fn_bindings(m, bindings, vis);
+                rewrite_fn_bindings(m, bindings, vis, attr_diags);
             }
         }
         Item::Const(c) => {
+            rewrite_attrs(&mut c.attrs, bindings, vis, attr_diags);
             rewrite_type_bindings(&mut c.ty, bindings, vis);
             rewrite_expr_bindings(&mut c.value, bindings, vis, &empty_locals);
         }
         Item::ComptimeBlock(b) => rewrite_block_bindings(b, bindings, vis, &empty_locals),
         Item::Macro(m) => {
+            rewrite_attrs(&mut m.attrs, bindings, vis, attr_diags);
             let locals: BTreeSet<String> = m.params.iter().cloned().collect();
             rewrite_expr_bindings(&mut m.body, bindings, vis, &locals);
+        }
+        Item::AttrDecl(a) => {
+            rewrite_attrs(&mut a.attrs, bindings, vis, attr_diags);
         }
         Item::MacroCall { args, .. } => {
             for a in args {
@@ -1858,7 +2066,9 @@ fn rewrite_fn_bindings(
     f: &mut FnDecl,
     bindings: &LocalBindings,
     vis: &mut FileVisibility,
+    attr_diags: &mut Vec<ComptimeDiagnostic>,
 ) {
+    rewrite_attrs(&mut f.attrs, bindings, vis, attr_diags);
     rewrite_type_param_bounds(&mut f.type_param_bounds, bindings);
     let mut locals = BTreeSet::new();
     for p in &mut f.params {
@@ -2018,6 +2228,16 @@ fn rewrite_expr_bindings(
             }
         }
         ExprKind::Call { callee, args } => {
+            if let ExprKind::Ident(fname) = &callee.kind {
+                if fname == "attr_id" && args.len() == 1 {
+                    if let Some(raw) = flatten_field_chain(&args[0].value) {
+                        if let Some(canon) = resolve_attr_name_only(&raw, bindings) {
+                            expr.kind = ExprKind::Str(canon);
+                            return;
+                        }
+                    }
+                }
+            }
             rewrite_expr_bindings(callee, bindings, vis, locals);
             for a in args {
                 rewrite_expr_bindings(&mut a.value, bindings, vis, locals);

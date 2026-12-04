@@ -2,6 +2,8 @@
 // 1) Using `await` inside a synchronous function MUST fail with E0601!
 // 2) Allocating a Record/List inside `@mem.no_heap` MUST fail with E0701!
 
+import std.mem
+
 pub record Point {
     x Int
     y Int

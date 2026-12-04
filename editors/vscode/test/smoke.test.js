@@ -147,7 +147,7 @@ test('real `taut lsp` process handles initialize, diagnostics, hover, definition
     const hoverResp = await hoverP;
     assert.ok(hoverResp.result.contents.value.includes('@web.post("/users")'), 'hover should display @web.post("/users")');
 
-    // Hover over `@web.get` attribute -> shows declared `pub attr web.get(path Text)` + doc
+    // Hover over `@web.get` attribute -> shows declared `pub attr get(path Text)` + doc
     const getAttrLine = text.split('\n').findIndex((l) => l.includes('@web.get("/health")'));
     const attrHoverP = rpc.waitFor((m) => m.id === 30);
     rpc.send({
@@ -157,7 +157,7 @@ test('real `taut lsp` process handles initialize, diagnostics, hover, definition
       params: { textDocument: { uri }, position: { line: getAttrLine, character: 2 } },
     });
     const attrHoverResp = await attrHoverP;
-    assert.ok(attrHoverResp.result.contents.value.includes('pub attr web.get(path Text)'), `unexpected @web.get hover: ${attrHoverResp.result.contents.value}`);
+    assert.ok(attrHoverResp.result.contents.value.includes('pub attr get(path Text)'), `unexpected @web.get hover: ${attrHoverResp.result.contents.value}`);
 
     // Go to definition on `@web.get` MUST jump to `pub attr web.get(path Text)` in std/web/app.taut!
     const attrDefP = rpc.waitFor((m) => m.id === 31);
@@ -209,6 +209,7 @@ test('real `taut lsp` process handles initialize, diagnostics, hover, definition
     // LSP 1.5: GPU `@gpu.kernel` + `@gpu.graph` CodeLens & Z3 Counterexample Quick Fix!
     const gpuUri = 'file:///tmp/vscode_smoke_gpu.taut';
     const gpuText = [
+      'import std.nn.gpu',
       '@gpu.kernel("elementwise")',
       'pub pure fn add_b(x List[Float32], b List[Float32], inout out List[Float32], n UInt32) {',
       '    let i = gpu_global_id_x() as Int',

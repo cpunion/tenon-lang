@@ -7,6 +7,7 @@
 //      `@derive(FromJson, JsonSchema)` + `SafeRelPath`
 //   4. Formally verified `AgentLease` (Z3 `mutate`), `@mem.no_heap`, `lock_lattice`, and `protocol state_machine`!
 
+import std.lock
 import std.core.types
 import std.core.ops
 import std.text.text
@@ -15,6 +16,8 @@ import std.os.io
 import std.os.env
 import lib.llm
 import lib.tools
+import std.mem
+import std.verify
 
 // =========================================================================
 // 1. Formally Verified Agent Lease, Lock Lattice & Protocol State Machine

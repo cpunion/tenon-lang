@@ -11,6 +11,7 @@
 
 import std.core.types
 import std.gpu.metal.gpu
+import std.ffi
 
 @ffi.c_src("mps_shim.m")
 @ffi.link(framework = "MetalPerformanceShaders")

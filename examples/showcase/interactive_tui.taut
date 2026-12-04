@@ -16,6 +16,7 @@ import std.text.text
 import std.ui.vdom as vd
 import std.ui.openui
 import std.ui.tui
+import std.ffi
 
 @ffi.c_src("../../std/os/term_shim.c")
 extern "C" {

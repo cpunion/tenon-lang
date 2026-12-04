@@ -11,6 +11,7 @@
 
 import std.core.types
 import std.core.ops
+import std.mem
 
 @mem.no_heap
 pure fn algo_max_depth(n Int) Int {

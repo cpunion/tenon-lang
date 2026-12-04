@@ -1,0 +1,14 @@
+// Taut Standard Library — std/verify/verify.taut
+// Importable formal-verification attributes (`import std.verify` -> `@verify.model_check`, `@verify.lemma`, ...).
+
+@builtin_attr("verify.model_check")
+pub attr model_check(...args Any)
+
+@builtin_attr("verify.lemma")
+pub attr lemma()
+
+@builtin_attr("verify.checkfree")
+pub attr checkfree()
+
+@builtin_attr("verify.strict_match")
+pub attr strict_match()

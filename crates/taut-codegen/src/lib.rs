@@ -7688,6 +7688,7 @@ pub fn main() Int {
     #[test]
     fn stackless_async_state_machine_suspends_resumes_and_frees_zero_leaks() {
         let src = r#"
+import std.mem
 @mem.no_heap
 pub pure fn combine(a Int, b Int) Int { a * 2 + b }
 
@@ -8544,6 +8545,7 @@ pub fn main() Int {
     #[test]
     fn llvm_aot_tier2_stack_promotion_slab_arena_and_flat_simd_list_zero_leaks() {
         let src = r#"
+import std.mem
 pub record Vec2 {
     x Int
     y Int

@@ -114,7 +114,20 @@ pub fn check_program(program: &Program) -> CheckReport {
         }
     }
 
-    // Run Protocol Constraint Solver if any distributed views/streams/subscribers exist
+    // Surface structured diagnostics emitted during module attribute resolution or `@comptime.check` hooks
+    // (e.g. `E0216` unknown/unimported attribute, `P2010`/`P2014` from `std/sync/topology.taut`,
+    // `E0953` from `std/lock/lock.taut`, or custom diagnostics from user domain libraries!).
+    for cd in &program.comptime_diagnostics {
+        ctx.diagnostics.push(Diagnostic {
+            code: cd.code.clone(),
+            message: cd.message.clone(),
+            span: cd.span,
+            notes: cd.notes.clone(),
+            counterexample: BTreeMap::new(),
+        });
+    }
+
+    // Read Derived DistributedAppManifest emitted by pure-Taut `std/sync/topology.taut`
     let manifest = match solve_distributed_manifest(program) {
         Ok(m) => m,
         Err(errs) => {
@@ -128,6 +141,7 @@ pub fn check_program(program: &Program) -> CheckReport {
     // Run Protocol / Lock-Lattice / Executable StateMachine Model Checks (Fail-Closed!)
     // Ensures `taut check`, `taut build`, `taut test`, and `taut lsp` NEVER silently exit 0
     // on violated protocol invariants, invalid negative controls, or fail-closed `Unknown` outcomes.
+    let has_comptime_lock_diag = program.comptime_diagnostics.iter().any(|d| d.code == "E0953");
     let proto_report = crate::modelcheck::check_program_protocols(program);
     for c in &proto_report.cases {
         let span = c.diagnostic_span.unwrap_or(Span::new(0, 0, 1, 1));
@@ -141,6 +155,9 @@ pub fn check_program(program: &Program) -> CheckReport {
                 span,
             });
         } else {
+            if c.protocol.starts_with("Lock") && has_comptime_lock_diag {
+                continue;
+            }
             let (code, headline) = match c.verdict {
                 crate::modelcheck::ModelCheckVerdict::Unknown => (
                     "E0951",
@@ -1687,67 +1704,135 @@ impl CheckerCtx {
         false
     }
 
-    fn check_all(&mut self, program: &Program) {
-        let mut attr_decls: BTreeMap<String, AttrDecl> = BTreeMap::new();
-        for item in &program.items {
-            if let Item::AttrDecl(a) = item {
-                attr_decls.insert(a.name.clone(), a.clone());
-            }
-        }
-        for item in &program.items {
-            let item_attrs: &[Attr] = match item {
-                Item::Fn(d) => &d.attrs,
-                Item::Record(d) => &d.attrs,
-                Item::Enum(d) => &d.attrs,
-                Item::Interface(d) => &d.attrs,
-                Item::Impl(d) => &d.attrs,
-                Item::TypeAlias(d) => &d.attrs,
-                Item::ExternFn(d) => &d.attrs,
-                Item::Bitfield(d) => &d.attrs,
-                Item::Union(d) => &d.attrs,
-                Item::Const(d) => &d.attrs,
-                Item::AttrDecl(d) => &d.attrs,
-                _ => &[],
-            };
-            if !attr_decls.is_empty() && !item_attrs.is_empty() {
-                let empty_vars = BTreeMap::new();
-                for attr in item_attrs {
-                    if let Some(decl) = attr_decls.get(&attr.name) {
-                        if attr.args.len() != decl.params.len() {
-                            self.diagnostics.push(Diagnostic {
-                                code: "E0202".into(),
-                                message: format!(
-                                    "attribute `@{}` expects {} argument(s), found {}",
-                                    attr.name,
-                                    decl.params.len(),
-                                    attr.args.len()
-                                ),
-                                span: attr.span,
-                                notes: vec![],
-                                counterexample: BTreeMap::new(),
-                            });
-                        } else {
-                            for (p, a) in decl.params.iter().zip(attr.args.iter()) {
-                                let aty = self.infer_expr_type_expected(&a.value, Some(&p.ty), &empty_vars);
-                                if !self.types_compatible(&p.ty, &aty) {
-                                    self.diagnostics.push(Diagnostic {
-                                        code: "E0205".into(),
-                                        message: format!(
-                                            "attribute `@{}` parameter `{}` expects `{}`, found `{}`",
-                                            attr.name,
-                                            p.name,
-                                            p.ty.display_name(),
-                                            aty.display_name()
-                                        ),
-                                        span: a.value.span,
-                                        notes: vec![],
-                                        counterexample: BTreeMap::new(),
-                                    });
-                                }
+    fn validate_attr_list(
+        &mut self,
+        attrs: &[Attr],
+        attr_decls: &BTreeMap<String, AttrDecl>,
+        already_reported_spans: &BTreeSet<(u32, usize, usize)>,
+    ) {
+        let empty_vars = BTreeMap::new();
+        for attr in attrs {
+            if attr.source_name.is_some() {
+                if let Some(decl) = attr_decls.get(&attr.name) {
+                    let is_variadic = decl.params.iter().any(|p| p.is_variadic);
+                    if is_variadic {
+                        continue;
+                    }
+                    if attr.args.len() != decl.params.len() {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0202".into(),
+                            message: format!(
+                                "attribute `@{}` expects {} argument(s), found {}",
+                                attr.display_name(),
+                                decl.params.len(),
+                                attr.args.len()
+                            ),
+                            span: attr.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                    } else {
+                        for (p, a) in decl.params.iter().zip(attr.args.iter()) {
+                            let aty =
+                                self.infer_expr_type_expected(&a.value, Some(&p.ty), &empty_vars);
+                            if !self.types_compatible(&p.ty, &aty) {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0205".into(),
+                                    message: format!(
+                                        "attribute `@{}` parameter `{}` expects `{}`, found `{}`",
+                                        attr.display_name(),
+                                        p.name,
+                                        p.ty.display_name(),
+                                        aty.display_name()
+                                    ),
+                                    span: a.value.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
                             }
                         }
                     }
                 }
+            } else if !taut_syntax::is_builtin_attr_name(&attr.name) {
+                let span_key = (attr.span.file_id, attr.span.start, attr.span.end);
+                if already_reported_spans.contains(&span_key) {
+                    continue;
+                }
+                let hint = if attr.name.starts_with("gpu.") {
+                    "add `import std.nn.gpu` (or `import std.gpu.attr as gpu`) to bring `@gpu.*` into scope".to_string()
+                } else if attr.name.starts_with("mem.") {
+                    "add `import std.mem` to bring `@mem.no_heap` / `@mem.arena` / `@mem.fip` into scope".to_string()
+                } else if attr.name.starts_with("ffi.") {
+                    "add `import std.ffi` to bring `@ffi.*` into scope".to_string()
+                } else if attr.name.starts_with("verify.") {
+                    "add `import std.verify` to bring `@verify.*` into scope".to_string()
+                } else if attr.name.starts_with("evolve.") {
+                    "add `import std.evolve` to bring `@evolve.*` into scope".to_string()
+                } else if attr.name.starts_with("lock.") {
+                    "add `import std.lock` to bring `@lock.lattice` / `@lock.acquires` into scope".to_string()
+                } else if attr.name.starts_with("sync.") {
+                    "add `import std.sync.topology as sync` (or `import std.sync`) to bring `@sync.*` into scope".to_string()
+                } else if attr.name.starts_with("web.") {
+                    "add `import std.web.app as web` to bring `@web.*` route attributes into scope".to_string()
+                } else if attr.name.starts_with("db.") {
+                    "add `import std.db.ddl as db` to bring `@db.*` schema attributes into scope".to_string()
+                } else {
+                    "declare the attribute with `pub attr ...` or `import` the module that exports it".to_string()
+                };
+                self.diagnostics.push(Diagnostic {
+                    code: "E0216".into(),
+                    message: format!("unknown or unimported attribute `@{}`", attr.display_name()),
+                    span: attr.span,
+                    notes: vec![hint],
+                    counterexample: BTreeMap::new(),
+                });
+            }
+        }
+    }
+
+    fn check_all(&mut self, program: &Program) {
+        let mut attr_decls: BTreeMap<String, AttrDecl> = BTreeMap::new();
+        for item in &program.items {
+            if let Item::AttrDecl(a) = item {
+                attr_decls.insert(a.canonical().to_string(), a.clone());
+                attr_decls.insert(a.name.clone(), a.clone());
+            }
+        }
+        let already_reported_spans: BTreeSet<(u32, usize, usize)> = program
+            .comptime_diagnostics
+            .iter()
+            .filter(|d| d.code == "E0216" || d.code == "E0105")
+            .map(|d| (d.span.file_id, d.span.start, d.span.end))
+            .collect();
+        for item in &program.items {
+            match item {
+                Item::Fn(d) => self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans),
+                Item::Record(d) => {
+                    self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans);
+                    for f in &d.fields {
+                        self.validate_attr_list(&f.attrs, &attr_decls, &already_reported_spans);
+                    }
+                }
+                Item::Enum(d) => self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans),
+                Item::Interface(d) => {
+                    self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans);
+                    for m in &d.methods {
+                        self.validate_attr_list(&m.attrs, &attr_decls, &already_reported_spans);
+                    }
+                }
+                Item::Impl(d) => {
+                    self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans);
+                    for m in &d.methods {
+                        self.validate_attr_list(&m.attrs, &attr_decls, &already_reported_spans);
+                    }
+                }
+                Item::TypeAlias(d) => self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans),
+                Item::ExternFn(d) => self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans),
+                Item::Bitfield(d) => self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans),
+                Item::Union(d) => self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans),
+                Item::Const(d) => self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans),
+                Item::AttrDecl(d) => self.validate_attr_list(&d.attrs, &attr_decls, &already_reported_spans),
+                _ => {}
             }
             match item {
                 Item::Record(r) => {

@@ -1,0 +1,32 @@
+// Taut Standard Library — std/evolve/evolve.taut
+// Importable schema-evolution attributes (`import std.evolve` -> `@evolve.schema`, `@evolve.migration`, ...).
+
+@builtin_attr("evolve.schema")
+pub attr schema(...args Any)
+
+@builtin_attr("evolve.field")
+pub attr field(...args Any)
+
+@builtin_attr("evolve.migration")
+pub attr migration(...args Any)
+
+@builtin_attr("evolve.archive")
+pub attr archive()
+
+@builtin_attr("evolve.retain")
+pub attr retain(...args Any)
+
+@builtin_attr("evolve.allow_loss")
+pub attr allow_loss(...args Any)
+
+@builtin_attr("evolve.from")
+pub attr from(...args Any)
+
+@builtin_attr("evolve.alias")
+pub attr alias(...args Any)
+
+@builtin_attr("evolve.requires_cap")
+pub attr requires_cap(...args Any)
+
+@builtin_attr("evolve.supports_cap")
+pub attr supports_cap(...args Any)

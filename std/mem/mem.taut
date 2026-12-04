@@ -1,0 +1,11 @@
+// Taut Standard Library — std/mem/mem.taut
+// Importable memory-contract attributes (`import std.mem` -> `@mem.no_heap`, `@mem.arena`, `@mem.fip`).
+
+@builtin_attr("mem.no_heap")
+pub attr no_heap(...args Any)
+
+@builtin_attr("mem.arena")
+pub attr arena(...args Any)
+
+@builtin_attr("mem.fip")
+pub attr fip(...args Any)

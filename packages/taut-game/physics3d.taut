@@ -4,6 +4,7 @@
 
 import std.core.types
 import std.math
+import std.mem
 
 /// `@mem.no_heap` 3D sphere-sphere overlap test (squared distance avoids sqrt).
 @mem.no_heap

@@ -22,6 +22,15 @@ pub struct FileVisibility {
     pub imported_namespaces: BTreeMap<String, (Vec<u32>, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComptimeDiagnostic {
+    pub code: String,
+    pub message: String,
+    pub span: Span,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Program {
     pub items: Vec<Item>,
@@ -43,6 +52,13 @@ pub struct Program {
     /// Preserved compile-time-only items (`macro`, `comptime fn`) after expansion for IDE/LSP navigation.
     #[serde(default)]
     pub comptime_items: Vec<Item>,
+    /// Structured diagnostics emitted by module attribute resolution or `@comptime.check` hooks.
+    #[serde(default)]
+    pub comptime_diagnostics: Vec<ComptimeDiagnostic>,
+    /// Named JSON/text build & verification artifacts emitted by `@comptime.check` hooks
+    /// (e.g. `"sync.manifest"`, `"verify.protocol_cases"`).
+    #[serde(default)]
+    pub comptime_artifacts: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,15 +99,33 @@ pub struct AttrDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
     pub name: String,
+    /// Canonical module-qualified (or `@builtin_attr(...)`) attribute ID assigned during loading.
+    #[serde(default)]
+    pub canonical_name: Option<String>,
     pub params: Vec<ParamDecl>,
     pub span: Span,
+}
+
+impl AttrDecl {
+    pub fn canonical(&self) -> &str {
+        self.canonical_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attr {
     pub name: String,
+    /// Original user-written spelling before module attribute resolution (e.g. `"web.get"`).
+    #[serde(default)]
+    pub source_name: Option<String>,
     pub args: Vec<AttrArg>,
     pub span: Span,
+}
+
+impl Attr {
+    pub fn display_name(&self) -> &str {
+        self.source_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,7 +314,7 @@ impl FnDecl {
             .collect()
     }
 
-    /// Returns true if this function is a schema-evolution lens (`@evolve.schema.migration` or carries `@vN` versioned parameter/return types).
+    /// Returns true if this function is a schema-evolution lens (`@evolve.migration` or carries `@vN` versioned parameter/return types).
     pub fn is_evolution_lens_fn(&self) -> bool {
         fn ty_has_version(ty: &TypeExpr) -> bool {
             match ty {

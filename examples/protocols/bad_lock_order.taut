@@ -1,6 +1,8 @@
 // Negative Control: Out-of-order lock acquisition violates `SessionLock < StorageTxnLock`!
 // `taut modelcheck examples/protocols/bad_lock_order.taut` MUST reject with DeadlockFreeLockOrder!
 
+import std.lock
+
 @lock.lattice
 pub enum KernelLocks {
     SessionLock

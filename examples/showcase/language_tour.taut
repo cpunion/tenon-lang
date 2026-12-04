@@ -16,6 +16,7 @@ import std.text.text
 import std.encoding.json
 import std.os.io
 import std.gpu.tensor
+import std.nn.gpu
 
 // =========================================================================
 // 1. Refined Types & Zero-Boilerplate `@verify.checkfree` Loops (No Bounds/Div Checks!)

@@ -9,6 +9,7 @@
 
 import std.core.types
 import std.text.text
+import std.ffi
 
 pub record Portfolio {
     ticker Text

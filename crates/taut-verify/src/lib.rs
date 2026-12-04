@@ -52,6 +52,7 @@ pub use sync_solver::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use taut_syntax::parse;
 
     #[test]
@@ -135,6 +136,7 @@ pub fn bad_date() Date {
     #[test]
     fn evolution_discovers_century_leap_year_counterexample_1900() {
         let v1 = parse(r#"
+import std.evolve
 pub pure fn is_leap_year(y Int) Bool { y % 4 == 0 }
 pub pure fn days_in_month(y Int, m Int) Int {
     match m {
@@ -151,6 +153,7 @@ pub record Date {
 }
 "#).unwrap();
         let v2 = parse(r#"
+import std.evolve
 pub pure fn is_leap_year(y Int) Bool { (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) }
 pub pure fn days_in_month(y Int, m Int) Int {
     match m {
@@ -245,7 +248,27 @@ pub fn shift_safe(inout d Date)
 
     #[test]
     fn custom_tn_protocol_ast_bfs_lock_lattice_and_trace_refinement() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let load_inline = |name: &str, src: &str| {
+            let fake = repo_root.join(format!("examples/protocols/__{}.taut", name));
+            let mut ov = BTreeMap::new();
+            ov.insert(fake.clone(), src.to_string());
+            taut_syntax::load_package_with_overlays(
+                &fake,
+                taut_syntax::LoadMode::Production,
+                &BTreeMap::new(),
+                &ov,
+            )
+            .unwrap()
+        };
         let src = r#"
+import std.verify
+import std.lock
+
 @lock.lattice
 pub enum KernelLocks {
     SessionLock
@@ -289,14 +312,17 @@ impl StateMachine for CustomFencedLease {
     }
 }
 "#;
-        let prog = parse(src).unwrap();
+        let prog = load_inline("lock_ok", src);
         let rep = check_program_protocols(&prog);
         assert!(rep.ok, "StateMachine protocol checks failed: {:?}", rep.cases);
+        assert!(rep.cases.iter().any(|c| c.protocol == "LockLattice::KernelLocks" && c.passed));
         assert!(rep.cases.iter().any(|c| c.protocol == "CustomFencedLease" && c.case_name == "safety_proof" && c.passed));
         assert!(rep.cases.iter().any(|c| c.protocol == "CustomFencedLease" && c.case_name == "negative_fault_DropFence" && c.passed));
 
-        // Negative control: bad lock order MUST fail!
-        let bad_lock = parse(r#"
+        // Negative control 1: direct bad lock order MUST fail via pure-Taut `std/lock/lock.taut`!
+        let bad_lock = load_inline("lock_bad_direct", r#"
+import std.lock
+
 @lock.lattice
 pub enum KernelLocks {
     SessionLock
@@ -304,9 +330,35 @@ pub enum KernelLocks {
 }
 @lock.acquires("StorageTxnLock", "SessionLock")
 pub fn bad_fn(x Int) Int { x }
-"#).unwrap();
+"#);
         let bad_rep = check_program_protocols(&bad_lock);
         assert!(!bad_rep.ok, "inverted lock acquisition order must fail");
+        let bad_chk = check_program(&bad_lock);
+        assert!(!bad_chk.ok && bad_chk.diagnostics.iter().any(|d| d.code == "E0953"));
+
+        // Negative control 2: cross-function transitive deadlock caught via `callees_of(fi)` in `std/lock/lock.taut`!
+        let bad_trans = load_inline("lock_bad_transitive", r#"
+import std.lock
+
+@lock.lattice
+pub enum KernelLocks {
+    SessionLock
+    StorageTxnLock
+}
+@lock.acquires(KernelLocks.SessionLock)
+pub fn inner_session(x Int) Int { x + 1 }
+
+@lock.acquires(KernelLocks.StorageTxnLock)
+pub fn outer_txn(x Int) Int { inner_session(x) }
+"#);
+        let trans_rep = check_program_protocols(&bad_trans);
+        assert!(!trans_rep.ok, "cross-function transitive lock inversion must fail");
+        let trans_chk = check_program(&bad_trans);
+        assert!(
+            !trans_chk.ok && trans_chk.diagnostics.iter().any(|d| d.code == "E0953" && d.message.contains("inner_session")),
+            "expected E0953 transitive lock inversion naming inner_session, got {:?}",
+            trans_chk.diagnostics
+        );
 
         // Runtime Trace Refinement positive + negative check!
         let good_trace = vec![
@@ -331,6 +383,7 @@ pub fn bad_fn(x Int) Int { x }
     fn p0_modelcheck_soundness_state_cap_unsupported_init_and_fault_targeting() {
         // 1. State cap exhaustion MUST return Unknown (NEVER false PASS!), even when violating state is just past the cap.
         let cap_src = r#"
+import std.verify
 pub enum CapEv { Inc }
 pub enum CapRej { Done }
 pub record ReachPastCap { x Int }
@@ -357,6 +410,7 @@ impl StateMachine for ReachPastCap {
 
         // 2. Pure helper call `increment(self.x)` executes faithfully on Shared-MIR and catches the real violation!
         let call_src = r#"
+import std.verify
 pub pure fn increment(v Int) Int { v + 1 }
 pub enum CallEv { Step }
 pub enum CallRej { Done }
@@ -385,6 +439,7 @@ impl StateMachine for HelperCallProto {
         // 3. Init-state invariant violation MUST fail BOTH `taut modelcheck` AND `taut check`,
         //    and MUST NOT let a paired fault case pass vacuously!
         let init_bad_src = r#"
+import std.verify
 pub enum InitEv { Reset, Bump }
 pub enum InitRej { Done }
 pub record BrokenInit { x Int }
@@ -419,6 +474,7 @@ impl StateMachine for BrokenInit {
 
         // 4. Fault targeting via `expect_violation`: wrong invariant fails (`E0952`), exact target passes!
         let wrong_target_src = r#"
+import std.verify
 pub enum TargEv { Tick, BreakA }
 pub enum TargRej { Done }
 pub record TargetedFaults { a Int, b Int }
@@ -458,6 +514,7 @@ impl StateMachine for TargetedFaults {
 
         // 5. MIR-aligned wrapping integer arithmetic (NOT saturating!): i64::MAX + 1 wraps to negative!
         let wrap_src = r#"
+import std.verify
 pub enum WrapEv { Wrap }
 pub enum WrapRej { Done }
 pub record WrappingArith { x Int }
@@ -482,6 +539,7 @@ impl StateMachine for WrappingArith {
     #[test]
     fn enforces_async_effect_discipline_and_no_heap_alloc_contract() {
         let bad = parse(r#"
+import std.mem
 pub record Point { x Int, y Int }
 pub async fn a(v Int) Int { await yield_val(v) }
 pub fn bad_sync(v Int) Int { await a(v) }
@@ -498,6 +556,7 @@ pub fn bad_alloc(v Int) Point { Point { x = v, y = v } }
     fn enforces_exhaustiveness_requires_purity_immutability_and_type_checks() {
         // 1. Positive: exhaustive enum/Option/Result match + diverging-if narrowing + call-site requires + pure fn!
         let good = parse(r#"
+import std.mem
 pub type NonNegative = Int where self >= 0
 
 pub enum JsonVal {
@@ -587,6 +646,7 @@ pub fn bad_checks(v JsonVal) Int {
     #[test]
     fn rejects_stdlib_v2_contract_violations() {
         let bad = parse(r#"
+import std.mem
 pub type NonNegative = Int where self >= 0
 pub type HexNibble   = Int where 0 <= self && self <= 15
 pub type MaxBytes    = Int where self >= 64
@@ -640,6 +700,7 @@ pub fn bad_uses(opt Option[Int]) Int {
     #[test]
     fn evolve_matches_by_field_name_and_from_rename_without_field_ids() {
         let v1 = parse(r#"
+import std.evolve
 @evolve.schema
 pub record Order {
     id     Int64
@@ -647,6 +708,7 @@ pub record Order {
 }
 "#).unwrap();
         let v2_safe = parse(r#"
+import std.evolve
 @evolve.schema
 pub record Order {
     id Int64
@@ -660,6 +722,7 @@ pub record Order {
         assert_eq!(rep_safe.entities[0].added_optional_fields, vec!["note".to_string()]);
 
         let v2_narrow = parse(r#"
+import std.evolve
 @evolve.schema
 pub record Order {
     id Int64
@@ -673,6 +736,7 @@ pub record Order {
 
         // Version-first field base type change (`Int64 -> Text`) caught automatically!
         let v2_type_change = parse(r#"
+import std.evolve
 @evolve.schema
 pub record Order {
     id     Int64
@@ -1139,6 +1203,7 @@ pub fn bad_eq_and_tuple() Int {
     fn verifies_systems_suite_positive_and_negative_controls() {
         // 1. Positive control: full S1 + S2 + S3 systems syntax verifies cleanly
         let good = parse(r#"
+import std.ffi
 pub const MAX_N USize = 4
 pub type UnitFloat = Float where 0.0 <= self && self <= 1.0
 
@@ -1222,6 +1287,7 @@ pub fn ok_systems() Int {
         //    - Unsafe operations outside `unsafe`: union read, ptr_read, extern call (E0800)
         //    - Unknown field in `offset_of` (E0206)
         let bad = parse(r#"
+import std.ffi
 pub type UnitFloat = Float where 0.0 <= self && self <= 1.0
 
 @ffi.repr(C)
@@ -1582,6 +1648,7 @@ pub pure fn bad_casts(x Range3to5) Int {
     #[test]
     fn verifies_mir_overflow_proofs_escape_analysis_and_fip_contract() {
         let good = parse(r#"
+import std.mem
 pub type Small = Int where self >= 0 && self <= 1000
 pub record Pair { a Int  b Int }
 
@@ -1618,6 +1685,7 @@ pub pure fn bounded_sum(a Small, b Small) Int {
 
         // Negative `@mem.fip` violations -> E0620
         let bad = parse(r#"
+import std.mem
 pub record Pair { a Int  b Int }
 
 @mem.fip
@@ -1809,6 +1877,7 @@ pub pure fn bad_hof(x Range[1, 10]) Range[2, 20] {
     #[test]
     fn verifies_tier2_stack_promotion_arena_safety_incremental_early_cutoff_and_parallel_smt() {
         let src_ok = r#"
+import std.mem
 pub record Pair {
     x Int
     y Int
@@ -1842,6 +1911,7 @@ pub fn arena_sum(n Int where self >= 0 && self <= 100) Int {
 
         // Negative test: `@mem.arena` function returning heap type `Pair` must fail with E0621
         let src_bad = r#"
+import std.mem
 pub record Pair {
     x Int
     y Int
@@ -2007,6 +2077,7 @@ pub pure fn illegal_pure(v Int) Int {
         // 1. `@verify.checkfree` positive control: all indices proved safe & all ops proved overflow-free + nonzero div
         let cf_ok = parse(
             r#"
+import std.verify
 @verify.checkfree
 pub pure fn safe_kernel(a Int where 0 <= self && self <= 100, b Int where 1 <= self && self <= 100) Int {
     let xs = list_filled(4, 1)
@@ -2031,6 +2102,7 @@ pub pure fn safe_kernel(a Int where 0 <= self && self <= 100, b Int where 1 <= s
         // 2. `@verify.checkfree` negative control: unproved bounds & unproved overflow -> E0622
         let cf_bad = parse(
             r#"
+import std.verify
 @verify.checkfree
 pub pure fn unsafe_kernel(xs List[Int], i Int, x Int, y Int) Int {
     let v = xs[i]
@@ -2411,6 +2483,7 @@ pub pure fn sum_auto_inv(xs List[Int]) Int {
         // 1. `@gpu.struct` positive (POD layout proof) vs negative (RC field -> E0830)
         let gpu_ok = parse(
             r#"
+import std.nn.gpu
 @gpu.struct("std430")
 pub record QuadInstance {
     x      Float32
@@ -2441,6 +2514,7 @@ pub pure fn ok_quad() Int { 48 }
 
         let gpu_bad = parse(
             r#"
+import std.nn.gpu
 @gpu.struct("std430")
 pub record BadGpuStruct {
     label Text
@@ -2501,6 +2575,7 @@ pub pure fn bad_dims() Int {
         // 4. `@gpu.graph` RAW/WAW hazard rejection (`E0841`)
         let gpu_hazard = parse(
             r#"
+import std.nn.gpu
 @gpu.kernel("elementwise")
 pub fn scale_buf(src List[Float32], inout dst List[Float32]) {
     let i = gpu_global_id_x()
@@ -7143,7 +7218,7 @@ pub fn caller_impure_unsupported(x Int) Int
             ("let pair = (1, 2); let x = match pair { v => v.1 }; out[gpu_global_id_x()] = x as Float32", "E0844"),
         ];
         for (body, code) in cases {
-            let src = format!("@gpu.kernel\npub fn probe(inout out List[Float32]) {{ {body} }}");
+            let src = format!("import std.nn.gpu\n@gpu.kernel\npub fn probe(inout out List[Float32]) {{ {body} }}");
             let report = check_program(&parse(&src).unwrap());
             assert!(report.diagnostics.iter().any(|d| d.code == code), "{body}: {:?}", report.diagnostics);
             if code == "E0842" {
@@ -7163,11 +7238,11 @@ pub fn caller_impure_unsupported(x Int) Int
             ("@gpu.struct(\"std430\")\npub record Cell { value Float64 }", "input List[Cell], inout out List[Float32]", "let i = gpu_global_id_x(); out[i] = input[i].value as Float32"),
         ];
         for (declarations, params, body) in fixtures {
-            let src = format!("{declarations}\n@gpu.kernel\npub fn probe({params}) {{ {body} }}");
+            let src = format!("import std.nn.gpu\n{declarations}\n@gpu.kernel\npub fn probe({params}) {{ {body} }}");
             let report = check_program(&parse(&src).unwrap());
             assert!(report.diagnostics.iter().any(|d| d.code == "E0844" && d.message.contains("Float64")), "{src}: {:?}", report.diagnostics);
         }
-        let src = "@gpu.kernel\npub fn probe(input List[Float32], inout out List[Float32]) { let i = gpu_global_id_x(); out[i] = input[i] + 1.0 }\npub fn host(x Float64) Float64 { x + 1.0 }";
+        let src = "import std.nn.gpu\n@gpu.kernel\npub fn probe(input List[Float32], inout out List[Float32]) { let i = gpu_global_id_x(); out[i] = input[i] + 1.0 }\npub fn host(x Float64) Float64 { x + 1.0 }";
         let report = check_program(&parse(src).unwrap());
         assert!(report.ok, "{:?}", report.diagnostics);
     }
@@ -7177,6 +7252,7 @@ pub fn caller_impure_unsupported(x Int) Int
         // 1. Legitimate kernels pass check_program and MUST NOT emit any false disjoint-write
         //    race-freedom proof label (only separate barrier-uniformity check proof).
         let ok_src = r#"
+import std.nn.gpu
 @gpu.kernel("elementwise")
 pub pure fn ok_1d(x List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
@@ -7251,6 +7327,7 @@ pub fn ok_uniform_return_and_group_barrier(inout out List[Float32], n UInt32) {
             (
                 "const_zero",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_const(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7261,6 +7338,7 @@ pub fn bad_const(x List[Float32], inout out List[Float32]) {
             (
                 "mod_two",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_mod(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7271,6 +7349,7 @@ pub fn bad_mod(x List[Float32], inout out List[Float32]) {
             (
                 "div_two",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_div(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7281,6 +7360,7 @@ pub fn bad_div(x List[Float32], inout out List[Float32]) {
             (
                 "scaled_div_two",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_scaled_div(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7291,6 +7371,7 @@ pub fn bad_scaled_div(x List[Float32], inout out List[Float32]) {
             (
                 "zero_mul_i",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_zero_mul(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7301,6 +7382,7 @@ pub fn bad_zero_mul(x List[Float32], inout out List[Float32]) {
             (
                 "i_minus_i",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_sub_self(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7311,6 +7393,7 @@ pub fn bad_sub_self(x List[Float32], inout out List[Float32]) {
             (
                 "reassigned_to_const",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_reassigned(x List[Float32], inout out List[Float32]) {
     var i = gpu_global_id_x()
@@ -7322,6 +7405,7 @@ pub fn bad_reassigned(x List[Float32], inout out List[Float32]) {
             (
                 "local_id_cross_workgroup",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_lid(x List[Float32], inout out List[Float32]) {
     let lid = gpu_local_id_x()
@@ -7332,6 +7416,7 @@ pub fn bad_lid(x List[Float32], inout out List[Float32]) {
             (
                 "cross_write_site_adjacent",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_cross_site(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7343,6 +7428,7 @@ pub fn bad_cross_site(x List[Float32], inout out List[Float32]) {
             (
                 "cross_write_site_scaled",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_cross_scaled(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7354,6 +7440,7 @@ pub fn bad_cross_scaled(x List[Float32], inout out List[Float32]) {
             (
                 "shadowed_inner_gid_leaves_outer_zero",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_shadow_outer_zero(x List[Float32], inout out List[Float32]) {
     let i = 0
@@ -7368,6 +7455,7 @@ pub fn bad_shadow_outer_zero(x List[Float32], inout out List[Float32]) {
             (
                 "nested_block_unused_gid_no_varid_collision",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_nested_block_write(inout out List[Float32]) {
     let idx Int = {
@@ -7385,6 +7473,7 @@ pub fn bad_nested_block_write(inout out List[Float32]) {
             (
                 "nested_block_direct_unused_gid_no_varid_collision",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_nested_block_write_direct(inout out List[Float32]) {
     let idx Int = {
@@ -7402,6 +7491,7 @@ pub fn bad_nested_block_write_direct(inout out List[Float32]) {
             (
                 "assign_index_eval_before_rhs_mutation",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_assign_eval_order(inout out List[Float32]) {
     var i = 0
@@ -7429,6 +7519,7 @@ pub fn bad_assign_eval_order(inout out List[Float32]) {
             (
                 "else_if_barrier",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_else_if(inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
@@ -7444,6 +7535,7 @@ pub fn bad_else_if(inout out List[Float32], n UInt32) {
             (
                 "match_barrier",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_match(inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7460,6 +7552,7 @@ pub fn bad_match(inout out List[Float32]) {
             (
                 "nested_expr_barrier",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_nested(inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
@@ -7476,6 +7569,7 @@ pub fn bad_nested(inout out List[Float32], n UInt32) {
             (
                 "after_divergent_early_return",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_early_ret(inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
@@ -7490,6 +7584,7 @@ pub fn bad_early_ret(inout out List[Float32], n UInt32) {
             (
                 "loop_with_divergent_break",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_loop_break(inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7508,6 +7603,7 @@ pub fn bad_loop_break(inout out List[Float32]) {
             (
                 "loop_with_divergent_return",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_loop_ret(inout out List[Float32]) {
     let i = gpu_global_id_x()
@@ -7526,6 +7622,7 @@ pub fn bad_loop_ret(inout out List[Float32]) {
             (
                 "multi_iter_two_backedge_loop_divergence",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_two_backedge_loop(inout out List[Float32]) {
     let lane = gpu_local_id_x()
@@ -7545,6 +7642,7 @@ pub fn bad_two_backedge_loop(inout out List[Float32]) {
             (
                 "multi_iter_four_hop_chain_divergence",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_four_hop_loop(inout out List[Float32]) {
     let lane = gpu_local_id_x()
@@ -7570,6 +7668,7 @@ pub fn bad_four_hop_loop(inout out List[Float32]) {
             (
                 "continue_backedge_divergence",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_continue_backedge(inout out List[Float32]) {
     let lane = gpu_local_id_x()
@@ -7594,6 +7693,7 @@ pub fn bad_continue_backedge(inout out List[Float32]) {
             (
                 "shared_mem_tainted_barrier",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_shared_mem_taint(inout out List[Float32]) {
     var tile = gpu_shared_f32(16)
@@ -7609,6 +7709,7 @@ pub fn bad_shared_mem_taint(inout out List[Float32]) {
             (
                 "unanalyzed_helper_cond_barrier",
                 r#"
+import std.nn.gpu
 pure fn mystery(x Int) Int { x + 1 }
 
 @gpu.kernel
@@ -7623,6 +7724,7 @@ pub fn bad_helper_cond_barrier(inout out List[Float32]) {
             (
                 "shadow_let_in_both_if_else_branches",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn shadow_scope(flag UInt32) {
     let lane = gpu_local_id_x() as Int
@@ -7640,6 +7742,7 @@ pub fn shadow_scope(flag UInt32) {
             (
                 "shadow_let_in_inner_block",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn shadow_block_scope() {
     let lane = gpu_local_id_x() as Int
@@ -7656,6 +7759,7 @@ pub fn shadow_block_scope() {
             (
                 "shadow_let_in_one_branch_assign_in_other",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn shadow_then_assign_else(flag UInt32) {
     var lane = gpu_local_id_x() as Int
@@ -7674,6 +7778,7 @@ pub fn shadow_then_assign_else(flag UInt32) {
             (
                 "shadow_for_binding_preserves_outer_lane",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn shadow_for_scope() {
     let lane = gpu_local_id_x() as Int
@@ -7689,6 +7794,7 @@ pub fn shadow_for_scope() {
             (
                 "shadow_match_pattern_preserves_outer_lane",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn shadow_match_scope(flag UInt32) {
     let lane = gpu_local_id_x() as Int
@@ -7704,6 +7810,7 @@ pub fn shadow_match_scope(flag UInt32) {
             (
                 "divergent_branch_const_assign_outer_var",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn divergent_const_assign() {
     let lane = gpu_local_id_x() as Int
@@ -7722,6 +7829,7 @@ pub fn divergent_const_assign() {
             (
                 "block_expr_shadow_let_reading_outer_lane",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn block_expr_reads_outer_lane() {
     let lane = gpu_local_id_x() as Int
@@ -7738,6 +7846,7 @@ pub fn block_expr_reads_outer_lane() {
             (
                 "nested_block_unused_zero_no_varid_collision",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_nested_block_barrier() {
     let v Int = {
@@ -7757,6 +7866,7 @@ pub fn bad_nested_block_barrier() {
             (
                 "nested_block_let_unused_zero_no_varid_collision",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_nested_block_let_barrier() {
     let v Int = {
@@ -7776,6 +7886,7 @@ pub fn bad_nested_block_let_barrier() {
             (
                 "opaque_diff_not_simplified_to_zero",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_opaque_sub_barrier(a List[Float32]) {
     let lane = gpu_local_id_x() as Int
@@ -7789,6 +7900,7 @@ pub fn bad_opaque_sub_barrier(a List[Float32]) {
             (
                 "short_circuit_and_divergent_barrier",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_short_circuit_barrier() {
     let lane = gpu_local_id_x() as Int
@@ -7802,6 +7914,7 @@ pub fn bad_short_circuit_barrier() {
             (
                 "short_circuit_and_divergent_mutation",
                 r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn bad_short_circuit_mutation() {
     let lane = gpu_local_id_x() as Int
@@ -7835,6 +7948,7 @@ pub fn bad_short_circuit_mutation() {
 
         // 3b. Positive control: block expression shadowing `lane = 0` produces a uniform `v == 0`.
         let uniform_shadow_block = r#"
+import std.nn.gpu
 @gpu.kernel
 pub fn ok_shadow_block_expr(inout out List[Float32]) {
     let lane = gpu_local_id_x() as Int
@@ -7858,6 +7972,7 @@ pub fn ok_shadow_block_expr(inout out List[Float32]) {
 
         // 4. Unanalyzed callee inside `@gpu.kernel`: MUST NOT falsely claim `workgroup-uniform barriers`.
         let unproved_src = r#"
+import std.nn.gpu
 pure fn helper_scale(x Float32) Float32 { x * (2.0 as Float32) }
 
 @gpu.kernel
@@ -7981,6 +8096,7 @@ pub pure fn wrong_len(x List[Float]) List[Float]
         //    - WF(Recover) + WF(Finish): fails with cycle `[Crash, Recover]` (Finish not continuously enabled!)
         //    - WF(Recover) + SF(Finish): PROVED ExhaustiveInModel!
         let wf_sf_src = r#"
+import std.verify
 enum Phase { Pending, Crashed, Done }
 enum Ev { Crash, Recover, Finish }
 enum Rej { Disabled }
@@ -8070,6 +8186,7 @@ pure fn check_sf_proves_liveness() Bool { true }
         // 3. Existential `WF(∃ x: Step(x))` (`weak_fair = [Step]`) vs
         //    Universal `∀ x: WF(Step(x))` (`weak_fair = [each(Step)]`) parameter-scope separation!
         let param_src = r#"
+import std.verify
 enum TaskEv { Step(Int), Reset1 }
 enum TaskRej { Nope }
 
@@ -8145,6 +8262,7 @@ pure fn universal_wf_proves_task2_progress() Bool { true }
 
         // 4. Fail-closed on typo / unknown fairness target -> Unknown + E0951!
         let bad_fair_src = r#"
+import std.verify
 enum MiniEv { Go }
 enum MiniRej { No }
 record Mini { done Bool }
@@ -8179,6 +8297,7 @@ pure fn bad_fair_check() Bool { true }
         //    `expect_violation` accurately means "found specified counterexample", so
         //    `passed == true` AND `fault_traversed == None` (NEVER fabricated `Some(true)`!).
         let init_broken_standalone = r#"
+import std.verify
 enum Ev { Inc }
 enum Rej { No }
 record Counter { n Int }
@@ -8210,6 +8329,7 @@ pure fn only_negative_init_violates() Bool { true }
         // 2. Paired `baseline = safe_base` where mutated Init ALREADY violates `non_neg` (0 steps!):
         //    MUST FAIL with `fault_traversed == Some(false)` because no fault step was ever traversed!
         let paired_init_broken = r#"
+import std.verify
 enum Ev { Inc, FaultDec }
 enum Rej { No }
 record Counter { n Int }
@@ -8245,6 +8365,7 @@ pure fn paired_bad_init_0_steps() Bool { true }
         // 3. Paired `baseline = safe_base, fault_action = UnusedFault` where a DIFFERENT action breaks `non_neg`:
         //    MUST FAIL with `fault_traversed == Some(false)` because `UnusedFault` was never executed!
         let paired_wrong_fault = r#"
+import std.verify
 enum Ev { Inc, OtherBug, UnusedFault }
 enum Rej { No }
 record Counter { n Int }
@@ -8278,6 +8399,7 @@ pure fn paired_unhit_fault_action() Bool { true }
         // 4. Paired `baseline = capped_base` where baseline hits state budget (`Unknown`):
         //    paired fault MUST fail closed with `Unknown` and `fault_traversed == Some(false)`!
         let paired_unknown_base = r#"
+import std.verify
 enum Ev { Inc, FaultDec }
 enum Rej { No }
 record Counter { n Int }
@@ -8328,9 +8450,11 @@ pure fn paired_against_incomplete_base() Bool { true }
             .unwrap()
             .parent()
             .unwrap();
-        let fenced_src = std::fs::read_to_string(repo_root.join("examples/protocols/fenced_lease.taut"))
-            .expect("read examples/protocols/fenced_lease.taut");
-        let prog = parse(&fenced_src).expect("parse fenced_lease.taut");
+        let prog = taut_syntax::load_package(
+            &repo_root.join("examples/protocols/fenced_lease.taut"),
+            taut_syntax::LoadMode::Production,
+        )
+        .expect("load fenced_lease.taut");
         let vrep = check_program(&prog);
         assert!(vrep.ok, "fenced_lease.taut must pass check_program: {:?}", vrep.diagnostics);
         let mc = check_program_protocols(&prog);
@@ -8465,6 +8589,7 @@ pub pure fn settle(s Ledger) Ledger {
         // 4. Non-interference negative controls: EVERY attempt for `ever_settled` to affect
         //    production branches, loops, non-ghost writes, return values, or effects MUST fail with E0703!
         let base_rec = r#"
+import std.verify
 pub record Ledger {
     settled Bool
     hold Int
@@ -8620,15 +8745,18 @@ pub fn bad_runtime_assert(s Ledger) Int {
             "examples/protocols/fenced_lease.taut",
             "examples/dast_os_kernel/kernel_v2.taut",
         ] {
-            let src = std::fs::read_to_string(repo_root.join(rel))
-                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
-            let prog = parse(&src).unwrap_or_else(|e| panic!("parse {rel}: {e}"));
+            let prog = taut_syntax::load_package(
+                &repo_root.join(rel),
+                taut_syntax::LoadMode::Production,
+            )
+            .unwrap_or_else(|e| panic!("load {rel}: {e}"));
             let mc = check_program_protocols(&prog);
             assert!(mc.ok, "modelcheck failed for {rel}: {:?}", mc.cases);
         }
 
         // `@ghost` field non-interference on executable `StateMachine` (`E0703`)
         let ghost_ok = parse(r#"
+import std.verify
 pub enum Ev { Settle, Reopen }
 pub enum Rej { Already }
 pub record Hist {
@@ -9619,6 +9747,232 @@ pub fn bad() Int {
             !lin_rep.ok && lin_rep.diagnostics.iter().any(|d| d.code == "E0821"),
             "`discard` on `@linear` token MUST still fail with E0821, got: {:?}",
             lin_rep.diagnostics
+        );
+    }
+
+    #[test]
+    fn importable_domain_attrs_e0216_collision_free_and_user_comptime_check() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+
+        // 1. `import std.nn.gpu as g` -> `@g.kernel` resolves cleanly to canonical `"gpu.kernel"`!
+        let gpu_path = repo_root.join("examples/showcase/__importable_gpu_attr_test.taut");
+        let mut ov = BTreeMap::new();
+        ov.insert(
+            gpu_path.clone(),
+            r#"
+import std.nn.gpu as g
+
+@g.kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
+pub fn clear_buf(inout out List[Float32]) {
+    let i = gpu_global_id_x() as Int
+    out[i] = 0.0 as Float32
+}
+
+pub fn main() Int { 0 }
+"#
+            .to_string(),
+        );
+        let gpu_prog = taut_syntax::load_package_with_overlays(
+            &gpu_path,
+            taut_syntax::LoadMode::Production,
+            &BTreeMap::new(),
+            &ov,
+        )
+        .expect("import std.nn.gpu as g should load");
+        let clear_fn = gpu_prog
+            .items
+            .iter()
+            .find_map(|it| match it {
+                taut_syntax::Item::Fn(f) if f.name == "clear_buf" => Some(f),
+                _ => None,
+            })
+            .expect("clear_buf fn");
+        assert_eq!(clear_fn.attrs[0].name, "gpu.kernel");
+        assert_eq!(clear_fn.attrs[0].display_name(), "g.kernel");
+        let gpu_rep = check_program(&gpu_prog);
+        assert!(
+            gpu_rep.ok,
+            "`import std.nn.gpu as g` + `@g.kernel` must verify cleanly, got: {:?}",
+            gpu_rep.diagnostics
+        );
+
+        // 2. Strict `E0216` rejects EVERY unimported domain attribute (ZERO legacy fallback!) + typos!
+        for (label, bad_src) in [
+            ("unimported @gpu.kernel", "@gpu.kernel\npub fn k() { }\n"),
+            ("unimported @mem.no_heap", "@mem.no_heap\npub fn f() Int { 0 }\n"),
+            ("unimported @ffi.repr(C)", "@ffi.repr(C)\npub record R { x Int }\n"),
+            ("unimported @verify.checkfree", "@verify.checkfree\npub fn f() Int { 0 }\n"),
+            ("unimported @evolve.schema", "@evolve.schema(\"E\")\npub record E { x Int }\n"),
+            ("unimported @lock.lattice", "@lock.lattice\npub enum L { A, B }\n"),
+            ("unimported @sync.view", "@sync.view(\"v\")\npub record V { id Text }\n"),
+            ("unimported @web.get", "@web.get(\"/x\")\npub fn h() Int { 0 }\n"),
+            ("unimported @db.table", "@db.table(\"t\")\npub record T { id Int }\n"),
+            ("typo @gpu.kernl", "import std.nn.gpu\n@gpu.kernl\npub fn k() { }\n"),
+        ] {
+            let p = parse(bad_src).expect(label);
+            let r = check_program(&p);
+            assert!(
+                !r.ok && r.diagnostics.iter().any(|d| d.code == "E0216"),
+                "expected E0216 for {}, got: {:?}",
+                label,
+                r.diagnostics
+            );
+        }
+
+        // 2b. Per-file import hygiene: File A imports `std.ffi`, File B omits it -> File B MUST STILL fail `E0216`!
+        let iso_tmp = std::env::temp_dir().join(format!(
+            "taut_attr_isolation_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&iso_tmp);
+        std::fs::create_dir_all(&iso_tmp).unwrap();
+        std::fs::write(
+            iso_tmp.join("taut.toml"),
+            "[package]\nname = \"iso_test\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            iso_tmp.join("a.taut"),
+            "import std.ffi\n\n@ffi.repr(C)\npub record GoodC { x Int }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            iso_tmp.join("b.taut"),
+            "@ffi.repr(C)\npub record LeakedC { y Int }\n",
+        )
+        .unwrap();
+        let iso_prog =
+            taut_syntax::load_package(&iso_tmp, taut_syntax::LoadMode::Production)
+                .expect("isolation package must load");
+        let iso_rep = check_program(&iso_prog);
+        let _ = std::fs::remove_dir_all(&iso_tmp);
+        assert!(
+            !iso_rep.ok && iso_rep.diagnostics.iter().any(|d| d.code == "E0216"),
+            "file B without `import std.ffi` must still fail E0216 even when file A imports `std.ffi`, got: {:?}",
+            iso_rep.diagnostics
+        );
+
+        // 3. Two independent user packages BOTH declaring `pub attr route(path Text)`:
+        //    imported via `as http` and `as rpc` with ZERO collision + clean `attr_id(...)` reflection!
+        let tmp = std::env::temp_dir().join(format!(
+            "taut_domain_collision_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("acme")).unwrap();
+        std::fs::create_dir_all(tmp.join("beta")).unwrap();
+        std::fs::write(
+            tmp.join("taut.toml"),
+            "[package]\nname = \"demo_domains\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("acme/http.taut"),
+            r#"
+pub attr route(path Text)
+
+pub comptime fn http_routes_count() Int {
+    len(fns_with_attr(attr_id(route)))
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("beta/rpc.taut"),
+            r#"
+pub attr route(path Text)
+
+pub comptime fn rpc_routes_count() Int {
+    len(fns_with_attr(attr_id(route)))
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("main.taut"),
+            r#"
+import demo_domains.acme.http as http
+import demo_domains.beta.rpc as rpc
+
+@http.route("/users")
+pub fn get_users() Int { 1 }
+
+@http.route("/orders")
+pub fn get_orders() Int { 2 }
+
+@rpc.route("users.list")
+pub fn rpc_users() Int { 3 }
+
+pub fn main() Int {
+    let hc = comptime { http.http_routes_count() }
+    let rc = comptime { rpc.rpc_routes_count() }
+    assert hc == 2
+    assert rc == 1
+    hc * 10 + rc
+}
+"#,
+        )
+        .unwrap();
+        let col_prog = taut_syntax::load_package(
+            &tmp.join("main.taut"),
+            taut_syntax::LoadMode::Production,
+        )
+        .expect("collision-free dual-domain package must load");
+        let col_rep = check_program(&col_prog);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            col_rep.ok,
+            "dual packages exporting `pub attr route` must verify with zero collision, got: {:?}",
+            col_rep.diagnostics
+        );
+
+        // 4. User-defined architecture domain (`@layer.domain` / `@layer.infra` + `@comptime.check` + `callees_of`)
+        //    proves ANY user can author a custom static verifier domain in pure Taut!
+        let user_domain_bad = r#"
+pub attr domain()
+pub attr infra()
+
+@comptime.check
+pub comptime fn check_clean_architecture() {
+    let domain_fns = fns_with_attr(attr_id(domain))
+    let infra_fns = fns_with_attr(attr_id(infra))
+    for df in domain_fns {
+        for callee in callees_of(df) {
+            for inf in infra_fns {
+                if callee == inf.name {
+                    compile_error_at(
+                        df.span,
+                        "ARCH001",
+                        "clean-architecture violation: @domain fn `" ++ df.name ++ "` may not call @infra fn `" ++ inf.name ++ "`"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@infra
+pub fn raw_sql_exec(x Int) Int { x }
+
+@domain
+pub fn calculate_discount(x Int) Int {
+    raw_sql_exec(x)
+}
+"#;
+        let ud_prog = parse(user_domain_bad).expect("parse user-defined @comptime.check domain");
+        let ud_rep = check_program(&ud_prog);
+        assert!(
+            !ud_rep.ok
+                && ud_rep
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "ARCH001" && d.message.contains("calculate_discount") && d.message.contains("raw_sql_exec")),
+            "user-defined @comptime.check domain must emit ARCH001, got: {:?}",
+            ud_rep.diagnostics
         );
     }
 }

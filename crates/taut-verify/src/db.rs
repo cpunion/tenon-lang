@@ -251,12 +251,13 @@ pub fn program_signature_hash(prog: &Program) -> String {
                 attrs,
                 is_pub,
                 name,
+                canonical_name,
                 params,
                 span: _,
             }) => {
                 sig_buf.push_str(&format!(
-                    "attr:{}:{}:{:?}:{:?}\n",
-                    is_pub, name, attrs, params
+                    "attr:{}:{}:{:?}:{:?}:{:?}\n",
+                    is_pub, name, canonical_name, attrs, params
                 ));
             }
             Item::Impl(taut_syntax::ImplDecl {
@@ -280,6 +281,10 @@ pub fn program_signature_hash(prog: &Program) -> String {
             }
         }
     }
+    sig_buf.push_str(&format!(
+        "comptime_diags:{:?}\ncomptime_artifacts:{:?}\n",
+        prog.comptime_diagnostics, prog.comptime_artifacts
+    ));
     sha256_hex(sig_buf.as_bytes())
 }
 
@@ -527,7 +532,26 @@ mod tests {
 
     #[test]
     fn reactive_view_bounds_change_invalidates_disk_and_memory_cache() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let load_src = |src: &str, name: &str| {
+            let fake = repo_root.join(format!("examples/dast_mini/__{}.taut", name));
+            let mut ov = BTreeMap::new();
+            ov.insert(fake.clone(), src.to_string());
+            taut_syntax::load_package_with_overlays(
+                &fake,
+                taut_syntax::LoadMode::Production,
+                &BTreeMap::new(),
+                &ov,
+            )
+            .unwrap()
+        };
         let ok_src = r#"
+import std.sync.topology as sync
+
 @sync.view(
     "session.msg_list",
     durability = "Reconstructible",
@@ -542,8 +566,8 @@ pub record SyncView {
 }
 "#;
         let bad_src = ok_src.replace("BoundedReset", "NeverReset");
-        let ok_prog = parse(ok_src).unwrap();
-        let bad_prog = parse(&bad_src).unwrap();
+        let ok_prog = load_src(ok_src, "db_cache_ok");
+        let bad_prog = load_src(&bad_src, "db_cache_bad");
         assert_ne!(
             program_full_hash(&ok_prog),
             program_full_hash(&bad_prog),

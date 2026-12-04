@@ -45,6 +45,8 @@
 ### 3.1 防双 Worker 执行 + Branch-Aware Interrupt / Steering / Followup
 
 ```taut,ignore
+import std.sync.topology as sync
+
 @sync.partition(key = self.id, consistency = LinearizablePerShard, fencing = StorageAndProxyEpoch)
 @sync.reconciled(lock_class = KernelLocks.L3_Control)
 pub record AgentSession {
@@ -194,6 +196,8 @@ subscriber OutboundChannelSink(ch ChannelRef, sid SessionId) {
 ### 3.3 Fabric Sandbox 三层零密钥沙箱一体化
 
 ```taut,ignore
+import std.sync.topology as sync
+
 @sync.partition(key = self.uid, fencing = StorageAndProxyEpoch)
 @sync.reconciled(lock_class = KernelLocks.L4_Authority.Runtime, conflict_key = self.uid)
 pub record FabricSandbox {

@@ -1,5 +1,6 @@
 import std.gpu.runtime
 import std.gpu.tensor
+import std.nn.gpu
 
 @gpu.graph
 pub fn layer(a tensor.Tensor2D, b tensor.Tensor2D, bias tensor.Tensor2D) tensor.Tensor2D

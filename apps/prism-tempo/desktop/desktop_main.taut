@@ -12,6 +12,7 @@ import std.core.types
 import std.text.text
 import std.os.io
 import core
+import std.ffi
 
 @ffi.c_src("metal_3d_engine.m")
 @ffi.link(framework = "Cocoa")

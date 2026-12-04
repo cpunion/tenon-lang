@@ -1,4 +1,5 @@
 import std.gpu.tensor
+import std.nn.gpu
 @gpu.graph
 pub fn wide(a tensor.Matrix[1,1,Float64], b tensor.Matrix[1,1,Float64]) tensor.Matrix[1,1,Float64] { tensor.tg_matmul(a,b) }
 pub fn main() Int {

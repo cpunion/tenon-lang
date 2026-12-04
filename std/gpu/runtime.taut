@@ -1,5 +1,6 @@
 // Hosted FP32 graphs. Each bias is [M,N] or a broadcast [1,N] row.
 import std.gpu.tensor
+import std.ffi
 
 @ffi.c_src("native/linear_relu.m")
 @ffi.c_src("native/linear_cuda.c")

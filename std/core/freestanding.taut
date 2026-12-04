@@ -8,6 +8,7 @@
 
 import std.core.types
 import std.math.math
+import std.mem
 
 // =========================================================================
 // 1. Bounded Fixed-Capacity Power-of-2 Ring Buffer Index & Raw-Memory Ops

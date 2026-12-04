@@ -1,4 +1,6 @@
 // std/gpu/rocm/rocm_stream.taut — Taut v19 Zero-SDK AMD ROCm/HIP Full Compute & IO-Overlapped Inference Binding
+import std.ffi
+
 @ffi.c_src("rocm_stream_shim.c")
 
 extern "C" {

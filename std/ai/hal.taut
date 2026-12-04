@@ -9,6 +9,7 @@
 
 import std.core.types
 import std.ai.kernels
+import std.ffi
 
 @ffi.c_src(os = "macos", path = "../gpu/metal/metal_hal.m")
 @ffi.link(os = "macos", framework = "Metal")

@@ -59,10 +59,16 @@ pub struct ComptimeContext {
     pub impls: BTreeSet<(String, String)>,
     /// User-defined `@derive_impl(TraitName)` compile-time generators (ADR-0005).
     pub derive_impls: BTreeMap<String, FnDecl>,
+    /// User-defined `@comptime.check` static verifier hooks executed after macro/derive expansion.
+    pub comptime_checks: Vec<FnDecl>,
+    /// Declared attributes (`pub attr ...`) indexed by canonical and short name.
+    pub attr_decls: BTreeMap<String, AttrDecl>,
     pub build_config: BTreeMap<String, String>,
     pub all_fns_ordered: Vec<FnDecl>,
+    pub all_methods_ordered: Vec<(String, FnDecl)>,
     pub all_records_ordered: Vec<RecordDecl>,
     pub all_enums_ordered: Vec<EnumDecl>,
+    pub all_impls_ordered: Vec<ImplDecl>,
     pub layout: crate::layout::LayoutEngine,
 }
 
@@ -80,10 +86,14 @@ impl ComptimeContext {
             consts: BTreeMap::new(),
             impls: BTreeSet::new(),
             derive_impls: BTreeMap::new(),
+            comptime_checks: Vec::new(),
+            attr_decls: BTreeMap::new(),
             build_config: prog.build_config.clone(),
             all_fns_ordered: Vec::new(),
+            all_methods_ordered: Vec::new(),
             all_records_ordered: Vec::new(),
             all_enums_ordered: Vec::new(),
+            all_impls_ordered: Vec::new(),
             layout,
         };
         // Built-in primitive conformances
@@ -109,10 +119,18 @@ impl ComptimeContext {
                                     self.derive_impls.insert(dname.clone(), f.clone());
                                 }
                             }
+                        } else if attr.name == "comptime.check" {
+                            self.comptime_checks.push(f.clone());
                         }
                     }
                     self.fns.insert(f.name.clone(), f.clone());
                     self.all_fns_ordered.push(f.clone());
+                }
+                Item::AttrDecl(a) => {
+                    self.attr_decls.insert(a.canonical().to_string(), a.clone());
+                    if let Some((_, short)) = a.canonical().rsplit_once('.') {
+                        self.attr_decls.entry(short.to_string()).or_insert_with(|| a.clone());
+                    }
                 }
                 Item::Macro(m) => {
                     self.macros.insert(m.name.clone(), m.clone());
@@ -147,14 +165,18 @@ impl ComptimeContext {
                     self.consts.insert(c.name.clone(), c.value.clone());
                 }
                 Item::Impl(imp) => {
+                    let tname = imp.target_ty.display_name();
                     if let Some(iface) = &imp.interface {
-                        let tname = imp.target_ty.display_name();
                         let iname = iface.display_name();
                         self.impls.insert((tname.clone(), iname.clone()));
                         if let Some(base) = tname.split('[').next() {
                             self.impls.insert((base.to_string(), iname));
                         }
                     }
+                    for m in &imp.methods {
+                        self.all_methods_ordered.push((tname.clone(), m.clone()));
+                    }
+                    self.all_impls_ordered.push(imp.clone());
                 }
                 _ => {}
             }
@@ -241,8 +263,22 @@ impl ComptimeContext {
             ExprKind::Str(s) => s.clone(),
             ExprKind::Ident(s) => s.clone(),
             ExprKind::Int(n) => n.to_string(),
+        ExprKind::UnitValue { value, unit } => format!("{} {}", value, unit),
             ExprKind::Bool(b) => if *b { "true".into() } else { "false".into() },
             _ => format_expr_src(e),
+        }
+    }
+
+    fn span_info_val(span: Span) -> CtVal {
+        let mut m = BTreeMap::new();
+        m.insert("file_id".into(), CtVal::Int(span.file_id as i64));
+        m.insert("line".into(), CtVal::Int(span.line as i64));
+        m.insert("col".into(), CtVal::Int(span.col as i64));
+        m.insert("start".into(), CtVal::Int(span.start as i64));
+        m.insert("end".into(), CtVal::Int(span.end as i64));
+        CtVal::Record {
+            name: "SpanInfo".into(),
+            fields: m,
         }
     }
 
@@ -252,6 +288,10 @@ impl ComptimeContext {
             .map(|a| {
                 let mut m = BTreeMap::new();
                 m.insert("name".into(), CtVal::Text(a.name.clone()));
+                m.insert(
+                    "display_name".into(),
+                    CtVal::Text(a.display_name().to_string()),
+                );
                 let arg0 = a
                     .args
                     .first()
@@ -260,6 +300,12 @@ impl ComptimeContext {
                 let all_args: Vec<CtVal> = a
                     .args
                     .iter()
+                    .map(|ca| CtVal::Text(Self::format_attr_arg(&ca.value)))
+                    .collect();
+                let pos_args: Vec<CtVal> = a
+                    .args
+                    .iter()
+                    .filter(|ca| ca.key.is_none())
                     .map(|ca| CtVal::Text(Self::format_attr_arg(&ca.value)))
                     .collect();
                 let mut named_keys = Vec::new();
@@ -272,8 +318,10 @@ impl ComptimeContext {
                 }
                 m.insert("arg".into(), CtVal::Text(arg0));
                 m.insert("args".into(), CtVal::List(all_args));
+                m.insert("positional_args".into(), CtVal::List(pos_args));
                 m.insert("named_keys".into(), CtVal::List(named_keys));
                 m.insert("named_vals".into(), CtVal::List(named_vals));
+                m.insert("span".into(), Self::span_info_val(a.span));
                 CtVal::Record {
                     name: "AttrInfo".into(),
                     fields: m,
@@ -407,7 +455,7 @@ impl ComptimeContext {
         let fields = self.fields_of_type(ty);
         m.insert("field_count".into(), CtVal::Int(fields.len() as i64));
         m.insert("fields".into(), CtVal::List(fields));
-        let (type_attrs_slice, where_clauses, type_params): (&[Attr], Vec<CtVal>, Vec<CtVal>) =
+        let (type_attrs_slice, where_clauses, type_params, decl_span): (&[Attr], Vec<CtVal>, Vec<CtVal>, Span) =
             if let Some(rec) = self.records.get(&tname) {
                 (
                     &rec.attrs,
@@ -416,16 +464,19 @@ impl ComptimeContext {
                         .map(|w| CtVal::Text(format_expr_src(w)))
                         .collect(),
                     rec.type_params.iter().map(|t| CtVal::Text(t.clone())).collect(),
+                    rec.span,
                 )
             } else if let Some(en) = self.enums.get(&tname) {
                 (
                     &en.attrs,
                     Vec::new(),
                     en.type_params.iter().map(|t| CtVal::Text(t.clone())).collect(),
+                    en.span,
                 )
             } else {
-                (&[], Vec::new(), Vec::new())
+                (&[], Vec::new(), Vec::new(), Span::default())
             };
+        m.insert("span".into(), Self::span_info_val(decl_span));
         let type_attrs: Vec<CtVal> = type_attrs_slice
             .iter()
             .map(|a| CtVal::Text(a.name.clone()))
@@ -492,7 +543,12 @@ impl ComptimeContext {
         }
     }
 
-    fn fn_info_val(&self, f: &FnDecl, matched_attr: Option<&Attr>) -> CtVal {
+    fn fn_info_val_ext(
+        &self,
+        f: &FnDecl,
+        owner_type: Option<&str>,
+        matched_attr: Option<&Attr>,
+    ) -> CtVal {
         let attr_name = matched_attr.map(|a| a.name.clone()).unwrap_or_default();
         let arg0 = matched_attr
             .and_then(|a| a.args.first())
@@ -531,8 +587,22 @@ impl ComptimeContext {
             .iter()
             .map(|e| CtVal::Text(format_expr_src(e)))
             .collect();
+        let full_name = if let Some(owner) = owner_type {
+            format!("{}.{}", owner, f.name)
+        } else {
+            f.name.clone()
+        };
+        let callees: Vec<CtVal> = collect_direct_callees(&f.body)
+            .into_iter()
+            .map(CtVal::Text)
+            .collect();
         let mut m = BTreeMap::new();
         m.insert("name".into(), CtVal::Text(f.name.clone()));
+        m.insert("full_name".into(), CtVal::Text(full_name));
+        m.insert(
+            "owner_type".into(),
+            CtVal::Text(owner_type.unwrap_or("").to_string()),
+        );
         m.insert("attr".into(), CtVal::Text(attr_name));
         m.insert("arg".into(), CtVal::Text(arg0));
         m.insert("args".into(), CtVal::List(matched_args));
@@ -551,6 +621,8 @@ impl ComptimeContext {
         m.insert("is_unsafe".into(), CtVal::Bool(f.is_unsafe));
         m.insert("requires".into(), CtVal::List(reqs));
         m.insert("ensures".into(), CtVal::List(enss));
+        m.insert("callees".into(), CtVal::List(callees));
+        m.insert("span".into(), Self::span_info_val(f.span));
         CtVal::Record {
             name: "FnInfo".into(),
             fields: m,
@@ -558,10 +630,115 @@ impl ComptimeContext {
     }
 
     fn all_fns_of_program(&self) -> Vec<CtVal> {
-        self.all_fns_ordered
+        let mut out: Vec<CtVal> = self
+            .all_fns_ordered
             .iter()
-            .map(|f| self.fn_info_val(f, None))
+            .map(|f| self.fn_info_val_ext(f, None, None))
+            .collect();
+        for (owner, m) in &self.all_methods_ordered {
+            out.push(self.fn_info_val_ext(m, Some(owner), None));
+        }
+        out
+    }
+
+    fn enums_with_attr_of_program(&self, target_attr: &str) -> Vec<CtVal> {
+        self.all_enums_ordered
+            .iter()
+            .filter(|e| e.attrs.iter().any(|a| a.name == target_attr))
+            .map(|e| {
+                self.type_info_val(&TypeExpr::Named {
+                    name: e.name.clone(),
+                    version: None,
+                    args: Vec::new(),
+                    span: e.span,
+                })
+            })
             .collect()
+    }
+
+    fn types_with_attr_of_program(&self, target_attr: &str) -> Vec<CtVal> {
+        let mut out = self.records_with_attr_of_program(target_attr);
+        out.extend(self.enums_with_attr_of_program(target_attr));
+        out
+    }
+
+    fn impl_info_val(&self, imp: &ImplDecl) -> CtVal {
+        let tname = imp.target_ty.display_name();
+        let iname = imp
+            .interface
+            .as_ref()
+            .map(|i| i.display_name())
+            .unwrap_or_default();
+        let methods: Vec<CtVal> = imp
+            .methods
+            .iter()
+            .map(|m| self.fn_info_val_ext(m, Some(&tname), None))
+            .collect();
+        let mut m = BTreeMap::new();
+        m.insert("target_ty".into(), CtVal::Text(tname));
+        m.insert("interface".into(), CtVal::Text(iname));
+        m.insert(
+            "attrs".into(),
+            CtVal::List(imp.attrs.iter().map(|a| CtVal::Text(a.name.clone())).collect()),
+        );
+        m.insert("attr_entries".into(), Self::attr_entries_val(&imp.attrs));
+        m.insert("methods".into(), CtVal::List(methods));
+        m.insert("span".into(), Self::span_info_val(imp.span));
+        CtVal::Record {
+            name: "ImplInfo".into(),
+            fields: m,
+        }
+    }
+
+    fn impls_with_attr_of_program(&self, target_attr: &str) -> Vec<CtVal> {
+        self.all_impls_ordered
+            .iter()
+            .filter(|imp| imp.attrs.iter().any(|a| a.name == target_attr))
+            .map(|imp| self.impl_info_val(imp))
+            .collect()
+    }
+
+    fn all_impls_of_program(&self) -> Vec<CtVal> {
+        self.all_impls_ordered
+            .iter()
+            .map(|imp| self.impl_info_val(imp))
+            .collect()
+    }
+
+    fn callees_of_val(&self, target: &CtVal) -> Vec<CtVal> {
+        match target {
+            CtVal::Record { fields, .. } => {
+                if let Some(CtVal::List(cs)) = fields.get("callees") {
+                    return cs.clone();
+                }
+                if let Some(CtVal::Text(full)) = fields.get("full_name").or_else(|| fields.get("name")) {
+                    return self.callees_by_name(full);
+                }
+                Vec::new()
+            }
+            CtVal::Text(name) => self.callees_by_name(name),
+            _ => Vec::new(),
+        }
+    }
+
+    fn callees_by_name(&self, name: &str) -> Vec<CtVal> {
+        if let Some(f) = self.fns.get(name) {
+            return collect_direct_callees(&f.body)
+                .into_iter()
+                .map(CtVal::Text)
+                .collect();
+        }
+        if let Some((owner, mname)) = name.split_once('.') {
+            for (o, m) in &self.all_methods_ordered {
+                if o == owner && m.name == mname {
+                    return collect_direct_callees(&m.body)
+                        .into_iter()
+                        .map(CtVal::Text)
+                        .collect();
+                }
+            }
+        }
+        Vec::new()
     }
 
     fn records_with_attr_of_program(&self, target_attr: &str) -> Vec<CtVal> {
@@ -605,48 +782,6 @@ impl ComptimeContext {
                 })
             })
             .collect()
-    }
-
-    /// Backwards-compatible adapter over generic `fns_with_attr` scanning HTTP route attributes.
-    /// Domain frameworks (`std/web/app.taut`, `packages/taut-web`) should call `fns_with_attr(...)` directly.
-    fn routes_of_program(&self) -> Vec<CtVal> {
-        let verbs = [
-            ("web.get", "GET"),
-            ("web.post", "POST"),
-            ("web.put", "PUT"),
-            ("web.delete", "DELETE"),
-            ("web.patch", "PATCH"),
-            ("web.head", "HEAD"),
-            ("web.ws", "GET"),
-            ("web.sse", "GET"),
-        ];
-        let mut out = Vec::new();
-        for f in &self.all_fns_ordered {
-            for attr in &f.attrs {
-                let Some((_, method)) = verbs.iter().find(|(k, _)| *k == attr.name.as_str()) else {
-                    continue;
-                };
-                let info = self.fn_info_val(f, Some(attr));
-                if let CtVal::Record { mut fields, .. } = info {
-                    let path = match fields.get("arg") {
-                        Some(CtVal::Text(s)) if !s.is_empty() => s.clone(),
-                        _ => "/".into(),
-                    };
-                    let handler = match fields.get("name") {
-                        Some(CtVal::Text(s)) => s.clone(),
-                        _ => f.name.clone(),
-                    };
-                    fields.insert("method".into(), CtVal::Text((*method).into()));
-                    fields.insert("path".into(), CtVal::Text(path));
-                    fields.insert("handler".into(), CtVal::Text(handler));
-                    out.push(CtVal::Record {
-                        name: "RouteInfo".into(),
-                        fields,
-                    });
-                }
-            }
-        }
-        out
     }
 
     /// Compile-time refinement subtype check `is_subtype[S, T]()`:
@@ -711,7 +846,14 @@ impl ComptimeContext {
         for f in &self.all_fns_ordered {
             for attr in &f.attrs {
                 if attr.name == target_attr {
-                    out.push(self.fn_info_val(f, Some(attr)));
+                    out.push(self.fn_info_val_ext(f, None, Some(attr)));
+                }
+            }
+        }
+        for (owner, m) in &self.all_methods_ordered {
+            for attr in &m.attrs {
+                if attr.name == target_attr {
+                    out.push(self.fn_info_val_ext(m, Some(owner), Some(attr)));
                 }
             }
         }
@@ -837,6 +979,28 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
     for item in &mut program.items {
         expand_item(&ctx, item)?;
     }
+
+    // Pass 3: run user/stdlib `@comptime.check` static verifier hooks and collect
+    // structured diagnostics (`compile_error_at`) + named artifacts (`comptime_emit_artifact`).
+    {
+        let check_ctx = ComptimeContext::from_program(program);
+        if !check_ctx.comptime_checks.is_empty() {
+            let mut eval = Evaluator::new(&check_ctx);
+            for check_fn in &check_ctx.comptime_checks {
+                eval.call_fn(check_fn, Vec::new()).map_err(|e| {
+                    format!(
+                        "@comptime.check `{}` failed at {}: {}",
+                        check_fn.name, check_fn.span, e
+                    )
+                })?;
+            }
+            program.comptime_diagnostics.extend(eval.diagnostics);
+            for (k, v) in eval.artifacts {
+                merge_comptime_artifact(&mut program.comptime_artifacts, k, v);
+            }
+        }
+    }
+
     // Move declarative `Item::Macro` and compile-time-only `comptime fn` definitions out of
     // runtime `program.items` into `program.comptime_items` so codegen never emits them while
     // LSP / IDE navigation retains exact spans & signatures!
@@ -845,7 +1009,10 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
         match item {
             Item::Macro(_) => program.comptime_items.push(item),
             Item::Fn(ref f)
-                if f.is_comptime || f.attrs.iter().any(|a| a.name == "derive_impl") =>
+                if f.is_comptime
+                    || f.attrs
+                        .iter()
+                        .any(|a| a.name == "derive_impl" || a.name == "comptime.check") =>
             {
                 program.comptime_items.push(item)
             }
@@ -1480,6 +1647,8 @@ struct Evaluator<'a> {
     ctx: &'a ComptimeContext,
     steps: usize,
     depth: usize,
+    diagnostics: Vec<ComptimeDiagnostic>,
+    artifacts: BTreeMap<String, String>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -1488,6 +1657,8 @@ impl<'a> Evaluator<'a> {
             ctx,
             steps: 0,
             depth: 0,
+            diagnostics: Vec::new(),
+            artifacts: BTreeMap::new(),
         }
     }
 
@@ -2516,13 +2687,25 @@ impl<'a> Evaluator<'a> {
         let ExprKind::Ident(fname) = &callee.kind else {
             return Err(Flow::Err("unsupported callee in comptime call".into()));
         };
+        // Special-case `attr_id(sym)` before evaluating arguments so bare/qualified attribute symbols
+        // resolve cleanly in both multi-file (`project.rs`) and standalone single-file comptime!
+        if fname == "attr_id" && args.len() == 1 {
+            if let ExprKind::Str(s) = &args[0].value.kind {
+                return Ok(CtVal::Text(s.clone()));
+            }
+            if let Some(raw) = flatten_attr_id_expr(&args[0].value) {
+                if let Some(decl) = self.ctx.attr_decls.get(&raw) {
+                    return Ok(CtVal::Text(decl.canonical().to_string()));
+                }
+                return Ok(CtVal::Text(raw));
+            }
+        }
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
             vals.push(self.eval_expr_env(&a.value, env)?);
         }
 
         match fname.as_str() {
-            "routes_of" => return Ok(CtVal::List(self.ctx.routes_of_program())),
             "fns_with_attr" | "annotated_fns" if vals.len() == 1 => {
                 let aname = expect_text(&vals[0])?;
                 return Ok(CtVal::List(self.ctx.fns_with_attr_of_program(&aname)));
@@ -2533,6 +2716,24 @@ impl<'a> Evaluator<'a> {
             "records_with_attr" if vals.len() == 1 => {
                 let aname = expect_text(&vals[0])?;
                 return Ok(CtVal::List(self.ctx.records_with_attr_of_program(&aname)));
+            }
+            "enums_with_attr" if vals.len() == 1 => {
+                let aname = expect_text(&vals[0])?;
+                return Ok(CtVal::List(self.ctx.enums_with_attr_of_program(&aname)));
+            }
+            "types_with_attr" if vals.len() == 1 => {
+                let aname = expect_text(&vals[0])?;
+                return Ok(CtVal::List(self.ctx.types_with_attr_of_program(&aname)));
+            }
+            "impls_with_attr" if vals.len() == 1 => {
+                let aname = expect_text(&vals[0])?;
+                return Ok(CtVal::List(self.ctx.impls_with_attr_of_program(&aname)));
+            }
+            "all_impls" if vals.is_empty() => {
+                return Ok(CtVal::List(self.ctx.all_impls_of_program()));
+            }
+            "callees_of" if vals.len() == 1 => {
+                return Ok(CtVal::List(self.ctx.callees_of_val(&vals[0])));
             }
             "all_records" if vals.is_empty() => {
                 return Ok(CtVal::List(self.ctx.all_records_of_program()));
@@ -2708,6 +2909,42 @@ impl<'a> Evaluator<'a> {
             "compile_error" if vals.len() == 1 => {
                 let msg = expect_text(&vals[0])?;
                 return Err(Flow::Err(format!("compile_error: {}", msg)));
+            }
+            "compile_error_at" if vals.len() == 3 || vals.len() == 4 => {
+                let span = ctval_to_span(&vals[0]);
+                let code = expect_text(&vals[1])?;
+                let message = expect_text(&vals[2])?;
+                let mut notes = Vec::new();
+                if vals.len() == 4 {
+                    if let CtVal::List(ns) = &vals[3] {
+                        for n in ns {
+                            notes.push(expect_text(n)?);
+                        }
+                    }
+                }
+                self.diagnostics.push(ComptimeDiagnostic {
+                    code,
+                    message,
+                    span,
+                    notes,
+                });
+                return Ok(CtVal::Unit);
+            }
+            "comptime_emit_artifact" if vals.len() == 2 => {
+                let key = expect_text(&vals[0])?;
+                let payload = expect_text(&vals[1])?;
+                merge_comptime_artifact(&mut self.artifacts, key, payload);
+                return Ok(CtVal::Unit);
+            }
+            "parse_int_or" if vals.len() == 2 => {
+                let s = expect_text(&vals[0])?;
+                let fallback = expect_int(&vals[1])?;
+                let parsed = s.trim().parse::<i64>().unwrap_or(fallback);
+                return Ok(CtVal::Int(parsed));
+            }
+            "json_escape" if vals.len() == 1 => {
+                let s = expect_text(&vals[0])?;
+                return Ok(CtVal::Text(json_escape_str(&s)));
             }
             "comptime_assert" if vals.len() == 2 => {
                 let ok = matches!(vals[0], CtVal::Bool(true));
@@ -3965,6 +4202,7 @@ fn extract_simple_int_bounds(pred: &Expr) -> Option<(i128, i128)> {
 fn format_expr_src(expr: &Expr) -> String {
     match &expr.kind {
         ExprKind::Int(n) => n.to_string(),
+        ExprKind::UnitValue { value, unit } => format!("{} {}", value, unit),
         ExprKind::Float(x) => {
             let s = format!("{}", x);
             if s.contains('.') { s } else { format!("{}.0", s) }
@@ -4025,5 +4263,194 @@ fn format_expr_src(expr: &Expr) -> String {
             format!("{} {{ {} }}", name, fs.join(", "))
         }
         _ => "0".into(),
+    }
+}
+
+fn flatten_attr_id_expr(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(s) => Some(s.clone()),
+        ExprKind::Field { target, field } => {
+            let mut base = flatten_attr_id_expr(target)?;
+            base.push('.');
+            base.push_str(field);
+            Some(base)
+        }
+        _ => None,
+    }
+}
+
+fn ctval_to_span(val: &CtVal) -> Span {
+    if let CtVal::Record { fields, .. } = val {
+        let get_u = |k: &str| -> usize {
+            match fields.get(k) {
+                Some(CtVal::Int(n)) if *n >= 0 => *n as usize,
+                _ => 0,
+            }
+        };
+        return Span {
+            start: get_u("start"),
+            end: get_u("end"),
+            line: get_u("line").max(1),
+            col: get_u("col").max(1),
+            file_id: get_u("file_id") as u32,
+        };
+    }
+    Span::default()
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn merge_comptime_artifact(map: &mut BTreeMap<String, String>, key: String, payload: String) {
+    if let Some(existing) = map.get(&key) {
+        let et = existing.trim();
+        let pt = payload.trim();
+        if et.starts_with('[') && et.ends_with(']') && pt.starts_with('[') && pt.ends_with(']') {
+            let ei = et[1..et.len() - 1].trim();
+            let pi = pt[1..pt.len() - 1].trim();
+            let merged = match (ei.is_empty(), pi.is_empty()) {
+                (true, _) => pt.to_string(),
+                (_, true) => et.to_string(),
+                (false, false) => format!("[{},{}]", ei, pi),
+            };
+            map.insert(key, merged);
+            return;
+        }
+    }
+    map.insert(key, payload);
+}
+
+fn collect_direct_callees(blk: &Block) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    collect_callees_block(blk, &mut out, &mut seen);
+    out
+}
+
+fn push_callee(name: String, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    if !name.is_empty() && seen.insert(name.clone()) {
+        out.push(name);
+    }
+}
+
+fn collect_callees_block(blk: &Block, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    for stmt in &blk.stmts {
+        match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Assert { cond: value, .. }
+            | Stmt::Expr { expr: value, .. } => collect_callees_expr(value, out, seen),
+            Stmt::Assign { target, value, .. } => {
+                collect_callees_expr(target, out, seen);
+                collect_callees_expr(value, out, seen);
+            }
+            Stmt::Return { value: Some(v), .. } => collect_callees_expr(v, out, seen),
+            Stmt::While { cond, body, .. } => {
+                collect_callees_expr(cond, out, seen);
+                collect_callees_block(body, out, seen);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_callees_expr(iter, out, seen);
+                collect_callees_block(body, out, seen);
+            }
+            Stmt::Mutate { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => collect_callees_block(body, out, seen),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &blk.tail {
+        collect_callees_expr(tail, out, seen);
+    }
+}
+
+fn collect_callees_expr(expr: &Expr, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            if let Some(name) = flatten_attr_id_expr(callee) {
+                push_callee(name.clone(), out, seen);
+                if let Some((_, tail)) = name.rsplit_once('.') {
+                    push_callee(tail.to_string(), out, seen);
+                }
+            } else {
+                if let ExprKind::Field { target, field } = &callee.kind {
+                    collect_callees_expr(target, out, seen);
+                    push_callee(field.clone(), out, seen);
+                } else {
+                    collect_callees_expr(callee, out, seen);
+                }
+            }
+            for a in args {
+                collect_callees_expr(&a.value, out, seen);
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_callees_expr(left, out, seen);
+            collect_callees_expr(right, out, seen);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Await(inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Old(inner)
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TryCast { expr: inner, .. }
+        | ExprKind::Field { target: inner, .. }
+        | ExprKind::TupleIndex { target: inner, .. }
+        | ExprKind::GenericInst { expr: inner, .. } => collect_callees_expr(inner, out, seen),
+        ExprKind::Index { target, index } => {
+            collect_callees_expr(target, out, seen);
+            collect_callees_expr(index, out, seen);
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            for e in es {
+                collect_callees_expr(e, out, seen);
+            }
+        }
+        ExprKind::ArrayRepeat { value, .. } => collect_callees_expr(value, out, seen),
+        ExprKind::Range { start, end } => {
+            collect_callees_expr(start, out, seen);
+            collect_callees_expr(end, out, seen);
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_callees_expr(v, out, seen);
+            }
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            collect_callees_expr(cond, out, seen);
+            collect_callees_block(then_block, out, seen);
+            if let Some(eb) = else_branch {
+                collect_callees_expr(eb, out, seen);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_callees_expr(scrutinee, out, seen);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_callees_expr(g, out, seen);
+                }
+                collect_callees_expr(&arm.body, out, seen);
+            }
+        }
+        ExprKind::Block(blk) | ExprKind::Unsafe(blk) | ExprKind::Comptime(blk) => {
+            collect_callees_block(blk, out, seen);
+        }
+        ExprKind::Lambda { body, .. } => collect_callees_expr(body, out, seen),
+        _ => {}
     }
 }
