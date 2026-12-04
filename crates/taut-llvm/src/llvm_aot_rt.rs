@@ -113,6 +113,20 @@ typedef struct {
     int64_t fields[];
 } TautObj;
 
+#define TAUT_RC_MASK_OVERFLOW (UINT64_MAX - 1ULL)
+
+static inline int taut_rc_slot_is_rc(const TautObj* obj, int64_t idx) {
+    uint64_t mask = obj->rc_mask;
+    if (__builtin_expect(mask == 0, 1)) return 0;
+    if (mask == UINT64_MAX) return 1;
+    if (__builtin_expect(mask == TAUT_RC_MASK_OVERFLOW, 0)) {
+        const uint64_t* bm = (const uint64_t*)(uintptr_t)obj->fields[obj->len];
+        if (!bm) return 0;
+        return ((bm[(size_t)idx >> 6] >> ((size_t)idx & 63u)) & 1ULL) != 0;
+    }
+    return idx < 64 && ((mask & (1ULL << idx)) != 0);
+}
+
 static int64_t g_live = 0;
 static int64_t g_allocs = 0;
 static int64_t g_reuse = 0;
@@ -455,6 +469,15 @@ void taut_rc_mark_shared(int64_t ptr) {
         for (int64_t i = 0; i < obj->len; i++) {
             if (obj->fields[i] != 0) taut_rc_mark_shared(obj->fields[i]);
         }
+    } else if (mask == TAUT_RC_MASK_OVERFLOW) {
+        const uint64_t* bm = (const uint64_t*)(uintptr_t)obj->fields[obj->len];
+        if (bm) {
+            for (int64_t i = 0; i < obj->len; i++) {
+                if (((bm[(size_t)i >> 6] >> ((size_t)i & 63u)) & 1ULL) && obj->fields[i] != 0) {
+                    taut_rc_mark_shared(obj->fields[i]);
+                }
+            }
+        }
     } else if (mask != 0) {
         int64_t n = obj->len < 64 ? obj->len : 64;
         for (int64_t i = 0; i < n; i++) {
@@ -703,6 +726,18 @@ int64_t taut_rc_alloc(int64_t tag, int64_t len) {
     } else {
         memset(obj->fields, 0, (size_t)cap * sizeof(int64_t));
     }
+    return (int64_t)(uintptr_t)obj;
+}
+
+int64_t taut_rc_alloc_overflow(int64_t tag, int64_t len, int64_t bitmap_ptr) {
+    int64_t lu = len < 0 ? 0 : len;
+    int64_t cap = lu + 1;
+    TautObj* obj = taut_rc_alloc_raw(tag, lu, cap);
+    if (lu > 0) {
+        memset(obj->fields, 0, (size_t)lu * sizeof(int64_t));
+    }
+    obj->fields[lu] = bitmap_ptr;
+    obj->rc_mask = TAUT_RC_MASK_OVERFLOW;
     return (int64_t)(uintptr_t)obj;
 }
 
@@ -973,6 +1008,15 @@ static void taut_rc_free_slow(TautObj* obj) {
         for (int64_t i = 0; i < obj->len; i++) {
             if (obj->fields[i] != 0) taut_rc_dec(obj->fields[i]);
         }
+    } else if (mask == TAUT_RC_MASK_OVERFLOW) {
+        const uint64_t* bm = (const uint64_t*)(uintptr_t)obj->fields[obj->len];
+        if (bm) {
+            for (int64_t i = 0; i < obj->len; i++) {
+                if (((bm[(size_t)i >> 6] >> ((size_t)i & 63u)) & 1ULL) && obj->fields[i] != 0) {
+                    taut_rc_dec(obj->fields[i]);
+                }
+            }
+        }
     } else if (mask != 0) {
         int64_t n = obj->len < 64 ? obj->len : 64;
         for (int64_t i = 0; i < n; i++) {
@@ -1102,12 +1146,22 @@ static int64_t taut_rc_cow_clone_slow(TautObj* obj) {
         taut_rc_dec((int64_t)(uintptr_t)obj);
         return (int64_t)(uintptr_t)fresh;
     }
-    int64_t cap = obj->len < 1 ? 1 : obj->len;
-    TautObj* fresh = taut_rc_alloc_raw(obj->tag, obj->len, cap);
     uint64_t mask = obj->rc_mask;
+    int64_t cap = (mask == TAUT_RC_MASK_OVERFLOW) ? (obj->len + 1) : (obj->len < 1 ? 1 : obj->len);
+    TautObj* fresh = taut_rc_alloc_raw(obj->tag, obj->len, cap);
     fresh->rc_mask = mask;
     memcpy(fresh->fields, obj->fields, (size_t)obj->len * sizeof(int64_t));
-    if (mask == UINT64_MAX) {
+    if (mask == TAUT_RC_MASK_OVERFLOW) {
+        fresh->fields[obj->len] = obj->fields[obj->len];
+        const uint64_t* bm = (const uint64_t*)(uintptr_t)obj->fields[obj->len];
+        if (bm) {
+            for (int64_t i = 0; i < obj->len; i++) {
+                if (((bm[(size_t)i >> 6] >> ((size_t)i & 63u)) & 1ULL) && obj->fields[i] != 0) {
+                    taut_rc_inc(obj->fields[i]);
+                }
+            }
+        }
+    } else if (mask == UINT64_MAX) {
         for (int64_t i = 0; i < obj->len; i++) {
             if (obj->fields[i] != 0) taut_rc_inc(obj->fields[i]);
         }
@@ -1159,7 +1213,7 @@ void taut_rc_set_field(int64_t ptr, int64_t idx, int64_t val) {
         }
         int64_t old = obj->fields[idx];
         obj->fields[idx] = val;
-        if ((mask == UINT64_MAX || (idx < 64 && (mask & (1ULL << idx)))) && old != 0) {
+        if (taut_rc_slot_is_rc(obj, idx) && old != 0) {
             taut_rc_dec(old);
         }
     }
@@ -1647,6 +1701,16 @@ int64_t taut_async_frame_alloc(int64_t total_slots, int64_t poll_fn_ptr) {
     taut_rc_set_field(f, 1, poll_fn_ptr);
     taut_rc_set_field(f, 2, 0);
     taut_rc_set_field(f, 3, 0);
+    return f;
+}
+
+int64_t taut_async_frame_alloc_overflow(int64_t total_slots, int64_t poll_fn_ptr, int64_t bitmap_ptr) {
+    int64_t slots = total_slots < 4 ? 4 : total_slots;
+    int64_t f = taut_rc_alloc_overflow(6, slots, bitmap_ptr);
+    taut_rc_set_field_raw(f, 0, 0);
+    taut_rc_set_field_raw(f, 1, poll_fn_ptr);
+    taut_rc_set_field_raw(f, 2, 0);
+    taut_rc_set_field_raw(f, 3, 0);
     return f;
 }
 

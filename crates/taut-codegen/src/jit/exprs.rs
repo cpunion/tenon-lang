@@ -46,11 +46,19 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     self.temp_rc_scopes.pop();
                     return Ok(obj);
                 }
-                let obj = self.call_rt_2(self.rt.rc_alloc, layout.tag, layout.fields.len() as i64);
-                if layout.rc_mask != 0 {
-                    let mv = self.builder.ins().iconst(types::I64, layout.rc_mask);
-                    self.call_rt_2_void(self.rt.rc_set_rc_mask, obj, mv);
-                }
+                let obj = if layout.rc_mask_ptr != 0 {
+                    let tv = self.builder.ins().iconst(types::I64, layout.tag);
+                    let lv = self.builder.ins().iconst(types::I64, layout.fields.len() as i64);
+                    let bv = self.builder.ins().iconst(types::I64, layout.rc_mask_ptr);
+                    self.call_rt_3(self.rt.rc_alloc_overflow, tv, lv, bv)
+                } else {
+                    let o = self.call_rt_2(self.rt.rc_alloc, layout.tag, layout.fields.len() as i64);
+                    if layout.rc_mask != 0 {
+                        let mv = self.builder.ins().iconst(types::I64, layout.rc_mask);
+                        self.call_rt_2_void(self.rt.rc_set_rc_mask, o, mv);
+                    }
+                    o
+                };
                 self.temp_rc_scopes.push(vec![obj]);
                 for (fname, fexpr) in fields {
                     if let Some((idx, fl)) = layout
@@ -219,25 +227,39 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     TypeExpr::Tuple(es, _) => Some(es),
                     _ => None,
                 });
-                let obj = self.call_rt_2(self.rt.rc_alloc, TAG_TUPLE, elems.len() as i64);
                 let mut rc_mask = 0u64;
+                let mut rc_indices: Vec<usize> = Vec::new();
                 for (idx, e) in elems.iter().enumerate() {
                     let ety = exp_elems.as_ref().and_then(|es| es.get(idx));
                     let is_rc = ety.is_some_and(|t| self.type_is_rc(t)) || self.expr_produces_rc(e);
                     if is_rc {
-                        if idx >= 64 {
-                            return Err(format!(
-                                "E0705: tuple RC element at slot {} exceeds 64-slot inline RC mask limit",
-                                idx
-                            ));
+                        rc_indices.push(idx);
+                        if idx < 64 {
+                            rc_mask |= 1u64 << idx;
                         }
-                        rc_mask |= 1u64 << idx;
                     }
                 }
-                if rc_mask != 0 {
-                    let mv = self.builder.ins().iconst(types::I64, rc_mask as i64);
-                    self.call_rt_2_void(self.rt.rc_set_rc_mask, obj, mv);
-                }
+                let obj = if rc_indices.iter().any(|&i| i >= 64) {
+                    let num_words = elems.len().div_ceil(64).max(1);
+                    let mut words = vec![0u64; num_words];
+                    for idx in rc_indices {
+                        words[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                    let boxed: Box<[u64]> = words.into_boxed_slice();
+                    let bm_ptr = boxed.as_ptr() as usize as i64;
+                    self.overflow_rc_masks.push(boxed);
+                    let tv = self.builder.ins().iconst(types::I64, TAG_TUPLE);
+                    let lv = self.builder.ins().iconst(types::I64, elems.len() as i64);
+                    let bv = self.builder.ins().iconst(types::I64, bm_ptr);
+                    self.call_rt_3(self.rt.rc_alloc_overflow, tv, lv, bv)
+                } else {
+                    let o = self.call_rt_2(self.rt.rc_alloc, TAG_TUPLE, elems.len() as i64);
+                    if rc_mask != 0 {
+                        let mv = self.builder.ins().iconst(types::I64, rc_mask as i64);
+                        self.call_rt_2_void(self.rt.rc_set_rc_mask, o, mv);
+                    }
+                    o
+                };
                 self.temp_rc_scopes.push(vec![obj]);
                 for (idx, e) in elems.iter().enumerate() {
                     let ety = exp_elems.as_ref().and_then(|es| es.get(idx));
@@ -1681,25 +1703,39 @@ impl<'a, 'b> FnLower<'a, 'b> {
         payload_tys: &[TypeExpr],
         args: &[CallArg],
     ) -> Result<Value, String> {
-        let obj = self.call_rt_2(self.rt.rc_alloc, tag, args.len() as i64);
         let mut rc_mask = 0u64;
+        let mut rc_indices: Vec<usize> = Vec::new();
         for (idx, a) in args.iter().enumerate() {
             let pty = payload_tys.get(idx);
             let is_rc = pty.is_some_and(|t| self.type_is_rc(t)) || self.expr_produces_rc(&a.value);
             if is_rc {
-                if idx >= 64 {
-                    return Err(format!(
-                        "E0705: enum variant RC payload at slot {} exceeds 64-slot inline RC mask limit",
-                        idx
-                    ));
+                rc_indices.push(idx);
+                if idx < 64 {
+                    rc_mask |= 1u64 << idx;
                 }
-                rc_mask |= 1u64 << idx;
             }
         }
-        if rc_mask != 0 {
-            let mv = self.builder.ins().iconst(types::I64, rc_mask as i64);
-            self.call_rt_2_void(self.rt.rc_set_rc_mask, obj, mv);
-        }
+        let obj = if rc_indices.iter().any(|&i| i >= 64) {
+            let num_words = args.len().div_ceil(64).max(1);
+            let mut words = vec![0u64; num_words];
+            for idx in rc_indices {
+                words[idx >> 6] |= 1u64 << (idx & 63);
+            }
+            let boxed: Box<[u64]> = words.into_boxed_slice();
+            let bm_ptr = boxed.as_ptr() as usize as i64;
+            self.overflow_rc_masks.push(boxed);
+            let tv = self.builder.ins().iconst(types::I64, tag);
+            let lv = self.builder.ins().iconst(types::I64, args.len() as i64);
+            let bv = self.builder.ins().iconst(types::I64, bm_ptr);
+            self.call_rt_3(self.rt.rc_alloc_overflow, tv, lv, bv)
+        } else {
+            let o = self.call_rt_2(self.rt.rc_alloc, tag, args.len() as i64);
+            if rc_mask != 0 {
+                let mv = self.builder.ins().iconst(types::I64, rc_mask as i64);
+                self.call_rt_2_void(self.rt.rc_set_rc_mask, o, mv);
+            }
+            o
+        };
         self.temp_rc_scopes.push(vec![obj]);
         for (idx, a) in args.iter().enumerate() {
             let pty = payload_tys.get(idx);

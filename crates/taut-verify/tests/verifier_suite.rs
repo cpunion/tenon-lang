@@ -10311,36 +10311,49 @@ pub fn main() Int {
     }
 
     #[test]
-    fn rc_mask_limit_rejects_rc_field_at_slot_64_and_allows_scalar_fields() {
-        // 1. 64 Int fields + 1 Text field at slot index 64 -> Fail-Closed E0705!
-        let mut bad_fields = String::new();
-        for i in 0..64 {
-            bad_fields.push_str(&format!("    f{} Int\n", i));
+    fn overflow_rc_mask_allows_rc_fields_beyond_slot_64_and_send_checks_async_scope() {
+        // 1. 70-field record with RC fields at slots 0, 63, 64, and 69 -> now supported via overflow RC bitmap!
+        let mut wide_fields = String::new();
+        wide_fields.push_str("    head_rc Text\n");
+        for i in 1..63 {
+            wide_fields.push_str(&format!("    f{} Int\n", i));
         }
-        bad_fields.push_str("    overflow_rc Text\n");
-        let bad_src = format!("pub record TooManyRcSlots {{\n{}}}\n", bad_fields);
-        let rep_bad = check_program(&taut_syntax::parse(&bad_src).unwrap());
+        wide_fields.push_str("    edge_rc Text\n");
+        wide_fields.push_str("    overflow_rc Text\n");
+        for i in 65..69 {
+            wide_fields.push_str(&format!("    s{} Int\n", i));
+        }
+        wide_fields.push_str("    tail_rc List[Int]\n");
+        let wide_src = format!("pub record WideOverflowRecord {{\n{}}}\n", wide_fields);
+        let rep_wide = check_program(&taut_syntax::parse(&wide_src).unwrap());
         assert!(
-            !rep_bad.ok && rep_bad.diagnostics.iter().any(|d| d.code == "E0705"),
-            "expected E0705 for RC field at slot 64, got: {:?}",
-            rep_bad.diagnostics
+            rep_wide.ok,
+            "overflow RC bitmap must allow RC fields at slots >=64: {:?}",
+            rep_wide.diagnostics
         );
 
-        // 2. 63 Int fields + 1 Text field at slot 63 + 10 more Int fields at slots 64..73 -> OK!
-        let mut ok_fields = String::new();
-        for i in 0..63 {
-            ok_fields.push_str(&format!("    f{} Int\n", i));
-        }
-        ok_fields.push_str("    ok_rc Text\n");
-        for i in 64..74 {
-            ok_fields.push_str(&format!("    s{} Int\n", i));
-        }
-        let ok_src = format!("pub record SafeSlots {{\n{}}}\n", ok_fields);
-        let rep_ok = check_program(&taut_syntax::parse(&ok_src).unwrap());
+        // 2. AsyncScope.spawn_async enforces static Send/Cell E0611 check across concurrent boundary!
+        let bad_async_scope = r#"
+pub record AsyncScope {
+    id Int
+}
+impl AsyncScope {
+    pub fn spawn_async(inout self, f fn() Int) {}
+}
+pub fn bad_async_send(c Cell[Int]) {
+    var s = AsyncScope { id = 0 }
+    s.spawn_async(|| {
+        let _ = c
+        1
+    })
+}
+"#;
+        let rep_bad_async = check_program(&taut_syntax::parse(bad_async_scope).unwrap());
         assert!(
-            rep_ok.ok,
-            "RC field at slot 63 with scalar fields >=64 must pass: {:?}",
-            rep_ok.diagnostics
+            !rep_bad_async.ok
+                && rep_bad_async.diagnostics.iter().any(|d| d.code == "E0611"),
+            "expected E0611 for Cell[Int] capture in AsyncScope.spawn_async, got: {:?}",
+            rep_bad_async.diagnostics
         );
     }
 

@@ -28,6 +28,8 @@ pub const TAG_ENUM_BASE: i64 = 100;
 pub const TAG_RECORD_BASE: i64 = 10_000;
 /// Sentinel `rc_mask` meaning EVERY element in `0..len` is an RC pointer (used for `List[T]` of RC `T`).
 pub const RC_MASK_ALL: u64 = u64::MAX;
+/// Sentinel `rc_mask` meaning `fields[len]` holds a static `*const u64` bitmap pointer for `>64`-field objects.
+pub const RC_MASK_OVERFLOW: u64 = u64::MAX - 1;
 
 static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_ALLOCS: AtomicUsize = AtomicUsize::new(0);
@@ -790,6 +792,56 @@ pub extern "C" fn taut_rc_alloc(tag: i64, len: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn taut_rc_alloc_overflow(tag: i64, len: i64, bitmap_ptr: i64) -> i64 {
+    let len_u = len.max(0) as usize;
+    let cap = len_u + 1;
+    let layout = obj_layout(cap);
+    unsafe {
+        let raw = alloc(layout) as *mut ObjHeader;
+        if raw.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        raw.write(ObjHeader {
+            rc: AtomicUsize::new(1),
+            tag,
+            len: len_u,
+            cap,
+            rc_mask: RC_MASK_OVERFLOW,
+        });
+        let fp = fields_ptr(raw);
+        for i in 0..len_u {
+            *fp.add(i) = 0;
+        }
+        *fp.add(len_u) = bitmap_ptr;
+        LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
+        TOTAL_ALLOCS.fetch_add(1, Ordering::SeqCst);
+        raw as i64
+    }
+}
+
+#[inline]
+unsafe fn rc_slot_is_rc(hdr: *mut ObjHeader, idx: usize) -> bool {
+    unsafe {
+        let mask = (*hdr).rc_mask;
+        if mask == 0 {
+            false
+        } else if mask == RC_MASK_ALL {
+            true
+        } else if mask == RC_MASK_OVERFLOW {
+            let len = (*hdr).len;
+            let bm = *fields_ptr(hdr).add(len) as usize as *const u64;
+            if bm.is_null() {
+                false
+            } else {
+                ((*bm.add(idx >> 6)) >> (idx & 63)) & 1 != 0
+            }
+        } else {
+            idx < 64 && (mask & (1u64 << idx)) != 0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn taut_rc_set_rc_mask(ptr: i64, mask: i64) {
     if ptr == 0 {
         return;
@@ -858,6 +910,20 @@ pub extern "C" fn taut_rc_dec(ptr: i64) {
                         taut_rc_dec(child);
                     }
                 }
+            } else if rc_mask == RC_MASK_OVERFLOW {
+                let len = (*hdr).len;
+                let fp = fields_ptr(hdr);
+                let bm = *fp.add(len) as usize as *const u64;
+                if !bm.is_null() {
+                    for i in 0..len {
+                        if ((*bm.add(i >> 6)) >> (i & 63)) & 1 != 0 {
+                            let child = *fp.add(i);
+                            if child != 0 {
+                                taut_rc_dec(child);
+                            }
+                        }
+                    }
+                }
             } else if rc_mask != 0 {
                 let len = (*hdr).len.min(64);
                 let fp = fields_ptr(hdr);
@@ -920,15 +986,20 @@ pub extern "C" fn taut_rc_ensure_unique(ptr: i64) -> i64 {
             taut_rc_dec(ptr);
             return fresh as i64;
         }
-        let fresh = taut_rc_alloc(tag, len as i64) as *mut ObjHeader;
-        (*fresh).rc_mask = rc_mask;
         let src_f = fields_ptr(hdr);
+        let fresh = if rc_mask == RC_MASK_OVERFLOW {
+            let bm_ptr = *src_f.add(len);
+            taut_rc_alloc_overflow(tag, len as i64, bm_ptr) as *mut ObjHeader
+        } else {
+            let f = taut_rc_alloc(tag, len as i64) as *mut ObjHeader;
+            (*f).rc_mask = rc_mask;
+            f
+        };
         let dst_f = fields_ptr(fresh);
         for i in 0..len {
             let v = *src_f.add(i);
             *dst_f.add(i) = v;
-            let is_rc = rc_mask == RC_MASK_ALL || (i < 64 && (rc_mask & (1u64 << i)) != 0);
-            if is_rc && v != 0 {
+            if rc_slot_is_rc(hdr, i) && v != 0 {
                 taut_rc_inc(v);
             }
         }
@@ -967,9 +1038,7 @@ pub extern "C" fn taut_rc_set_field(ptr: i64, idx: i64, val: i64) {
             let fp = fields_ptr(hdr);
             let old = *fp.add(i);
             *fp.add(i) = val;
-            let mask = (*hdr).rc_mask;
-            let is_rc = mask == RC_MASK_ALL || (i < 64 && (mask & (1u64 << i)) != 0);
-            if is_rc && old != 0 {
+            if rc_slot_is_rc(hdr, i) && old != 0 {
                 taut_rc_dec(old);
             }
         }
@@ -1141,6 +1210,21 @@ pub extern "C" fn taut_async_frame_alloc(total_slots: i64, poll_fn_ptr: i64) -> 
     taut_rc_set_field(frame, 1, poll_fn_ptr);
     taut_rc_set_field(frame, 2, 0);
     taut_rc_set_field(frame, 3, 0);
+    frame
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_async_frame_alloc_overflow(
+    total_slots: i64,
+    poll_fn_ptr: i64,
+    bitmap_ptr: i64,
+) -> i64 {
+    let slots = total_slots.max(4);
+    let frame = taut_rc_alloc_overflow(TAG_ASYNC_FRAME, slots, bitmap_ptr);
+    taut_rc_set_field_raw(frame, 0, 0);
+    taut_rc_set_field_raw(frame, 1, poll_fn_ptr);
+    taut_rc_set_field_raw(frame, 2, 0);
+    taut_rc_set_field_raw(frame, 3, 0);
     frame
 }
 

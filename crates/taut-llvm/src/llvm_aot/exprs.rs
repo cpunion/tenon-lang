@@ -1218,17 +1218,31 @@ impl<'a> LlvmFnGen<'a> {
                     return Ok(obj);
                 }
                 let obj = self.fresh_tmp();
-                self.code.push_str(&format!(
-                    "  {} = call i64 @taut_rc_alloc(i64 {}, i64 {})\n",
-                    obj,
-                    layout.tag,
-                    layout.fields.len()
-                ));
-                if layout.rc_mask != 0 {
+                if !layout.rc_mask_words.is_empty() {
+                    let gname = self.intern_rcmask_global(&layout.rc_mask_words);
+                    let bm_ptr = self.fresh_tmp();
                     self.code.push_str(&format!(
-                        "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
-                        obj, layout.rc_mask
+                        "  {} = ptrtoint ptr @{} to i64\n  {} = call i64 @taut_rc_alloc_overflow(i64 {}, i64 {}, i64 {})\n",
+                        bm_ptr,
+                        gname,
+                        obj,
+                        layout.tag,
+                        layout.fields.len(),
+                        bm_ptr
                     ));
+                } else {
+                    self.code.push_str(&format!(
+                        "  {} = call i64 @taut_rc_alloc(i64 {}, i64 {})\n",
+                        obj,
+                        layout.tag,
+                        layout.fields.len()
+                    ));
+                    if layout.rc_mask != 0 {
+                        self.code.push_str(&format!(
+                            "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
+                            obj, layout.rc_mask
+                        ));
+                    }
                 }
                 self.temp_rc_scopes.push(vec![obj.clone()]);
                 for (fname, fexpr) in fields {
@@ -1566,31 +1580,48 @@ impl<'a> LlvmFnGen<'a> {
                     _ => None,
                 });
                 let obj = self.fresh_tmp();
-                self.code.push_str(&format!(
-                    "  {} = call i64 @taut_rc_alloc(i64 {}, i64 {})\n",
-                    obj,
-                    TAG_TUPLE,
-                    elems.len()
-                ));
                 let mut rc_mask = 0u64;
+                let mut rc_indices: Vec<usize> = Vec::new();
                 for (idx, e) in elems.iter().enumerate() {
                     let ety = exp_elems.as_ref().and_then(|es| es.get(idx));
                     let is_rc = ety.is_some_and(|t| self.type_is_rc(t)) || self.expr_produces_rc(e);
                     if is_rc {
-                        if idx >= 64 {
-                            return Err(format!(
-                                "E0705: tuple RC element at slot {} exceeds 64-slot inline RC mask limit",
-                                idx
-                            ));
+                        rc_indices.push(idx);
+                        if idx < 64 {
+                            rc_mask |= 1u64 << idx;
                         }
-                        rc_mask |= 1u64 << idx;
                     }
                 }
-                if rc_mask != 0 {
+                if rc_indices.iter().any(|&i| i >= 64) {
+                    let num_words = elems.len().div_ceil(64).max(1);
+                    let mut words = vec![0u64; num_words];
+                    for idx in rc_indices {
+                        words[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                    let gname = self.intern_rcmask_global(&words);
+                    let bm_ptr = self.fresh_tmp();
                     self.code.push_str(&format!(
-                        "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
-                        obj, rc_mask as i64
+                        "  {} = ptrtoint ptr @{} to i64\n  {} = call i64 @taut_rc_alloc_overflow(i64 {}, i64 {}, i64 {})\n",
+                        bm_ptr,
+                        gname,
+                        obj,
+                        TAG_TUPLE,
+                        elems.len(),
+                        bm_ptr
                     ));
+                } else {
+                    self.code.push_str(&format!(
+                        "  {} = call i64 @taut_rc_alloc(i64 {}, i64 {})\n",
+                        obj,
+                        TAG_TUPLE,
+                        elems.len()
+                    ));
+                    if rc_mask != 0 {
+                        self.code.push_str(&format!(
+                            "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
+                            obj, rc_mask as i64
+                        ));
+                    }
                 }
                 self.temp_rc_scopes.push(vec![obj.clone()]);
                 for (idx, e) in elems.iter().enumerate() {
@@ -3685,31 +3716,48 @@ impl<'a> LlvmFnGen<'a> {
             return Ok(self.emit_unit_enum_const(tag));
         }
         let o = self.fresh_tmp();
-        self.code.push_str(&format!(
-            "  {} = call i64 @taut_rc_alloc(i64 {}, i64 {})\n",
-            o,
-            tag,
-            args.len()
-        ));
         let mut rc_mask = 0u64;
+        let mut rc_indices: Vec<usize> = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let pty = payload_tys.get(i);
             let is_rc = pty.is_some_and(|t| self.type_is_rc(t)) || self.expr_produces_rc(&a.value);
             if is_rc {
-                if i >= 64 {
-                    return Err(format!(
-                        "E0705: enum variant RC payload at slot {} exceeds 64-slot inline RC mask limit",
-                        i
-                    ));
+                rc_indices.push(i);
+                if i < 64 {
+                    rc_mask |= 1u64 << i;
                 }
-                rc_mask |= 1u64 << i;
             }
         }
-        if rc_mask != 0 {
+        if rc_indices.iter().any(|&i| i >= 64) {
+            let num_words = args.len().div_ceil(64).max(1);
+            let mut words = vec![0u64; num_words];
+            for idx in rc_indices {
+                words[idx >> 6] |= 1u64 << (idx & 63);
+            }
+            let gname = self.intern_rcmask_global(&words);
+            let bm_ptr = self.fresh_tmp();
             self.code.push_str(&format!(
-                "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
-                o, rc_mask as i64
+                "  {} = ptrtoint ptr @{} to i64\n  {} = call i64 @taut_rc_alloc_overflow(i64 {}, i64 {}, i64 {})\n",
+                bm_ptr,
+                gname,
+                o,
+                tag,
+                args.len(),
+                bm_ptr
             ));
+        } else {
+            self.code.push_str(&format!(
+                "  {} = call i64 @taut_rc_alloc(i64 {}, i64 {})\n",
+                o,
+                tag,
+                args.len()
+            ));
+            if rc_mask != 0 {
+                self.code.push_str(&format!(
+                    "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
+                    o, rc_mask as i64
+                ));
+            }
         }
         self.temp_rc_scopes.push(vec![o.clone()]);
         for (i, a) in args.iter().enumerate() {

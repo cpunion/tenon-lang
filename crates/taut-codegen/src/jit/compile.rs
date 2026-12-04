@@ -53,6 +53,7 @@ impl JitProgram {
         jit_builder.symbol("taut_rt_print_bool_part", taut_rt_print_bool_part as *const u8);
         jit_builder.symbol("taut_rt_print_text_part", taut_rt_print_text_part as *const u8);
         jit_builder.symbol("taut_rc_alloc", taut_rc_alloc as *const u8);
+        jit_builder.symbol("taut_rc_alloc_overflow", taut_rc_alloc_overflow as *const u8);
         jit_builder.symbol("taut_rc_set_rc_mask", taut_rc_set_rc_mask as *const u8);
         jit_builder.symbol("taut_rc_inc", taut_rc_inc as *const u8);
         jit_builder.symbol("taut_rc_dec", taut_rc_dec as *const u8);
@@ -68,6 +69,10 @@ impl JitProgram {
         jit_builder.symbol("taut_list_filled", taut_list_filled as *const u8);
         jit_builder.symbol("taut_list_pop_shrink", taut_list_pop_shrink as *const u8);
         jit_builder.symbol("taut_async_frame_alloc", taut_async_frame_alloc as *const u8);
+        jit_builder.symbol(
+            "taut_async_frame_alloc_overflow",
+            taut_async_frame_alloc_overflow as *const u8,
+        );
         jit_builder.symbol("taut_async_yield_create", taut_async_yield_create as *const u8);
         jit_builder.symbol("taut_async_poll_frame", taut_async_poll_frame as *const u8);
         jit_builder.symbol("taut_async_block_on", taut_async_block_on as *const u8);
@@ -398,6 +403,7 @@ impl JitProgram {
 
         let mut next_rec_tag = TAG_RECORD_BASE;
         let mut next_enum_tag = TAG_ENUM_BASE;
+        let mut overflow_rc_masks: Vec<Box<[u64]>> = Vec::new();
         for item in &program.items {
             match item {
                 Item::Record(r) if r.type_params.is_empty() => {
@@ -408,6 +414,7 @@ impl JitProgram {
                     };
                     let mut fields = Vec::new();
                     let mut rc_mask = 0u64;
+                    let mut rc_indices: Vec<usize> = Vec::new();
                     for (idx, f) in r.fields.iter().enumerate() {
                         let tname = f.ty.display_name();
                         let mut preds = Vec::new();
@@ -420,13 +427,10 @@ impl JitProgram {
                         let is_rc = c_layout.is_none()
                             && is_rc_type_expr(&f.ty, &alias_bases, &record_names, &enum_names);
                         if is_rc {
-                            if idx >= 64 {
-                                return Err(format!(
-                                    "E0705: record `{}` RC field `{}` at slot {} exceeds 64-slot inline RC mask limit",
-                                    r.name, f.name, idx
-                                ));
+                            rc_indices.push(idx);
+                            if idx < 64 {
+                                rc_mask |= 1u64 << idx;
                             }
-                            rc_mask |= 1u64 << idx;
                         }
                         fields.push(FieldLayout {
                             name: f.name.clone(),
@@ -436,12 +440,31 @@ impl JitProgram {
                         });
                         field_to_idx.entry(f.name.clone()).or_insert(idx);
                     }
+                    let has_overflow = rc_indices.iter().any(|&i| i >= 64);
+                    let rc_mask_ptr = if has_overflow {
+                        let num_words = r.fields.len().div_ceil(64).max(1);
+                        let mut words = vec![0u64; num_words];
+                        for idx in rc_indices {
+                            words[idx >> 6] |= 1u64 << (idx & 63);
+                        }
+                        let boxed: Box<[u64]> = words.into_boxed_slice();
+                        let ptr = boxed.as_ptr() as usize as i64;
+                        overflow_rc_masks.push(boxed);
+                        ptr
+                    } else {
+                        0
+                    };
                     records.insert(
                         r.name.clone(),
                         RecordLayout {
                             tag: next_rec_tag,
                             fields,
-                            rc_mask: rc_mask as i64,
+                            rc_mask: if has_overflow {
+                                RC_MASK_OVERFLOW as i64
+                            } else {
+                                rc_mask as i64
+                            },
+                            rc_mask_ptr,
                             where_clauses: r.where_clauses.clone(),
                             c_layout,
                         },
@@ -466,6 +489,7 @@ impl JitProgram {
                             tag: TAG_CSTRUCT,
                             fields,
                             rc_mask: 0,
+                            rc_mask_ptr: 0,
                             where_clauses: Vec::new(),
                             c_layout,
                         },
@@ -876,6 +900,7 @@ impl JitProgram {
                     extern_func_ids: &extern_func_ids,
                     c_callback_ids: &c_callback_ids,
                     interned_strings: &mut interned_strings,
+                    overflow_rc_masks: &mut overflow_rc_masks,
                     source_files: &program.source_files,
                     trace_active: !f.name.starts_with("__"),
                     vars,
@@ -967,6 +992,7 @@ impl JitProgram {
                     extern_func_ids: &extern_func_ids,
                     c_callback_ids: &c_callback_ids,
                     interned_strings: &mut interned_strings,
+                    overflow_rc_masks: &mut overflow_rc_masks,
                     source_files: &program.source_files,
                     trace_active: false,
                     vars,
@@ -1033,11 +1059,19 @@ impl JitProgram {
                     lower.builder.seal_block(next_b);
                 }
 
-                let rec_obj = lower.call_rt_2(rt.rc_alloc, layout.tag, layout.fields.len() as i64);
-                if layout.rc_mask != 0 {
-                    let mv = lower.builder.ins().iconst(types::I64, layout.rc_mask);
-                    lower.call_rt_2_void(rt.rc_set_rc_mask, rec_obj, mv);
-                }
+                let rec_obj = if layout.rc_mask_ptr != 0 {
+                    let tv = lower.builder.ins().iconst(types::I64, layout.tag);
+                    let lv = lower.builder.ins().iconst(types::I64, layout.fields.len() as i64);
+                    let bv = lower.builder.ins().iconst(types::I64, layout.rc_mask_ptr);
+                    lower.call_rt_3(rt.rc_alloc_overflow, tv, lv, bv)
+                } else {
+                    let obj = lower.call_rt_2(rt.rc_alloc, layout.tag, layout.fields.len() as i64);
+                    if layout.rc_mask != 0 {
+                        let mv = lower.builder.ins().iconst(types::I64, layout.rc_mask);
+                        lower.call_rt_2_void(rt.rc_set_rc_mask, obj, mv);
+                    }
+                    obj
+                };
                 for (idx, fl) in layout.fields.iter().enumerate() {
                     let mut v = lower.builder.use_var(lower.vars[&fl.name]);
                     if fl.is_rc {
@@ -1098,20 +1132,28 @@ impl JitProgram {
                 let poll_local = module.declare_func_in_func(poll_id, builder.func);
                 let poll_ptr = builder.ins().func_addr(types::I64, poll_local);
                 let slots_v = builder.ins().iconst(types::I64, cfg.total_slots);
-                let alloc_callee = module.declare_func_in_func(rt.async_frame_alloc, builder.func);
-                let call = builder.ins().call(alloc_callee, &[slots_v, poll_ptr]);
-                let frame = builder.inst_results(call)[0];
-                if let Some((vname, slot)) = &cfg.rc_slot_overflow {
-                    return Err(format!(
-                        "E0705: async fn `{}` RC frame local `{}` at slot {} exceeds 64-slot inline RC mask limit",
-                        f.name, vname, slot
-                    ));
-                }
-                if cfg.rc_mask != 0 {
-                    let mask_v = builder.ins().iconst(types::I64, cfg.rc_mask as i64);
-                    let mask_callee = module.declare_func_in_func(rt.rc_set_rc_mask, builder.func);
-                    builder.ins().call(mask_callee, &[frame, mask_v]);
-                }
+                let frame = if !cfg.rc_mask_words.is_empty() {
+                    let boxed: Box<[u64]> = cfg.rc_mask_words.clone().into_boxed_slice();
+                    let bm_ptr = boxed.as_ptr() as usize as i64;
+                    overflow_rc_masks.push(boxed);
+                    let bm_v = builder.ins().iconst(types::I64, bm_ptr);
+                    let alloc_callee =
+                        module.declare_func_in_func(rt.async_frame_alloc_overflow, builder.func);
+                    let call = builder.ins().call(alloc_callee, &[slots_v, poll_ptr, bm_v]);
+                    builder.inst_results(call)[0]
+                } else {
+                    let alloc_callee =
+                        module.declare_func_in_func(rt.async_frame_alloc, builder.func);
+                    let call = builder.ins().call(alloc_callee, &[slots_v, poll_ptr]);
+                    let fr = builder.inst_results(call)[0];
+                    if cfg.rc_mask != 0 {
+                        let mask_v = builder.ins().iconst(types::I64, cfg.rc_mask as i64);
+                        let mask_callee =
+                            module.declare_func_in_func(rt.rc_set_rc_mask, builder.func);
+                        builder.ins().call(mask_callee, &[fr, mask_v]);
+                    }
+                    fr
+                };
 
                 let set_callee = module.declare_func_in_func(rt.rc_set_field_raw, builder.func);
                 let inc_callee = module.declare_func_in_func(rt.rc_inc, builder.func);
@@ -1165,6 +1207,7 @@ impl JitProgram {
                     extern_func_ids: &extern_func_ids,
                     c_callback_ids: &c_callback_ids,
                     interned_strings: &mut interned_strings,
+                    overflow_rc_masks: &mut overflow_rc_masks,
                     source_files: &program.source_files,
                     trace_active: false,
                     vars: BTreeMap::new(),
@@ -1395,6 +1438,7 @@ impl JitProgram {
         let arena = std::sync::Arc::new(JitModuleArena {
             module: Some(module),
             _interned_strings: interned_strings,
+            _overflow_rc_masks: overflow_rc_masks,
         });
         Ok(Self {
             arena,
@@ -1491,6 +1535,7 @@ pub(super) fn declare_runtime_funcs(module: &mut JITModule) -> Result<RtFuncs, S
         trace_pop: declare_sig(module, "taut_trace_pop", 0, false)?,
         has_host_error: declare_sig(module, "taut_rt_has_host_error", 0, true)?,
         rc_alloc: declare_sig(module, "taut_rc_alloc", 2, true)?,
+        rc_alloc_overflow: declare_sig(module, "taut_rc_alloc_overflow", 3, true)?,
         rc_set_rc_mask: declare_sig(module, "taut_rc_set_rc_mask", 2, false)?,
         rc_inc: declare_sig(module, "taut_rc_inc", 1, true)?,
         rc_dec: declare_sig(module, "taut_rc_dec", 1, false)?,
@@ -1507,6 +1552,7 @@ pub(super) fn declare_runtime_funcs(module: &mut JITModule) -> Result<RtFuncs, S
         list_filled: declare_sig(module, "taut_list_filled", 3, true)?,
         list_pop_shrink: declare_sig(module, "taut_list_pop_shrink", 1, true)?,
         async_frame_alloc: declare_sig(module, "taut_async_frame_alloc", 2, true)?,
+        async_frame_alloc_overflow: declare_sig(module, "taut_async_frame_alloc_overflow", 3, true)?,
         async_yield_create: declare_sig(module, "taut_async_yield_create", 1, true)?,
         async_poll_frame: declare_sig(module, "taut_async_poll_frame", 1, true)?,
         async_block_on: declare_sig(module, "taut_async_block_on", 1, true)?,

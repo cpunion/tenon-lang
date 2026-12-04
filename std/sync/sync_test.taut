@@ -29,6 +29,14 @@ fn task_scope_structured_concurrency_and_cancel() {
 
     scope.cancel()
     assert scope.is_cancelled()
+
+    var cscope = sync.task_scope_new()
+    cscope.spawn(|| { 7 })
+    let cres = cscope.cancel_and_join()
+    assert cscope.is_cancelled()
+    assert cscope.len() == 0
+    assert len(cres) == 1
+    assert cres[0] == 7
 }
 
 @test

@@ -137,4 +137,9 @@ impl TaskScope {
         self.handles = empty
         results
     }
+
+    pub fn cancel_and_join(inout self) List[Int] {
+        self.cancel()
+        self.join_all()
+    }
 }
