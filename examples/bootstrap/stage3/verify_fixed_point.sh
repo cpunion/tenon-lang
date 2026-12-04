@@ -63,9 +63,22 @@ pub fn main() Int {
         _ => 0
     }
     let raw_sum = unsafe { p.x + p.y }
+    var range_sum = 0
+    for idx in 1..=4 {
+        range_sum += idx
+    }
+    var cnt = 0
+    while cnt < 2
+        invariant cnt >= 0
+        decreases 2 - cnt
+    {
+        cnt += 1
+    }
     let r = s4_math.safe_ratio(raw_sum, bonus)
     assert r == 42
-    let _ = println("Stage-4 Native ARM64 Target (pub import+@attr+unsafe+type+record+enum+match+assert): " ++ int_to_text(r))
+    assert range_sum == 10
+    assert cnt == 2
+    let _ = println("Stage-4 Native ARM64 Target (pub import+@attr+unsafe+type+record+enum+match+for..=+while-inv+assert): " ++ int_to_text(r + range_sum + cnt))
     return 0
 }
 EOF

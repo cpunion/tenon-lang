@@ -1,5 +1,6 @@
 // Taut Standard Library — std/ffi/ffi.taut
-// Importable FFI & C-ABI layout attributes (`import std.ffi` -> `@ffi.repr(C)`, `@ffi.export`, `@ffi.link`, ...).
+// Importable FFI & C-ABI layout attributes (`import std.ffi` -> `@ffi.repr(C)`, `@ffi.export`, `@ffi.link`, ...)
+// plus pure-Taut `@comptime.check` metadata validation (alignment power-of-2, repr mode, non-empty link/c_src).
 
 @builtin_attr("ffi.repr")
 pub attr repr(...args Any)
@@ -18,3 +19,140 @@ pub attr link(...args Any)
 
 @builtin_attr("ffi.c_src")
 pub attr c_src(...args Any)
+
+comptime fn _ffi_parse_pos_int(s Text) Int {
+    let n = len(s)
+    if n == 0 { return -1 }
+    var acc = 0
+    var i = 0
+    while i < n {
+        let b = byte_at(s, i) & 255
+        if b < 48 || b > 57 { return -1 }
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    }
+    acc
+}
+
+comptime fn _ffi_is_pow2(n Int) Bool {
+    if n <= 0 { return false }
+    (n & (n - 1)) == 0
+}
+
+comptime fn _ffi_check_non_empty_entries(entries List[AttrEntryInfo], target_attr Text, owner Text, label Text) {
+    for ae in entries {
+        if ae.name == target_attr {
+            if len(ae.args) == 0 && len(ae.named_keys) == 0 {
+                compile_error_at(
+                    ae.span,
+                    "E0807",
+                    "`@" ++ label ++ "` on `" ++ owner ++ "` requires at least one non-empty library or source path"
+                )
+            }
+            for a in ae.args {
+                if len(a) == 0 {
+                    compile_error_at(
+                        ae.span,
+                        "E0807",
+                        "`@" ++ label ++ "` on `" ++ owner ++ "` cannot accept an empty string argument"
+                    )
+                }
+            }
+            for v in ae.named_vals {
+                if len(v) == 0 {
+                    compile_error_at(
+                        ae.span,
+                        "E0807",
+                        "`@" ++ label ++ "` on `" ++ owner ++ "` cannot accept an empty named argument value"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@comptime.check
+pub comptime fn verify_ffi_metadata() {
+    let a_repr = attr_id(repr)
+    let a_align = attr_id(align)
+    let a_export = attr_id(export)
+    let a_link = attr_id(link)
+    let a_c_src = attr_id(c_src)
+
+    var meta_entries List[Text] = []
+
+    // 1. Validate `@ffi.align(N)` positive power-of-2 byte alignment on records
+    let align_recs = records_with_attr(a_align)
+    for rec in align_recs {
+        for ae in rec.attr_entries {
+            if ae.name == a_align {
+                if len(ae.args) != 1 || len(ae.named_keys) > 0 {
+                    compile_error_at(
+                        ae.span,
+                        "E0806",
+                        "`@ffi.align(...)` on record `" ++ rec.name ++ "` expects exactly 1 positive power-of-two integer argument"
+                    )
+                } else {
+                    let n = _ffi_parse_pos_int(ae.args[0])
+                    if !_ffi_is_pow2(n) {
+                        compile_error_at(
+                            ae.span,
+                            "E0806",
+                            "`@ffi.align(" ++ ae.args[0] ++ ")` on record `" ++ rec.name ++ "` must be a positive power of two (e.g. 1, 2, 4, 8, 16, 32, 64)"
+                        )
+                    } else {
+                        meta_entries = push(
+                            meta_entries,
+                            "{\"kind\":\"align\",\"target\":" ++ json_escape(rec.name) ++ ",\"bytes\":" ++ int_to_text(n) ++ "}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Validate `@ffi.repr(...)` layout mode (`C` or `transparent`)
+    let repr_recs = records_with_attr(a_repr)
+    for rec in repr_recs {
+        for ae in rec.attr_entries {
+            if ae.name == a_repr {
+                if len(ae.args) != 1 || (ae.args[0] != "C" && ae.args[0] != "transparent") {
+                    compile_error_at(
+                        ae.span,
+                        "E0806",
+                        "`@ffi.repr(...)` on record `" ++ rec.name ++ "` only supports `C` or `transparent`"
+                    )
+                } else {
+                    meta_entries = push(
+                        meta_entries,
+                        "{\"kind\":\"repr\",\"target\":" ++ json_escape(rec.name) ++ ",\"abi\":" ++ json_escape(ae.args[0]) ++ "}"
+                    )
+                }
+            }
+        }
+    }
+
+    // 3. Validate non-empty `@ffi.link(...)` & `@ffi.c_src(...)` on records and functions
+    for rec in records_with_attr(a_link) {
+        _ffi_check_non_empty_entries(rec.attr_entries, a_link, rec.name, "ffi.link")
+    }
+    for rec in records_with_attr(a_c_src) {
+        _ffi_check_non_empty_entries(rec.attr_entries, a_c_src, rec.name, "ffi.c_src")
+    }
+    for fi in fns_with_attr(a_link) {
+        _ffi_check_non_empty_entries(fi.attr_entries, a_link, fi.name, "ffi.link")
+    }
+    for fi in fns_with_attr(a_c_src) {
+        _ffi_check_non_empty_entries(fi.attr_entries, a_c_src, fi.name, "ffi.c_src")
+    }
+    for fi in fns_with_attr(a_export) {
+        meta_entries = push(
+            meta_entries,
+            "{\"kind\":\"export\",\"target\":" ++ json_escape(fi.name) ++ "}"
+        )
+    }
+
+    if len(meta_entries) > 0 {
+        comptime_emit_artifact("ffi.metadata", "[" ++ join(meta_entries, ",") ++ "]")
+    }
+}

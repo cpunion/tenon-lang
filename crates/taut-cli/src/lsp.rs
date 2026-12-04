@@ -125,6 +125,8 @@ impl LspServer {
                                 },
                                 "hoverProvider": true,
                                 "definitionProvider": true,
+                                "implementationProvider": true,
+                                "callHierarchyProvider": true,
                                 "completionProvider": {
                                     "triggerCharacters": [".", "@", "!"]
                                 },
@@ -335,6 +337,50 @@ impl LspServer {
                 }
                 "textDocument/rename" => {
                     let result = self.handle_rename(&params);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    if write_lsp_message(writer, &resp).is_err() {
+                        return false;
+                    }
+                }
+                "textDocument/implementation" => {
+                    let result = self.handle_implementation(&params);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    if write_lsp_message(writer, &resp).is_err() {
+                        return false;
+                    }
+                }
+                "textDocument/prepareCallHierarchy" => {
+                    let result = self.handle_prepare_call_hierarchy(&params);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    if write_lsp_message(writer, &resp).is_err() {
+                        return false;
+                    }
+                }
+                "callHierarchy/incomingCalls" => {
+                    let result = self.handle_call_hierarchy_incoming(&params);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    if write_lsp_message(writer, &resp).is_err() {
+                        return false;
+                    }
+                }
+                "callHierarchy/outgoingCalls" => {
+                    let result = self.handle_call_hierarchy_outgoing(&params);
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id.unwrap_or(Value::Null),
@@ -1699,6 +1745,35 @@ impl LspServer {
         json!(actions)
     }
 
+    /// Returns `(uri, text)` across all open editor documents plus unopened `.taut` files under
+    /// `self.workspace_roots` (deduplicated by canonical path, bounded to 256 files for snappy UX).
+    fn workspace_documents(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (doc_uri, open) in &self.docs {
+            if let Some(p) = uri_to_path(doc_uri) {
+                seen.insert(std::fs::canonicalize(&p).unwrap_or(p));
+            }
+            out.push((doc_uri.clone(), open.text.clone()));
+        }
+        if !self.workspace_roots.is_empty() {
+            let mut files = Vec::new();
+            for root in &self.workspace_roots {
+                collect_workspace_tn_files(root, &mut files, 256);
+            }
+            for fpath in files {
+                let canon = std::fs::canonicalize(&fpath).unwrap_or_else(|_| fpath.clone());
+                if !seen.insert(canon) {
+                    continue;
+                }
+                if let Ok(src) = std::fs::read_to_string(&fpath) {
+                    out.push((path_to_uri(&fpath), src));
+                }
+            }
+        }
+        out
+    }
+
     fn handle_references(&self, params: &Value) -> Value {
         let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
             return json!([]);
@@ -1710,8 +1785,8 @@ impl LspServer {
             return json!([]);
         };
         let mut locs: Vec<Value> = Vec::new();
-        for (doc_uri, open) in &self.docs {
-            for (l, start_col, end_col) in find_word_occurrences(&open.text, &tok.word) {
+        for (doc_uri, text) in self.workspace_documents() {
+            for (l, start_col, end_col) in find_word_occurrences(&text, &tok.word) {
                 locs.push(json!({
                     "uri": doc_uri,
                     "range": {
@@ -1738,8 +1813,8 @@ impl LspServer {
             return Value::Null;
         };
         let mut changes = serde_json::Map::new();
-        for (doc_uri, open) in &self.docs {
-            let edits: Vec<Value> = find_word_occurrences(&open.text, &tok.word)
+        for (doc_uri, text) in self.workspace_documents() {
+            let edits: Vec<Value> = find_word_occurrences(&text, &tok.word)
                 .into_iter()
                 .map(|(l, start_col, end_col)| {
                     json!({
@@ -1752,10 +1827,234 @@ impl LspServer {
                 })
                 .collect();
             if !edits.is_empty() {
-                changes.insert(doc_uri.clone(), Value::Array(edits));
+                changes.insert(doc_uri, Value::Array(edits));
             }
         }
         json!({ "changes": Value::Object(changes) })
+    }
+
+    fn handle_implementation(&self, params: &Value) -> Value {
+        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
+            return json!([]);
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return json!([]);
+        };
+        let Some(tok) = word_at_position(&doc.text, line, ch) else {
+            return json!([]);
+        };
+        let target = &tok.word;
+        let mut locs: Vec<Value> = Vec::new();
+        for (doc_uri, text) in self.workspace_documents() {
+            let Ok(prog) = parse_with_file_id(&text, 0) else {
+                continue;
+            };
+            for item in &prog.items {
+                if let Item::Impl(imp) = item {
+                    let iface_matches = imp.interface.as_ref().is_some_and(|i| {
+                        let dn = i.display_name();
+                        let base = dn.split('[').next().unwrap_or(&dn);
+                        let short = base.rsplit('.').next().unwrap_or(base);
+                        short == target || base == target
+                    });
+                    let target_matches = {
+                        let dn = imp.target_ty.display_name();
+                        let base = dn.split('[').next().unwrap_or(&dn);
+                        let short = base.rsplit('.').next().unwrap_or(base);
+                        short == target || base == target
+                    };
+                    if iface_matches || target_matches {
+                        let l0 = imp.span.line.saturating_sub(1);
+                        let c0 = imp.span.col.saturating_sub(1);
+                        locs.push(json!({
+                            "uri": doc_uri,
+                            "range": {
+                                "start": { "line": l0, "character": c0 },
+                                "end": { "line": l0, "character": c0 + 4 }
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+        json!(locs)
+    }
+
+    fn make_call_hierarchy_item(uri: &str, name: &str, span: Span, detail: &str) -> Value {
+        let l0 = span.line.saturating_sub(1);
+        let c0 = span.col.saturating_sub(1);
+        let range = json!({
+            "start": { "line": l0, "character": c0 },
+            "end": { "line": l0, "character": c0 + name.len() }
+        });
+        json!({
+            "name": name,
+            "kind": 12,
+            "detail": detail,
+            "uri": uri,
+            "range": range,
+            "selectionRange": range,
+            "data": { "name": name, "uri": uri }
+        })
+    }
+
+    fn handle_prepare_call_hierarchy(&self, params: &Value) -> Value {
+        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
+            return json!([]);
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return json!([]);
+        };
+        let Some(tok) = word_at_position(&doc.text, line, ch) else {
+            return json!([]);
+        };
+        let target = &tok.word;
+        for (doc_uri, text) in self.workspace_documents() {
+            let Ok(prog) = parse_with_file_id(&text, 0) else {
+                continue;
+            };
+            for item in &prog.items {
+                match item {
+                    Item::Fn(f) if f.name == *target => {
+                        return json!([Self::make_call_hierarchy_item(&doc_uri, &f.name, f.span, "fn")]);
+                    }
+                    Item::Impl(imp) => {
+                        for m in &imp.methods {
+                            if m.name == *target {
+                                let detail = format!("impl {}", imp.target_ty.display_name());
+                                return json!([Self::make_call_hierarchy_item(&doc_uri, &m.name, m.span, &detail)]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        json!([])
+    }
+
+    fn handle_call_hierarchy_incoming(&self, params: &Value) -> Value {
+        let Some(target_name) = params
+            .get("item")
+            .and_then(|it| it.get("name"))
+            .and_then(|n| n.as_str())
+        else {
+            return json!([]);
+        };
+        let mut incoming = Vec::new();
+        for (doc_uri, text) in self.workspace_documents() {
+            let Ok(prog) = parse_with_file_id(&text, 0) else {
+                continue;
+            };
+            let check_caller = |caller_name: &str, caller_span: Span, body: &Block, detail: &str, out: &mut Vec<Value>| {
+                let mut calls = Vec::new();
+                collect_call_sites_block(body, &mut calls);
+                let ranges: Vec<Value> = calls
+                    .into_iter()
+                    .filter(|(cname, _)| cname == target_name)
+                    .map(|(_, sp)| {
+                        let l0 = sp.line.saturating_sub(1);
+                        let c0 = sp.col.saturating_sub(1);
+                        json!({
+                            "start": { "line": l0, "character": c0 },
+                            "end": { "line": l0, "character": c0 + target_name.len() }
+                        })
+                    })
+                    .collect();
+                if !ranges.is_empty() {
+                    out.push(json!({
+                        "from": Self::make_call_hierarchy_item(&doc_uri, caller_name, caller_span, detail),
+                        "fromRanges": ranges
+                    }));
+                }
+            };
+            for item in &prog.items {
+                match item {
+                    Item::Fn(f) => check_caller(&f.name, f.span, &f.body, "fn", &mut incoming),
+                    Item::Impl(imp) => {
+                        let detail = format!("impl {}", imp.target_ty.display_name());
+                        for m in &imp.methods {
+                            check_caller(&m.name, m.span, &m.body, &detail, &mut incoming);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        json!(incoming)
+    }
+
+    fn handle_call_hierarchy_outgoing(&self, params: &Value) -> Value {
+        let Some(item) = params.get("item") else {
+            return json!([]);
+        };
+        let Some(src_name) = item.get("name").and_then(|n| n.as_str()) else {
+            return json!([]);
+        };
+        let src_uri = item.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+        let docs = self.workspace_documents();
+        // Index all known functions/methods across workspace for `to` resolution
+        let mut fn_defs: BTreeMap<String, (String, Span, String)> = BTreeMap::new();
+        let mut target_body: Option<Block> = None;
+        for (doc_uri, text) in &docs {
+            let Ok(prog) = parse_with_file_id(text, 0) else {
+                continue;
+            };
+            for it in &prog.items {
+                match it {
+                    Item::Fn(f) => {
+                        fn_defs
+                            .entry(f.name.clone())
+                            .or_insert_with(|| (doc_uri.clone(), f.span, "fn".into()));
+                        if f.name == src_name && (src_uri.is_empty() || doc_uri == src_uri) {
+                            target_body = Some(f.body.clone());
+                        }
+                    }
+                    Item::Impl(imp) => {
+                        let detail = format!("impl {}", imp.target_ty.display_name());
+                        for m in &imp.methods {
+                            fn_defs
+                                .entry(m.name.clone())
+                                .or_insert_with(|| (doc_uri.clone(), m.span, detail.clone()));
+                            if m.name == src_name && (src_uri.is_empty() || doc_uri == src_uri) {
+                                target_body = Some(m.body.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some(body) = target_body else {
+            return json!([]);
+        };
+        let mut calls = Vec::new();
+        collect_call_sites_block(&body, &mut calls);
+        let mut grouped: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+        for (cname, sp) in calls {
+            grouped.entry(cname).or_default().push(sp);
+        }
+        let mut outgoing = Vec::new();
+        for (cname, spans) in grouped {
+            if let Some((def_uri, def_span, detail)) = fn_defs.get(&cname) {
+                let ranges: Vec<Value> = spans
+                    .into_iter()
+                    .map(|sp| {
+                        let l0 = sp.line.saturating_sub(1);
+                        let c0 = sp.col.saturating_sub(1);
+                        json!({
+                            "start": { "line": l0, "character": c0 },
+                            "end": { "line": l0, "character": c0 + cname.len() }
+                        })
+                    })
+                    .collect();
+                outgoing.push(json!({
+                    "to": Self::make_call_hierarchy_item(def_uri, &cname, *def_span, detail),
+                    "fromRanges": ranges
+                }));
+            }
+        }
+        json!(outgoing)
     }
 
     fn handle_signature_help(&self, params: &Value) -> Value {
@@ -3695,6 +3994,112 @@ fn format_tensor_shape_hint(ty: &TypeExpr) -> Option<String> {
     ))
 }
 
+fn collect_call_sites_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            match &callee.kind {
+                ExprKind::Ident(name) => out.push((name.clone(), callee.span)),
+                ExprKind::Field { target, field } => {
+                    out.push((field.clone(), callee.span));
+                    collect_call_sites_expr(target, out);
+                }
+                ExprKind::GenericInst { expr: inner, .. } => {
+                    match &inner.kind {
+                        ExprKind::Ident(name) => out.push((name.clone(), inner.span)),
+                        ExprKind::Field { target, field } => {
+                            out.push((field.clone(), inner.span));
+                            collect_call_sites_expr(target, out);
+                        }
+                        _ => collect_call_sites_expr(inner, out),
+                    }
+                }
+                _ => collect_call_sites_expr(callee, out),
+            }
+            for a in args {
+                collect_call_sites_expr(&a.value, out);
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_call_sites_expr(left, out);
+            collect_call_sites_expr(right, out);
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e) => collect_call_sites_expr(e, out),
+        ExprKind::Index { target, index } => {
+            collect_call_sites_expr(target, out);
+            collect_call_sites_expr(index, out);
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            for e in es {
+                collect_call_sites_expr(e, out);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_call_sites_expr(v, out);
+            }
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            collect_call_sites_expr(cond, out);
+            collect_call_sites_block(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_call_sites_expr(eb, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => collect_call_sites_block(b, out),
+        ExprKind::Match { scrutinee, arms } => {
+            collect_call_sites_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_call_sites_expr(g, out);
+                }
+                collect_call_sites_expr(&arm.body, out);
+            }
+        }
+        ExprKind::Lambda { body, .. } => collect_call_sites_expr(body, out),
+        _ => {}
+    }
+}
+
+fn collect_call_sites_block(blk: &Block, out: &mut Vec<(String, Span)>) {
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+                collect_call_sites_expr(value, out);
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_call_sites_expr(target, out);
+                collect_call_sites_expr(value, out);
+            }
+            Stmt::Expr { expr, .. }
+            | Stmt::Assert { cond: expr, .. }
+            | Stmt::Return { value: Some(expr), .. } => {
+                collect_call_sites_expr(expr, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_call_sites_expr(cond, out);
+                collect_call_sites_block(body, out);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_call_sites_expr(iter, out);
+                collect_call_sites_block(body, out);
+            }
+            Stmt::Defer { body, .. } | Stmt::Mutate { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_call_sites_block(body, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_call_sites_expr(t, out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4629,6 +5034,147 @@ pub fn k() { }
             h_labels.contains(&"route"),
             "expected @http. to suggest route, got: {:?}",
             h_labels
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lsp_cross_file_rename_implementation_and_call_hierarchy() {
+        let tmp = std::env::temp_dir().join(format!(
+            "taut_lsp_p2_polish_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let iface_file = tmp.join("iface.taut");
+        let impl_file = tmp.join("worker.taut");
+        let caller_file = tmp.join("main.taut");
+
+        let iface_src = "pub interface Scorer {\n    fn score(self, x Int) Int\n}\n\npub pure fn helper_leaf(v Int) Int {\n    v + 1\n}\n";
+        let impl_src = "import iface\n\npub record FastScorer { bias Int }\n\nimpl Scorer for FastScorer {\n    pub fn score(self, x Int) Int {\n        helper_leaf(x) + self.bias\n    }\n}\n";
+        let caller_src = "import iface\nimport worker\n\npub fn run_pipeline(v Int) Int {\n    helper_leaf(v) * 2\n}\n";
+
+        std::fs::write(&iface_file, iface_src).unwrap();
+        std::fs::write(&impl_file, impl_src).unwrap();
+        std::fs::write(&caller_file, caller_src).unwrap();
+
+        let root_uri = path_to_uri(&tmp);
+        let iface_uri = path_to_uri(&iface_file);
+        let impl_uri = path_to_uri(&impl_file);
+
+        // Open ONLY `iface.taut` (leaving `worker.taut` and `main.taut` UNOPENED on disk!)
+        let mut input = Vec::new();
+        for msg in [
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "rootUri": root_uri }
+            }),
+            json!({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": { "textDocument": { "uri": iface_uri, "text": iface_src } }
+            }),
+            // 1. Go-to-Implementation on `Scorer` -> must find `impl Scorer for FastScorer` in unopened `worker.taut`!
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "textDocument/implementation",
+                "params": {
+                    "textDocument": { "uri": iface_uri },
+                    "position": { "line": 0, "character": 15 }
+                }
+            }),
+            // 2. Cross-file workspace Rename of `helper_leaf` -> must edit ALL 3 files (open + unopened)!
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": iface_uri },
+                    "position": { "line": 4, "character": 14 },
+                    "newName": "helper_core"
+                }
+            }),
+            // 3. Call Hierarchy: prepare on `helper_leaf`
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "textDocument/prepareCallHierarchy",
+                "params": {
+                    "textDocument": { "uri": iface_uri },
+                    "position": { "line": 4, "character": 14 }
+                }
+            }),
+            // 4. Incoming calls to `helper_leaf` -> must find `score` in `worker.taut` AND `run_pipeline` in `main.taut`!
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "callHierarchy/incomingCalls",
+                "params": { "item": { "name": "helper_leaf", "uri": iface_uri } }
+            }),
+            // 5. Outgoing calls from `score` in `worker.taut` -> must find `helper_leaf`!
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "callHierarchy/outgoingCalls",
+                "params": { "item": { "name": "score", "uri": impl_uri } }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ] {
+            input.extend_from_slice(&frame(&msg));
+        }
+
+        let mut out = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run_loop(&mut &input[..], &mut out));
+        let msgs = read_all_messages(&out);
+
+        // Verify initialize advertises implementationProvider & callHierarchyProvider
+        let init_caps = &msgs.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap()["result"]["capabilities"];
+        assert_eq!(init_caps["implementationProvider"], json!(true));
+        assert_eq!(init_caps["callHierarchyProvider"], json!(true));
+
+        // 1. Go-to-Implementation
+        let impls = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            impls.iter().any(|loc| loc["uri"].as_str().unwrap_or("").ends_with("/worker.taut")
+                && loc["range"]["start"]["line"] == json!(4)),
+            "expected impl Scorer for FastScorer in worker.taut:4, got: {:?}",
+            impls
+        );
+
+        // 2. Cross-file Rename edits all 3 files
+        let rename_changes = msgs.iter().find(|m| m.get("id") == Some(&json!(3))).unwrap()["result"]["changes"]
+            .as_object()
+            .unwrap();
+        assert!(
+            rename_changes.len() == 3,
+            "expected cross-file rename across all 3 workspace files, got {} files: {:?}",
+            rename_changes.len(),
+            rename_changes.keys().collect::<Vec<_>>()
+        );
+
+        // 3. prepareCallHierarchy
+        let prep = msgs.iter().find(|m| m.get("id") == Some(&json!(4))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert_eq!(prep.len(), 1);
+        assert_eq!(prep[0]["name"], json!("helper_leaf"));
+
+        // 4. incomingCalls
+        let inc = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        let callers: Vec<&str> = inc.iter().filter_map(|c| c["from"]["name"].as_str()).collect();
+        assert!(
+            callers.contains(&"score") && callers.contains(&"run_pipeline"),
+            "expected incoming callers score & run_pipeline, got: {:?}",
+            callers
+        );
+
+        // 5. outgoingCalls
+        let outg = msgs.iter().find(|m| m.get("id") == Some(&json!(6))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        let callees: Vec<&str> = outg.iter().filter_map(|c| c["to"]["name"].as_str()).collect();
+        assert!(
+            callees.contains(&"helper_leaf"),
+            "expected outgoing callee helper_leaf from score, got: {:?}",
+            callees
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -10455,3 +10455,112 @@ pub fn main() Int {
             rep_ok.diagnostics
         );
     }
+
+    #[test]
+    fn pure_taut_mem_and_ffi_comptime_checks_validate_and_emit_artifacts() {
+        let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let load_inline = |name: &str, src: &str| {
+            let fake = root_dir.join(format!("examples/dast_mini/__{}.taut", name));
+            let mut ov = std::collections::BTreeMap::new();
+            ov.insert(fake.clone(), src.to_string());
+            taut_syntax::load_package_with_overlays(
+                &fake,
+                taut_syntax::LoadMode::Production,
+                &std::collections::BTreeMap::new(),
+                &ov,
+            )
+            .unwrap()
+        };
+
+        // 1. Positive control: valid @mem.no_heap, @mem.arena, @ffi.repr(C), @ffi.align(16), @ffi.export
+        let good_src = r#"
+import std.mem
+import std.ffi
+
+@ffi.repr(C)
+@ffi.align(16)
+pub record AlignedHeader {
+    magic Int
+    flags Int
+}
+
+@mem.no_heap
+pub fn fast_add(a Int, b Int) Int {
+    a + b
+}
+
+@mem.arena
+pub fn scratch_list() Int {
+    let xs = [1, 2, 3]
+    len(xs)
+}
+
+@ffi.export
+pub fn exported_fn(x Int) Int {
+    x + 1
+}
+"#;
+        let p_good = load_inline("p2_mem_ffi_good", good_src);
+        let r_good = check_program(&p_good);
+        assert!(r_good.ok, "valid @mem/@ffi must pass: {:?}", r_good.diagnostics);
+        assert!(
+            p_good.comptime_artifacts.contains_key("mem.contracts"),
+            "expected mem.contracts artifact, got: {:?}",
+            p_good.comptime_artifacts
+        );
+        assert!(
+            p_good.comptime_artifacts.contains_key("ffi.metadata"),
+            "expected ffi.metadata artifact, got: {:?}",
+            p_good.comptime_artifacts
+        );
+
+        // 2. Negative control: conflicting @mem.no_heap + @mem.arena -> E0704
+        let bad_mem = r#"
+import std.mem
+
+@mem.no_heap
+@mem.arena
+pub fn conflict_fn() Int { 1 }
+"#;
+        let r_bad_mem = check_program(&load_inline("p2_mem_conflict", bad_mem));
+        assert!(
+            !r_bad_mem.ok && r_bad_mem.diagnostics.iter().any(|d| d.code == "E0704"),
+            "expected E0704 for conflicting @mem.no_heap + @mem.arena, got: {:?}",
+            r_bad_mem.diagnostics
+        );
+
+        // 3. Negative control: non-power-of-2 @ffi.align(12) -> E0806
+        let bad_align = r#"
+import std.ffi
+
+@ffi.repr(C)
+@ffi.align(12)
+pub record BadAlign {
+    x Int
+}
+"#;
+        let r_bad_align = check_program(&load_inline("p2_ffi_bad_align", bad_align));
+        assert!(
+            !r_bad_align.ok && r_bad_align.diagnostics.iter().any(|d| d.code == "E0806"),
+            "expected E0806 for @ffi.align(12), got: {:?}",
+            r_bad_align.diagnostics
+        );
+
+        // 4. Negative control: empty @ffi.link("") -> E0807
+        let bad_link = r#"
+import std.ffi
+
+@ffi.link("")
+pub fn empty_link_fn() Int { 1 }
+"#;
+        let r_bad_link = check_program(&load_inline("p2_ffi_bad_link", bad_link));
+        assert!(
+            !r_bad_link.ok && r_bad_link.diagnostics.iter().any(|d| d.code == "E0807"),
+            "expected E0807 for @ffi.link(\"\"), got: {:?}",
+            r_bad_link.diagnostics
+        );
+    }

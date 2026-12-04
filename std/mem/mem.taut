@@ -1,5 +1,6 @@
 // Taut Standard Library — std/mem/mem.taut
-// Importable memory-contract attributes (`import std.mem` -> `@mem.no_heap`, `@mem.arena`, `@mem.fip`).
+// Importable memory-contract attributes (`import std.mem` -> `@mem.no_heap`, `@mem.arena`, `@mem.fip`)
+// plus pure-Taut `@comptime.check` validation and contract inventory emission.
 
 @builtin_attr("mem.no_heap")
 pub attr no_heap(...args Any)
@@ -9,3 +10,75 @@ pub attr arena(...args Any)
 
 @builtin_attr("mem.fip")
 pub attr fip(...args Any)
+
+comptime fn _mem_contains(xs List[Text], target Text) Bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+@comptime.check
+pub comptime fn verify_mem_contracts() {
+    let a_no_heap = attr_id(no_heap)
+    let a_arena = attr_id(arena)
+    let a_fip = attr_id(fip)
+
+    let nh_fns = fns_with_attr(a_no_heap)
+    let ar_fns = fns_with_attr(a_arena)
+    let fp_fns = fns_with_attr(a_fip)
+
+    var nh_names List[Text] = []
+    var entries List[Text] = []
+
+    for fi in nh_fns {
+        nh_names = push(nh_names, fi.name)
+        for ae in fi.attr_entries {
+            if ae.name == a_no_heap && (len(ae.args) > 0 || len(ae.named_keys) > 0) {
+                compile_error_at(
+                    ae.span,
+                    "E0704",
+                    "`@mem.no_heap` on `" ++ fi.name ++ "` takes no arguments"
+                )
+            }
+        }
+        entries = push(entries, "{\"fn\":" ++ json_escape(fi.name) ++ ",\"contract\":\"no_heap\"}")
+    }
+
+    for fi in ar_fns {
+        if _mem_contains(nh_names, fi.name) {
+            compile_error_at(
+                fi.span,
+                "E0704",
+                "`@mem.no_heap` and `@mem.arena` are mutually exclusive on function `" ++ fi.name ++ "`"
+            )
+        }
+        for ae in fi.attr_entries {
+            if ae.name == a_arena && (len(ae.args) > 0 || len(ae.named_keys) > 0) {
+                compile_error_at(
+                    ae.span,
+                    "E0704",
+                    "`@mem.arena` on `" ++ fi.name ++ "` takes no arguments"
+                )
+            }
+        }
+        entries = push(entries, "{\"fn\":" ++ json_escape(fi.name) ++ ",\"contract\":\"arena\"}")
+    }
+
+    for fi in fp_fns {
+        for ae in fi.attr_entries {
+            if ae.name == a_fip && (len(ae.args) > 0 || len(ae.named_keys) > 0) {
+                compile_error_at(
+                    ae.span,
+                    "E0704",
+                    "`@mem.fip` on `" ++ fi.name ++ "` takes no arguments"
+                )
+            }
+        }
+        entries = push(entries, "{\"fn\":" ++ json_escape(fi.name) ++ ",\"contract\":\"fip\"}")
+    }
+
+    if len(entries) > 0 {
+        comptime_emit_artifact("mem.contracts", "[" ++ join(entries, ",") ++ "]")
+    }
+}
