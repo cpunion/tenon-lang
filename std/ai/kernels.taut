@@ -3259,7 +3259,6 @@ pub fn k_moe_expert_accum(
 // PART B: Pure-Taut `stabilityai/sd-turbo` FP16 NHWC + Hardware MMA Kernels
 // =========================================================================
 
-
 // 42. Simdgroup FP32 GEMV (`M == 1`, 4 output rows per TG, 128 threads/TG) — fast AdaIN/AdaLN `fc(s)`!
 //     `p0 = N, p1 = K, p2 = has_bias (0/1), p3 = add_out (0/1)`
 @gpu.kernel
@@ -3290,4 +3289,3 @@ pub fn k_gemv_f32(
         }
     }
 }
-

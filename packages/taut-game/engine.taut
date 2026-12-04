@@ -73,7 +73,7 @@ impl GameWorld {
 
     /// Advances all living entities by one fixed physics timestep `dt` (pure COW in-place reuse).
     pub fn step_physics(inout self, dt Float) types.NonNegative
-        requires dt >= 0.0
+    requires dt >= 0.0
     {
         var updated types.NonNegative = 0
         mutate self {
@@ -152,7 +152,7 @@ pub attr ecs_system(stage Text)
 
 @ecs_system("fixed_update")
 pub fn sys_integrate_physics(inout w GameWorld, dt Float) types.NonNegative
-    requires dt >= 0.0
+requires dt >= 0.0
 {
     w.step_physics(dt)
 }

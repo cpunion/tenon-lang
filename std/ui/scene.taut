@@ -178,18 +178,18 @@ pub pure fn scene_clip_quads(scene SceneGraph, clip ClipRect) SceneGraph {
         let y2 = if qy + qh < cy2 { qy + qh } else { cy2 }
         if x2 > x1 && y2 > y1 {
             out = push(out, SceneQuad {
-                x = x1 as Float32,
-                y = y1 as Float32,
-                w = (x2 - x1) as Float32,
-                h = (y2 - y1) as Float32,
-                r = q.r,
-                g = q.g,
-                b = q.b,
-                a = q.a,
-                radius = q.radius,
-                border_w = q.border_w,
-                br = q.br,
-                bg = q.bg,
+                    x = x1 as Float32,
+                    y = y1 as Float32,
+                    w = (x2 - x1) as Float32,
+                    h = (y2 - y1) as Float32,
+                    r = q.r,
+                    g = q.g,
+                    b = q.b,
+                    a = q.a,
+                    radius = q.radius,
+                    border_w = q.border_w,
+                    br = q.br,
+                    bg = q.bg,
             })
         }
         i += 1
@@ -300,12 +300,12 @@ pub pure fn layout_to_a11y_tree(boxes List[layout.LayoutBox]) List[A11yNode] {
             RoleGeneric
         }
         out = push(out, A11yNode {
-            role = role,
-            label = if len(bx.label) > 0 { bx.label } else { bx.kind },
-            x = bx.rect.x,
-            y = bx.rect.y,
-            w = bx.rect.w,
-            h = bx.rect.h,
+                role = role,
+                label = if len(bx.label) > 0 { bx.label } else { bx.kind },
+                x = bx.rect.x,
+                y = bx.rect.y,
+                w = bx.rect.w,
+                h = bx.rect.h,
         })
         i += 1
     }

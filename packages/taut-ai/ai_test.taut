@@ -79,8 +79,8 @@ fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     assert qc.rows == 1 && qc.cols == 1 && math.abs((qc.data[0] as Float) - 23.0) < 0.001
 
     let rx = tensor.tensor2d_from_data(2, 4, [
-        1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32,
-        1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32
+            1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32,
+            1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32
     ])
     let r_out = tensor.tg_rope(rx)
     // Row 0 has theta=0 -> exact identity; row 1 rotates (1, 0) -> (cos(1), sin(1))
@@ -89,16 +89,16 @@ fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     assert math.abs((r_out.data[5] as Float) - 0.841471) < 0.001
 
     let q_att = tensor.tensor2d_from_data(2, 4, [
-        1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32,
-        0.0 as Float32, 1.0 as Float32, 1.0 as Float32, 0.0 as Float32
+            1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32,
+            0.0 as Float32, 1.0 as Float32, 1.0 as Float32, 0.0 as Float32
     ])
     let k_att = tensor.tensor2d_from_data(2, 2, [
-        1.0 as Float32, 0.0 as Float32,
-        0.0 as Float32, 1.0 as Float32
+            1.0 as Float32, 0.0 as Float32,
+            0.0 as Float32, 1.0 as Float32
     ])
     let v_att = tensor.tensor2d_from_data(2, 2, [
-        10.0 as Float32, 20.0 as Float32,
-        30.0 as Float32, 40.0 as Float32
+            10.0 as Float32, 20.0 as Float32,
+            30.0 as Float32, 40.0 as Float32
     ])
     let gqa_out = tensor.tg_gqa_attention(q_att, k_att, v_att)
     let paged_out = tensor.tg_paged_attention(q_att, k_att, v_att)
@@ -120,9 +120,9 @@ fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     // 3x3 Conv2d on 2x2 image (C_in=1, C_out=1) with center-impulse kernel (slot 4 = 2.0)
     let img2x2 = tensor.tensor2d_from_data(4, 1, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32])
     let k3x3 = tensor.tensor2d_from_data(9, 1, [
-        0.0 as Float32, 0.0 as Float32, 0.0 as Float32,
-        0.0 as Float32, 2.0 as Float32, 0.0 as Float32,
-        0.0 as Float32, 0.0 as Float32, 0.0 as Float32
+            0.0 as Float32, 0.0 as Float32, 0.0 as Float32,
+            0.0 as Float32, 2.0 as Float32, 0.0 as Float32,
+            0.0 as Float32, 0.0 as Float32, 0.0 as Float32
     ])
     let c3 = tensor.tg_conv2d_3x3(img2x2, k3x3, 2, 2)
     assert c3.rows == 4 && c3.cols == 1 && math.abs((c3.data[3] as Float) - 8.0) < 0.001

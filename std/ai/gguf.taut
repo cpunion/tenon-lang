@@ -285,37 +285,37 @@ pub pure fn parse_gguf_full(hdr_buf Bytes) Result[GgufModelMeta, Text] {
     var j = 0
     while j < len(raw_names) {
         tensors = push(tensors, GgufTensorInfo {
-            name = raw_names[j],
-            ndims = raw_nd[j],
-            d0 = raw_d0[j],
-            d1 = raw_d1[j],
-            d2 = raw_d2[j],
-            ggml_ty = raw_ty[j],
-            byte_off = data_start + raw_off[j],
+                name = raw_names[j],
+                ndims = raw_nd[j],
+                d0 = raw_d0[j],
+                d1 = raw_d1[j],
+                d2 = raw_d2[j],
+                ggml_ty = raw_ty[j],
+                byte_off = data_start + raw_off[j],
         })
         j += 1
     }
 
     Ok(GgufModelMeta {
-        arch = arch,
-        n_layers = n_layers,
-        d_model = d_model,
-        d_ff = d_ff,
-        n_heads = n_heads,
-        n_kv = n_kv_heads,
-        n_experts = n_experts,
-        n_experts_used = n_experts_used,
-        d_ff_expert = d_ff_expert,
-        d_ff_shared = d_ff_shared,
-        vocab_size = len(vocab),
-        bos_id = bos_id,
-        eos_id = eos_id,
-        rope_theta = rope_theta,
-        rms_eps = rms_eps,
-        data_start = data_start,
-        vocab = vocab,
-        tok_buckets = tok_buckets,
-        tensors = tensors,
+            arch = arch,
+            n_layers = n_layers,
+            d_model = d_model,
+            d_ff = d_ff,
+            n_heads = n_heads,
+            n_kv = n_kv_heads,
+            n_experts = n_experts,
+            n_experts_used = n_experts_used,
+            d_ff_expert = d_ff_expert,
+            d_ff_shared = d_ff_shared,
+            vocab_size = len(vocab),
+            bos_id = bos_id,
+            eos_id = eos_id,
+            rope_theta = rope_theta,
+            rms_eps = rms_eps,
+            data_start = data_start,
+            vocab = vocab,
+            tok_buckets = tok_buckets,
+            tensors = tensors,
     })
 }
 

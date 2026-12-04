@@ -176,7 +176,7 @@ pure fn pdq_partition_block[T ops.Ord](
             start_l = 0
             var k = 0
             while k < 64
-                invariant 0 <= k && k <= 64 && 0 <= num_l && num_l <= k
+            invariant 0 <= k && k <= 64 && 0 <= num_l && num_l <= k
             {
                 off_l[num_l] = k as Int32
                 let add_l = if xs[l + k].cmp(pivot) >= 0 { 1 } else { 0 }
@@ -188,7 +188,7 @@ pure fn pdq_partition_block[T ops.Ord](
             start_r = 0
             var k = 0
             while k < 64
-                invariant 0 <= k && k <= 64 && 0 <= num_r && num_r <= k
+            invariant 0 <= k && k <= 64 && 0 <= num_r && num_r <= k
             {
                 off_r[num_r] = k as Int32
                 let add_r = if xs[r - k].cmp(pivot) < 0 { 1 } else { 0 }
@@ -536,7 +536,7 @@ pure fn pdq_partition_by_block[T](
             start_l = 0
             var k = 0
             while k < 64
-                invariant 0 <= k && k <= 64 && 0 <= num_l && num_l <= k
+            invariant 0 <= k && k <= 64 && 0 <= num_l && num_l <= k
             {
                 off_l[num_l] = k as Int32
                 let add_l = if cmp(xs[l + k], pivot) >= 0 { 1 } else { 0 }
@@ -548,7 +548,7 @@ pure fn pdq_partition_by_block[T](
             start_r = 0
             var k = 0
             while k < 64
-                invariant 0 <= k && k <= 64 && 0 <= num_r && num_r <= k
+            invariant 0 <= k && k <= 64 && 0 <= num_r && num_r <= k
             {
                 off_r[num_r] = k as Int32
                 let add_r = if cmp(xs[r - k], pivot) < 0 { 1 } else { 0 }

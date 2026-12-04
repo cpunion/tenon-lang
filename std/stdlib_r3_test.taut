@@ -143,8 +143,8 @@ fn std_encoding_csv_and_url() {
         Err(_) => { assert false }
     }
     let qs = url.query_encode([
-        url.QueryPair { key = "pair", value = "BTC/USDT" },
-        url.QueryPair { key = "q", value = "a & b" }
+            url.QueryPair { key = "pair", value = "BTC/USDT" },
+            url.QueryPair { key = "q", value = "a & b" }
     ])
     match url.query_parse(qs) {
         Ok(ps) => {

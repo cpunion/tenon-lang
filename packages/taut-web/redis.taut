@@ -21,7 +21,7 @@ pub record RespParsed {
 
 /// Encodes a Redis command array in RESP wire format (`*N\r\n$len\r\narg\r\n...`).
 pub pure fn resp_encode_command(args List[Text]) Text
-    requires len(args) > 0
+requires len(args) > 0
 {
     var b = builder.TextBuilder.new()
     b.push("*")

@@ -289,21 +289,21 @@ pub pure fn rmsnorm_amp_train_step(
     if !grads_all_finite(unscaled_dw) {
         scale = tensor.nn_max(1.0, scale * 0.5)
         return Ok(TrainStepReceipt {
-            consumed_batches = consumed_batches,
-            committed_steps = committed_steps,
-            skipped_overflow = true,
-            scale = scale,
-            loss = loss,
+                consumed_batches = consumed_batches,
+                committed_steps = committed_steps,
+                skipped_overflow = true,
+                scale = scale,
+                loss = loss,
         })
     }
     tensor.adamw_step(weight, unscaled_dw, adam_st, lr, 0.9, 0.999, 0.00000001, 0.0)
     committed_steps = types.clamp_non_neg(committed_steps + 1)
     Ok(TrainStepReceipt {
-        consumed_batches = consumed_batches,
-        committed_steps = committed_steps,
-        skipped_overflow = false,
-        scale = scale,
-        loss = loss,
+            consumed_batches = consumed_batches,
+            committed_steps = committed_steps,
+            skipped_overflow = false,
+            scale = scale,
+            loss = loss,
     })
 }
 

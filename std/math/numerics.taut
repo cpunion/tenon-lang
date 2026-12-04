@@ -364,18 +364,18 @@ pub pure fn plan_graph(
         total_copied = total_copied + copied
         total_ws = total_ws + op.workspace_bytes
         stages = push(stages, StageReceipt {
-            node_id = op.node_id,
-            op_name = op.op_name,
-            backend_name = picked.name,
-            effective_accum = op.required_accum,
-            copied_bytes = types.clamp_non_neg(copied),
-            fallback_reason = reason,
+                node_id = op.node_id,
+                op_name = op.op_name,
+                backend_name = picked.name,
+                effective_accum = op.required_accum,
+                copied_bytes = types.clamp_non_neg(copied),
+                fallback_reason = reason,
         })
         i += 1
     }
     Ok(ExecutionPlan {
-        stages = stages,
-        total_copied_bytes = types.clamp_non_neg(total_copied),
-        total_workspace_bytes = types.clamp_non_neg(total_ws),
+            stages = stages,
+            total_copied_bytes = types.clamp_non_neg(total_copied),
+            total_workspace_bytes = types.clamp_non_neg(total_ws),
     })
 }

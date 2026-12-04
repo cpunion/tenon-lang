@@ -555,12 +555,12 @@ pub pure fn parse_http_response(raw Text) Option[(HttpResponse, Int)] {
         match decode_chunked_body(raw, body_start) {
             Some((body, consumed)) => {
                 return Some((HttpResponse {
-                    status = status
-                    reason = reason
-                    headers = headers
-                    body = body
-                    keep_alive = keep_alive
-                }, consumed))
+                            status = status
+                            reason = reason
+                            headers = headers
+                            body = body
+                            keep_alive = keep_alive
+                        }, consumed))
             }
             None => { return None }
         }
@@ -576,21 +576,21 @@ pub pure fn parse_http_response(raw Text) Option[(HttpResponse, Int)] {
             ""
         }
         return Some((HttpResponse {
-            status = status
-            reason = reason
-            headers = headers
-            body = body
-            keep_alive = keep_alive
-        }, total))
+                    status = status
+                    reason = reason
+                    headers = headers
+                    body = body
+                    keep_alive = keep_alive
+                }, total))
     }
     let body = str_slice(raw, body_start, len(raw))
     Some((HttpResponse {
-        status = status
-        reason = reason
-        headers = headers
-        body = body
-        keep_alive = keep_alive
-    }, len(raw)))
+                status = status
+                reason = reason
+                headers = headers
+                body = body
+                keep_alive = keep_alive
+            }, len(raw)))
 }
 
 // =========================================================================
@@ -671,21 +671,21 @@ pub fn http_serve_reactor(
     var wi = 0
     while wi < nworkers {
         let th = sync.thread_start(|| {
-            var count = 0
-            var running = true
-            while running {
-                match conn_ch.recv() {
-                    Some(cfd) => {
-                        let n = http_serve_conn(cfd, handler, 0)
-                        count += n
-                    }
-                    None => {
-                        running = false
+                var count = 0
+                var running = true
+                while running {
+                    match conn_ch.recv() {
+                        Some(cfd) => {
+                            let n = http_serve_conn(cfd, handler, 0)
+                            count += n
+                        }
+                        None => {
+                            running = false
+                        }
                     }
                 }
-            }
-            total_reqs.fetch_add(count, sync.ORDER_SEQ_CST)
-            count
+                total_reqs.fetch_add(count, sync.ORDER_SEQ_CST)
+                count
         })
         threads = push(threads, th)
         wi += 1

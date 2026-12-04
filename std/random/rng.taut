@@ -45,7 +45,7 @@ impl Rng {
     /// Returns a uniform integer in `[0, bound)` (rejection-sampled to eliminate modulo bias).
     @mem.no_heap
     pub pure fn next_bounded(inout self, bound types.Positive) types.NonNegative
-        ensures result < bound
+    ensures result < bound
     {
         if bound == 1 {
             return 0
@@ -65,8 +65,8 @@ impl Rng {
     /// rejection sampling (expected <= 2 draws) for wider intervals `hi - lo > i64::MAX`.
     @mem.no_heap
     pub pure fn range_int(inout self, lo Int, hi Int) Int
-        requires lo < hi
-        ensures result >= lo && result < hi
+    requires lo < hi
+    ensures result >= lo && result < hi
     {
         let fits_signed = if lo >= 0 {
             true

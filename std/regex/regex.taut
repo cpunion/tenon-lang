@@ -278,11 +278,11 @@ pub pure fn regex_compile(pattern Text) Result[Regex, Text] {
     let mstate = add_state(comp, OP_MATCH, 0, -1, -1)
     patch_outs(comp, body.outs, mstate)
     Ok(Regex {
-        states = comp.states
-        classes = comp.classes
-        start = body.start
-        anchor_start = anchor_start
-        anchor_end = anchor_end
+            states = comp.states
+            classes = comp.classes
+            start = body.start
+            anchor_start = anchor_start
+            anchor_end = anchor_end
     })
 }
 

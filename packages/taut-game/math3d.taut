@@ -83,7 +83,7 @@ pub pure fn aabb2_overlaps(
     ax Float, ay Float, aw Float, ah Float,
     bx Float, by Float, bw Float, bh Float
 ) Bool
-    requires aw > 0.0 && ah > 0.0 && bw > 0.0 && bh > 0.0
+requires aw > 0.0 && ah > 0.0 && bw > 0.0 && bh > 0.0
 {
     ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
 }
@@ -93,8 +93,8 @@ pub pure fn aabb3_overlaps(
     ax0 Float, ay0 Float, az0 Float, ax1 Float, ay1 Float, az1 Float,
     bx0 Float, by0 Float, bz0 Float, bx1 Float, by1 Float, bz1 Float
 ) Bool
-    requires ax0 <= ax1 && ay0 <= ay1 && az0 <= az1
-    requires bx0 <= bx1 && by0 <= by1 && bz0 <= bz1
+requires ax0 <= ax1 && ay0 <= ay1 && az0 <= az1
+requires bx0 <= bx1 && by0 <= by1 && bz0 <= bz1
 {
     ax0 <= bx1 && ax1 >= bx0 && ay0 <= by1 && ay1 >= by0 && az0 <= bz1 && az1 >= bz0
 }
@@ -103,8 +103,8 @@ pub pure fn aabb3_overlaps(
 /// by `MAX_FRAME_SUBSTEPS` to prevent spiral-of-death frame stalls!
 @mem.no_heap
 pub pure fn fixed_timestep_steps(accum_ms Int, frame_dt_ms Int, step_ms types.Positive) Int
-    requires accum_ms >= 0 && frame_dt_ms >= 0
-    ensures result >= 0 && result <= MAX_FRAME_SUBSTEPS
+requires accum_ms >= 0 && frame_dt_ms >= 0
+ensures result >= 0 && result <= MAX_FRAME_SUBSTEPS
 {
     let total = accum_ms + frame_dt_ms
     let raw = total / step_ms
@@ -114,7 +114,7 @@ pub pure fn fixed_timestep_steps(accum_ms Int, frame_dt_ms Int, step_ms types.Po
 /// Deterministic 2D spatial hash grid cell index (allocation-free broad-phase collision key).
 @mem.no_heap
 pub pure fn spatial_cell_index(cx types.NonNegative, cy types.NonNegative, grid_w types.Positive) types.NonNegative
-    requires cx < grid_w
+requires cx < grid_w
 {
     cy * grid_w + cx
 }
@@ -215,7 +215,7 @@ pub pure fn mat4_mul(a Mat4f, b Mat4f) Mat4f {
 /// Right-handed reverse-Z/0..1 perspective projection matrix (Metal/Vulkan/WebGPU clip space).
 /// Statically verifies `aspect > 0`, `near_z > 0`, `far_z > near_z`, and `focal_len > 0`!
 pub pure fn mat4_perspective_focal(focal_len Float, aspect Float, near_z Float, far_z Float) Mat4f
-    requires focal_len > 0.0 && aspect > 0.0 && near_z > 0.0 && far_z > near_z
+requires focal_len > 0.0 && aspect > 0.0 && near_z > 0.0 && far_z > near_z
 {
     let z = 0.0 as Float32
     let inv_range = 1.0 / (near_z - far_z)
@@ -287,7 +287,7 @@ pub pure fn ray_aabb3_intersect(
     bmin_x Float, bmin_y Float, bmin_z Float,
     bmax_x Float, bmax_y Float, bmax_z Float
 ) Bool
-    requires bmin_x <= bmax_x && bmin_y <= bmax_y && bmin_z <= bmax_z
+requires bmin_x <= bmax_x && bmin_y <= bmax_y && bmin_z <= bmax_z
 {
     let tx1 = (bmin_x - ox) * inv_dx
     let tx2 = (bmax_x - ox) * inv_dx

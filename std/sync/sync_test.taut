@@ -8,16 +8,16 @@ fn task_scope_structured_concurrency_and_cancel() {
     assert scope.len() == 0
 
     scope.spawn(|| {
-        atomic_fetch_add(acc, 10, sync.ORDER_SEQ_CST)
-        11
+            atomic_fetch_add(acc, 10, sync.ORDER_SEQ_CST)
+            11
     })
     scope.spawn(|| {
-        atomic_fetch_add(acc, 20, sync.ORDER_SEQ_CST)
-        22
+            atomic_fetch_add(acc, 20, sync.ORDER_SEQ_CST)
+            22
     })
     scope.spawn(|| {
-        atomic_fetch_add(acc, 12, sync.ORDER_SEQ_CST)
-        33
+            atomic_fetch_add(acc, 12, sync.ORDER_SEQ_CST)
+            33
     })
     assert scope.len() == 3
 

@@ -91,7 +91,7 @@ fn test_async_reactor_tcp_echo() {
     assert lfd >= 0
     let port = net_tcp_local_port(lfd)
     let srv = thread_spawn(|| {
-        block_on(async_echo_server_once(lfd))
+            block_on(async_echo_server_once(lfd))
     })
     let cfd = net_tcp_connect(f"127.0.0.1:{port}")
     assert cfd >= 0

@@ -134,9 +134,9 @@ pub comptime fn verify_sync_topology() {
             }
 
             let sj = "{\"name\":" ++ json_escape(r.name) ++
-                ",\"durability\":" ++ json_escape(durability) ++
-                ",\"db_writes_per_delta\":" ++ int_to_text(db_writes) ++
-                ",\"slow_consumer_policy\":" ++ json_escape(slow_consumer) ++ "}"
+            ",\"durability\":" ++ json_escape(durability) ++
+            ",\"db_writes_per_delta\":" ++ int_to_text(db_writes) ++
+            ",\"slow_consumer_policy\":" ++ json_escape(slow_consumer) ++ "}"
             stream_json = push(stream_json, sj)
         }
 
@@ -195,14 +195,14 @@ pub comptime fn verify_sync_topology() {
             let bounded_reset = offline_recovery == "BoundedReset"
 
             let vj = "{\"name\":" ++ json_escape(r.name) ++
-                ",\"sync_id\":" ++ json_escape(sync_id) ++
-                ",\"archetype\":" ++ json_escape(archetype) ++
-                ",\"max_items\":" ++ int_to_text(max_items) ++
-                ",\"max_payload_bytes\":" ++ int_to_text(max_payload) ++
-                ",\"max_frame_bytes\":" ++ int_to_text(max_frame) ++
-                ",\"journal_budget_bytes\":" ++ _sync_opt_int_json(jb_bytes) ++
-                ",\"bounded_reset\":" ++ bool_to_text(bounded_reset) ++
-                ",\"uses_anti_join_overlay\":" ++ bool_to_text(uses_anti_join) ++ "}"
+            ",\"sync_id\":" ++ json_escape(sync_id) ++
+            ",\"archetype\":" ++ json_escape(archetype) ++
+            ",\"max_items\":" ++ int_to_text(max_items) ++
+            ",\"max_payload_bytes\":" ++ int_to_text(max_payload) ++
+            ",\"max_frame_bytes\":" ++ int_to_text(max_frame) ++
+            ",\"journal_budget_bytes\":" ++ _sync_opt_int_json(jb_bytes) ++
+            ",\"bounded_reset\":" ++ bool_to_text(bounded_reset) ++
+            ",\"uses_anti_join_overlay\":" ++ bool_to_text(uses_anti_join) ++ "}"
             view_json = push(view_json, vj)
         }
 
@@ -237,15 +237,15 @@ pub comptime fn verify_sync_topology() {
                     debounce_ms = _sync_parse_ms(_sync_named(entries[cli_idx], "debounce_cards_ms"), -1)
                 }
                 let cj = "{\"name\":" ++ json_escape(r.name) ++
-                    ",\"kind\":\"client\"" ++
-                    ",\"channel_id\":null" ++
-                    ",\"bound_view\":" ++ json_escape(bound_view) ++
-                    ",\"coalesce_ms\":" ++ _sync_opt_int_json(coalesce_ms) ++
-                    ",\"throttle_ms\":null" ++
-                    ",\"split_bytes\":null" ++
-                    ",\"debounce_cards_ms\":" ++ _sync_opt_int_json(debounce_ms) ++
-                    ",\"dead_stream_eliminated\":false" ++
-                    ",\"persist_overlay_forbidden\":true}"
+                ",\"kind\":\"client\"" ++
+                ",\"channel_id\":null" ++
+                ",\"bound_view\":" ++ json_escape(bound_view) ++
+                ",\"coalesce_ms\":" ++ _sync_opt_int_json(coalesce_ms) ++
+                ",\"throttle_ms\":null" ++
+                ",\"split_bytes\":null" ++
+                ",\"debounce_cards_ms\":" ++ _sync_opt_int_json(debounce_ms) ++
+                ",\"dead_stream_eliminated\":false" ++
+                ",\"persist_overlay_forbidden\":true}"
                 sub_json = push(sub_json, cj)
             }
 
@@ -265,15 +265,15 @@ pub comptime fn verify_sync_topology() {
                 let suffix = if len(ch_id) > 0 { ch_id } else { "ch" }
                 let ch_name = r.name ++ "_" ++ suffix
                 let chj = "{\"name\":" ++ json_escape(ch_name) ++
-                    ",\"kind\":\"channel\"" ++
-                    ",\"channel_id\":" ++ _sync_opt_str_json(ch_id) ++
-                    ",\"bound_view\":" ++ json_escape(ch_bound) ++
-                    ",\"coalesce_ms\":null" ++
-                    ",\"throttle_ms\":" ++ _sync_opt_int_json(throttle_ms) ++
-                    ",\"split_bytes\":" ++ _sync_opt_int_json(max_bytes) ++
-                    ",\"debounce_cards_ms\":null" ++
-                    ",\"dead_stream_eliminated\":" ++ bool_to_text(!supports_edit) ++
-                    ",\"persist_overlay_forbidden\":true}"
+                ",\"kind\":\"channel\"" ++
+                ",\"channel_id\":" ++ _sync_opt_str_json(ch_id) ++
+                ",\"bound_view\":" ++ json_escape(ch_bound) ++
+                ",\"coalesce_ms\":null" ++
+                ",\"throttle_ms\":" ++ _sync_opt_int_json(throttle_ms) ++
+                ",\"split_bytes\":" ++ _sync_opt_int_json(max_bytes) ++
+                ",\"debounce_cards_ms\":null" ++
+                ",\"dead_stream_eliminated\":" ++ bool_to_text(!supports_edit) ++
+                ",\"persist_overlay_forbidden\":true}"
                 sub_json = push(sub_json, chj)
             }
         }
@@ -281,9 +281,9 @@ pub comptime fn verify_sync_topology() {
 
     if err_count == 0 && (len(part_json) > 0 || len(stream_json) > 0 || len(view_json) > 0 || len(sub_json) > 0) {
         let manifest = "{\"partitioned_entities\":[" ++ join(part_json, ",") ++ "]" ++
-            ",\"streams\":[" ++ join(stream_json, ",") ++ "]" ++
-            ",\"views\":[" ++ join(view_json, ",") ++ "]" ++
-            ",\"subscribers\":[" ++ join(sub_json, ",") ++ "]}"
+        ",\"streams\":[" ++ join(stream_json, ",") ++ "]" ++
+        ",\"views\":[" ++ join(view_json, ",") ++ "]" ++
+        ",\"subscribers\":[" ++ join(sub_json, ",") ++ "]}"
         comptime_emit_artifact("sync.manifest", manifest)
     }
 }

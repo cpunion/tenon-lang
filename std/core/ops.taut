@@ -412,9 +412,9 @@ impl Float {
 
 pub interface Writer {
     fn write_str(inout self, s Text) Int
-        ensures result >= 0
+    ensures result >= 0
     fn write_byte(inout self, b types.ByteVal) Int
-        ensures result >= 0
+    ensures result >= 0
     fn write_line(inout self, s Text) Int {
         let a = self.write_str(s)
         let b = self.write_byte(10)
@@ -814,10 +814,10 @@ impl[T] Weak[T] {
 
 comptime fn _is_prim_eq_ty(bt Text) Bool {
     bt == "Int" || bt == "Int8" || bt == "Int16" || bt == "Int32" || bt == "Int64" ||
-        bt == "UInt8" || bt == "UInt16" || bt == "UInt32" || bt == "UInt64" ||
-        bt == "ISize" || bt == "USize" || bt == "Byte" ||
-        bt == "Float" || bt == "Float32" || bt == "Float64" ||
-        bt == "Bool" || bt == "Text"
+    bt == "UInt8" || bt == "UInt16" || bt == "UInt32" || bt == "UInt64" ||
+    bt == "ISize" || bt == "USize" || bt == "Byte" ||
+    bt == "Float" || bt == "Float32" || bt == "Float64" ||
+    bt == "Bool" || bt == "Text"
 }
 
 comptime fn _derive_impl_header(info TypeInfo, trait_name Text) Text {
@@ -863,8 +863,8 @@ comptime fn _display_val_expr(val_expr Text, ty Text) Text {
     if bt == "Int" || bt == "Int64" || bt == "ISize" {
         "int_to_text(" ++ val_expr ++ ")"
     } else if bt == "Int8" || bt == "Int16" || bt == "Int32" ||
-        bt == "UInt8" || bt == "UInt16" || bt == "UInt32" ||
-        bt == "UInt64" || bt == "USize" || bt == "Byte" {
+    bt == "UInt8" || bt == "UInt16" || bt == "UInt32" ||
+    bt == "UInt64" || bt == "USize" || bt == "Byte" {
         "int_to_text(" ++ val_expr ++ " as Int)"
     } else if bt == "Float" || bt == "Float64" {
         "float_to_text(" ++ val_expr ++ ")"
@@ -902,10 +902,10 @@ pub comptime fn derive_eq_impl(info TypeInfo) Text {
             expr = "true"
         }
         return hdr ++ " {\n" ++
-            "    pub pure fn eq(self, other " ++ sty ++ ") Bool {\n" ++
-            "        " ++ expr ++ "\n" ++
-            "    }\n" ++
-            "}\n"
+        "    pub pure fn eq(self, other " ++ sty ++ ") Bool {\n" ++
+        "        " ++ expr ++ "\n" ++
+        "    }\n" ++
+        "}\n"
     }
     if info.kind == "Enum" {
         var arms = ""
@@ -933,17 +933,17 @@ pub comptime fn derive_eq_impl(info TypeInfo) Text {
                     pi += 1
                 }
                 arms = arms ++ "            " ++ v.name ++ "(" ++ a_pats ++ ") => match other { " ++
-                    v.name ++ "(" ++ b_pats ++ ") => " ++ cmp ++ " _ => false }\n"
+                v.name ++ "(" ++ b_pats ++ ") => " ++ cmp ++ " _ => false }\n"
             }
             vi += 1
         }
         return hdr ++ " {\n" ++
-            "    pub pure fn eq(self, other " ++ sty ++ ") Bool {\n" ++
-            "        match self {\n" ++
-            arms ++
-            "        }\n" ++
-            "    }\n" ++
-            "}\n"
+        "    pub pure fn eq(self, other " ++ sty ++ ") Bool {\n" ++
+        "        match self {\n" ++
+        arms ++
+        "        }\n" ++
+        "    }\n" ++
+        "}\n"
     }
     ""
 }
@@ -961,10 +961,10 @@ pub comptime fn derive_hash_impl(info TypeInfo) Text {
         }
         body = body ++ "        __h & 9223372036854775807\n"
         return hdr ++ " {\n" ++
-            "    pub pure fn hash(self) NonNegative {\n" ++
-            body ++
-            "    }\n" ++
-            "}\n"
+        "    pub pure fn hash(self) NonNegative {\n" ++
+        body ++
+        "    }\n" ++
+        "}\n"
     }
     if info.kind == "Enum" {
         var arms = ""
@@ -973,7 +973,7 @@ pub comptime fn derive_hash_impl(info TypeInfo) Text {
             let v = info.variant_infos[vi]
             if v.payload_count == 0 {
                 arms = arms ++ "            " ++ v.name ++ " => { var __h = (2166136261 ^ " ++
-                    int_to_text(v.index) ++ ") * 16777619; __h & 9223372036854775807 }\n"
+                int_to_text(v.index) ++ ") * 16777619; __h & 9223372036854775807 }\n"
             } else {
                 var pats = ""
                 var mix = "var __h = (2166136261 ^ " ++ int_to_text(v.index) ++ ") * 16777619; "
@@ -988,17 +988,17 @@ pub comptime fn derive_hash_impl(info TypeInfo) Text {
                     pi += 1
                 }
                 arms = arms ++ "            " ++ v.name ++ "(" ++ pats ++ ") => { " ++
-                    mix ++ "__h & 9223372036854775807 }\n"
+                mix ++ "__h & 9223372036854775807 }\n"
             }
             vi += 1
         }
         return hdr ++ " {\n" ++
-            "    pub pure fn hash(self) NonNegative {\n" ++
-            "        match self {\n" ++
-            arms ++
-            "        }\n" ++
-            "    }\n" ++
-            "}\n"
+        "    pub pure fn hash(self) NonNegative {\n" ++
+        "        match self {\n" ++
+        arms ++
+        "        }\n" ++
+        "    }\n" ++
+        "}\n"
     }
     ""
 }
@@ -1024,10 +1024,10 @@ pub comptime fn derive_display_impl(info TypeInfo) Text {
         }
         expr = expr ++ " ++ \")\""
         return hdr ++ " {\n" ++
-            "    pub pure fn display(self) Text {\n" ++
-            "        " ++ expr ++ "\n" ++
-            "    }\n" ++
-            "}\n"
+        "    pub pure fn display(self) Text {\n" ++
+        "        " ++ expr ++ "\n" ++
+        "    }\n" ++
+        "}\n"
     }
     if info.kind == "Enum" {
         var arms = ""
@@ -1056,12 +1056,12 @@ pub comptime fn derive_display_impl(info TypeInfo) Text {
             vi += 1
         }
         return hdr ++ " {\n" ++
-            "    pub pure fn display(self) Text {\n" ++
-            "        match self {\n" ++
-            arms ++
-            "        }\n" ++
-            "    }\n" ++
-            "}\n"
+        "    pub pure fn display(self) Text {\n" ++
+        "        match self {\n" ++
+        arms ++
+        "        }\n" ++
+        "    }\n" ++
+        "}\n"
     }
     ""
 }

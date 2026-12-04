@@ -57,7 +57,7 @@ pub pure fn is_hex_byte(b Int) Bool {
 
 @mem.no_heap
 pub pure fn signum_int(n Int) Int
-    ensures -1 <= result && result <= 1
+ensures -1 <= result && result <= 1
 {
     if n < 0 {
         return -1
@@ -70,7 +70,7 @@ pub pure fn signum_int(n Int) Int
 
 @mem.no_heap
 pub pure fn clamp_non_neg(n Int) NonNegative
-    ensures result >= 0
+ensures result >= 0
 {
     if n < 0 {
         return 0
@@ -80,7 +80,7 @@ pub pure fn clamp_non_neg(n Int) NonNegative
 
 @mem.no_heap
 pub pure fn clamp_non_neg(x Float) NonNegFloat
-    ensures is_finite(result) && result >= 0.0
+ensures is_finite(result) && result >= 0.0
 {
     if is_finite(x) && x >= 0.0 {
         return x
@@ -95,7 +95,7 @@ pub pure fn div_exact(a Int, b NonZero) Int {
 
 @mem.no_heap
 pub pure fn parse_hex_digit_raw(b Int) Int
-    ensures -1 <= result && result <= 15
+ensures -1 <= result && result <= 15
 {
     if b >= 48 && b <= 57 {
         return b - 48

@@ -312,12 +312,12 @@ fn test_hashdos_and_dense_store() Int {
 
 pub fn main() Int {
     let total = test_bitvec() +
-        test_ordered_set() +
-        test_unicode_utf8() +
-        test_base64() +
-        test_toml() +
-        test_args_and_log() +
-        test_hashdos_and_dense_store()
+    test_ordered_set() +
+    test_unicode_utf8() +
+    test_base64() +
+    test_toml() +
+    test_args_and_log() +
+    test_hashdos_and_dense_store()
     io.println(total)
     if total == 7 { 0 } else { 1 }
 }

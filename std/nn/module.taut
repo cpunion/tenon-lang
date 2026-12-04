@@ -51,7 +51,7 @@ pub record Linear {
 
 impl Linear {
     pub fn new(in_features tensor.Dim, out_features tensor.Dim, seed Int = 42) Linear
-        ensures result.in_features == in_features && result.out_features == out_features
+    ensures result.in_features == in_features && result.out_features == out_features
     {
         let w = init_xavier_weights(in_features, out_features, seed)
         let b = init_zero_bias(out_features)
@@ -64,15 +64,15 @@ impl Linear {
     }
 
     pub fn forward(self, x autograd.GradTensor) autograd.GradTensor
-        requires x.cols == self.in_features
-        ensures result.rows == x.rows && result.cols == self.out_features
+    requires x.cols == self.in_features
+    ensures result.rows == x.rows && result.cols == self.out_features
     {
         x @ self.weight.tensor() + self.bias.tensor()
     }
 
     pub fn call(self, x autograd.GradTensor) autograd.GradTensor
-        requires x.cols == self.in_features
-        ensures result.rows == x.rows && result.cols == self.out_features
+    requires x.cols == self.in_features
+    ensures result.rows == x.rows && result.cols == self.out_features
     {
         self.forward(x)
     }
@@ -95,7 +95,7 @@ pub record SelfAttention {
 
 impl SelfAttention {
     pub fn new(d_model tensor.Dim, seed Int = 42) SelfAttention
-        ensures result.d_model == d_model
+    ensures result.d_model == d_model
     {
         SelfAttention {
             d_model = d_model,
@@ -108,8 +108,8 @@ impl SelfAttention {
 
     /// Returns the `[T, T]` normalized self-attention probability matrix `Softmax((Q @ K^T) / sqrt(d_model))`.
     pub fn attention_weights(self, x autograd.GradTensor) autograd.GradTensor
-        requires x.cols == self.d_model
-        ensures result.rows == x.rows && result.cols == x.rows
+    requires x.cols == self.d_model
+    ensures result.rows == x.rows && result.cols == x.rows
     {
         let q = self.wq(x)
         let k = self.wk(x)
@@ -118,8 +118,8 @@ impl SelfAttention {
     }
 
     pub fn forward(self, x autograd.GradTensor) autograd.GradTensor
-        requires x.cols == self.d_model
-        ensures result.rows == x.rows && result.cols == self.d_model
+    requires x.cols == self.d_model
+    ensures result.rows == x.rows && result.cols == self.d_model
     {
         let q = self.wq(x)
         let k = self.wk(x)
@@ -131,8 +131,8 @@ impl SelfAttention {
     }
 
     pub fn call(self, x autograd.GradTensor) autograd.GradTensor
-        requires x.cols == self.d_model
-        ensures result.rows == x.rows && result.cols == self.d_model
+    requires x.cols == self.d_model
+    ensures result.rows == x.rows && result.cols == self.d_model
     {
         self.forward(x)
     }
@@ -155,7 +155,7 @@ pub record TransformerEncoderLayer {
 
 impl TransformerEncoderLayer {
     pub fn new(d_model tensor.Dim, dim_feedforward tensor.Dim = 16, seed Int = 42) TransformerEncoderLayer
-        ensures result.d_model == d_model && result.dim_feedforward == dim_feedforward
+    ensures result.d_model == d_model && result.dim_feedforward == dim_feedforward
     {
         TransformerEncoderLayer {
             d_model = d_model,
@@ -167,16 +167,16 @@ impl TransformerEncoderLayer {
     }
 
     pub fn forward(self, x autograd.GradTensor) autograd.GradTensor
-        requires x.cols == self.d_model
-        ensures result.rows == x.rows && result.cols == self.d_model
+    requires x.cols == self.d_model
+    ensures result.rows == x.rows && result.cols == self.d_model
     {
         let h = x + self.attn(x.layer_norm())
         h + self.ff2(self.ff1(h.layer_norm()).gelu())
     }
 
     pub fn call(self, x autograd.GradTensor) autograd.GradTensor
-        requires x.cols == self.d_model
-        ensures result.rows == x.rows && result.cols == self.d_model
+    requires x.cols == self.d_model
+    ensures result.rows == x.rows && result.cols == self.d_model
     {
         self.forward(x)
     }
@@ -201,7 +201,7 @@ pub record MixedPrecisionLinear {
 
 impl MixedPrecisionLinear {
     pub fn new(in_features tensor.Dim, out_features tensor.Dim, seed Int = 42) MixedPrecisionLinear
-        ensures result.in_features == in_features && result.out_features == out_features
+    ensures result.in_features == in_features && result.out_features == out_features
     {
         let w = init_xavier_weights(in_features, out_features, seed)
         let b = init_zero_bias(out_features)
@@ -254,8 +254,8 @@ impl MixedPrecisionLinear {
 
     /// Forward pass using quantized `Float16` weights while routing gradients back into master `Parameter`s.
     pub fn forward(self, x autograd.GradTensor) autograd.GradTensor
-        requires x.cols == self.in_features
-        ensures result.rows == x.rows && result.cols == self.out_features
+    requires x.cols == self.in_features
+    ensures result.rows == x.rows && result.cols == self.out_features
     {
         let wf16 = mutex_get(self.weight_f16)
         var w_up List[Float] = []
@@ -275,8 +275,8 @@ impl MixedPrecisionLinear {
     }
 
     pub fn call(self, x autograd.GradTensor) autograd.GradTensor
-        requires x.cols == self.in_features
-        ensures result.rows == x.rows && result.cols == self.out_features
+    requires x.cols == self.in_features
+    ensures result.rows == x.rows && result.cols == self.out_features
     {
         self.forward(x)
     }
@@ -466,7 +466,7 @@ impl GradScaler {
 
     /// Scales a loss tensor by `self.current_scale` prior to `backward()`.
     pub fn scale(self, loss autograd.GradTensor) autograd.GradTensor
-        ensures result.rows == loss.rows && result.cols == loss.cols
+    ensures result.rows == loss.rows && result.cols == loss.cols
     {
         loss.scale(self.current_scale)
     }

@@ -43,7 +43,7 @@ pub fn run_sqlite_migrations(db sqlite.SqliteDb, steps List[MigrationStep]) Resu
                     let safe_name = _sql_escape_single_quotes(st.name)
                     db.exec(
                         "INSERT INTO _taut_migrations (version, name) VALUES (" ++
-                            text.int_to_text(st.version) ++ ", '" ++ safe_name ++ "')"
+                        text.int_to_text(st.version) ++ ", '" ++ safe_name ++ "')"
                     )?
                     db.exec("COMMIT")?
                     applied += 1

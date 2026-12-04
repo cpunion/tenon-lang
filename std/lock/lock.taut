@@ -10,10 +10,10 @@ pub attr acquires(...locks Any)
 
 comptime fn _lock_span_json(sp SpanInfo) Text {
     "{\"start\":" ++ int_to_text(sp.start) ++
-        ",\"end\":" ++ int_to_text(sp.end) ++
-        ",\"line\":" ++ int_to_text(sp.line) ++
-        ",\"col\":" ++ int_to_text(sp.col) ++
-        ",\"file_id\":" ++ int_to_text(sp.file_id) ++ "}"
+    ",\"end\":" ++ int_to_text(sp.end) ++
+    ",\"line\":" ++ int_to_text(sp.line) ++
+    ",\"col\":" ++ int_to_text(sp.col) ++
+    ",\"file_id\":" ++ int_to_text(sp.file_id) ++ "}"
 }
 
 comptime fn _lock_lookup_idx(keys List[Text], target Text) Int {
@@ -43,20 +43,20 @@ comptime fn _lock_case_json(
     let span_json = if has_span { _lock_span_json(sp) } else { "null" }
     let trace_json = if len(reason) == 0 { "[]" } else { "[" ++ json_escape(reason) ++ "]" }
     "{\"protocol\":" ++ json_escape(protocol) ++
-        ",\"case_name\":" ++ json_escape(case_name) ++
-        ",\"expect_violation\":false" ++
-        ",\"passed\":" ++ bool_to_text(passed) ++
-        ",\"verdict\":" ++ json_escape(verdict) ++
-        ",\"states_explored\":" ++ int_to_text(states) ++
-        ",\"violated_invariant\":" ++ inv_json ++
-        ",\"expected_invariant\":null" ++
-        ",\"fault_traversed\":null" ++
-        ",\"reason\":" ++ reason_json ++
-        ",\"diagnostic_span\":" ++ span_json ++
-        ",\"counterexample_trace\":" ++ trace_json ++
-        ",\"counterexample_events\":[]" ++
-        ",\"counterexample_cycle_events\":[]" ++
-        ",\"counterexample_states\":[]}"
+    ",\"case_name\":" ++ json_escape(case_name) ++
+    ",\"expect_violation\":false" ++
+    ",\"passed\":" ++ bool_to_text(passed) ++
+    ",\"verdict\":" ++ json_escape(verdict) ++
+    ",\"states_explored\":" ++ int_to_text(states) ++
+    ",\"violated_invariant\":" ++ inv_json ++
+    ",\"expected_invariant\":null" ++
+    ",\"fault_traversed\":null" ++
+    ",\"reason\":" ++ reason_json ++
+    ",\"diagnostic_span\":" ++ span_json ++
+    ",\"counterexample_trace\":" ++ trace_json ++
+    ",\"counterexample_events\":[]" ++
+    ",\"counterexample_cycle_events\":[]" ++
+    ",\"counterexample_states\":[]}"
 }
 
 @comptime.check

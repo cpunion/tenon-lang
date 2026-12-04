@@ -74,39 +74,39 @@ pure fn layout_vnode_rec(
     match node {
         VText(t) => {
             out = push(out, LayoutBox {
-                kind = "Text",
-                key = "",
-                rect = LayoutRect { x = x, y = y, w = w, h = h },
-                label = t,
-                value = "",
-                delta = "",
-                extra = "",
+                    kind = "Text",
+                    key = "",
+                    rect = LayoutRect { x = x, y = y, w = w, h = h },
+                    label = t,
+                    value = "",
+                    delta = "",
+                    extra = "",
             })
         }
         VEl(el) => {
             let pending = vdom.vnode_prop_or(el, "data-pending", "")
             if len(pending) > 0 {
                 out = push(out, LayoutBox {
-                    kind = "Pending",
-                    key = el.key,
-                    rect = LayoutRect { x = x, y = y, w = w, h = h },
-                    label = pending,
-                    value = "",
-                    delta = "",
-                    extra = "",
+                        kind = "Pending",
+                        key = el.key,
+                        rect = LayoutRect { x = x, y = y, w = w, h = h },
+                        label = pending,
+                        value = "",
+                        delta = "",
+                        extra = "",
                 })
                 return
             }
             let k = vdom.vnode_prop_or(el, "data-ui", el.tag)
             if k == "Card" {
                 out = push(out, LayoutBox {
-                    kind = "Card",
-                    key = el.key,
-                    rect = LayoutRect { x = x, y = y, w = w, h = h },
-                    label = el.key,
-                    value = "",
-                    delta = "",
-                    extra = "",
+                        kind = "Card",
+                        key = el.key,
+                        rect = LayoutRect { x = x, y = y, w = w, h = h },
+                        label = el.key,
+                        value = "",
+                        delta = "",
+                        extra = "",
                 })
                 let pad types.NonNegFloat = 16.0
                 let gap types.NonNegFloat = 12.0
@@ -143,33 +143,33 @@ pure fn layout_vnode_rec(
                 }
             } else if k == "Header" {
                 out = push(out, LayoutBox {
-                    kind = "Header",
-                    key = el.key,
-                    rect = LayoutRect { x = x, y = y, w = w, h = h },
-                    label = vdom.vnode_prop_or(el, "title", ""),
-                    value = vdom.vnode_prop_or(el, "subtitle", ""),
-                    delta = "",
-                    extra = "",
+                        kind = "Header",
+                        key = el.key,
+                        rect = LayoutRect { x = x, y = y, w = w, h = h },
+                        label = vdom.vnode_prop_or(el, "title", ""),
+                        value = vdom.vnode_prop_or(el, "subtitle", ""),
+                        delta = "",
+                        extra = "",
                 })
             } else if k == "Metric" {
                 out = push(out, LayoutBox {
-                    kind = "Metric",
-                    key = el.key,
-                    rect = LayoutRect { x = x, y = y, w = w, h = h },
-                    label = vdom.vnode_prop_or(el, "label", ""),
-                    value = vdom.vnode_prop_or(el, "value", ""),
-                    delta = vdom.vnode_prop_or(el, "delta", ""),
-                    extra = "",
+                        kind = "Metric",
+                        key = el.key,
+                        rect = LayoutRect { x = x, y = y, w = w, h = h },
+                        label = vdom.vnode_prop_or(el, "label", ""),
+                        value = vdom.vnode_prop_or(el, "value", ""),
+                        delta = vdom.vnode_prop_or(el, "delta", ""),
+                        extra = "",
                 })
             } else if k == "BarChart" {
                 out = push(out, LayoutBox {
-                    kind = "BarChart",
-                    key = el.key,
-                    rect = LayoutRect { x = x, y = y, w = w, h = h },
-                    label = vdom.vnode_prop_or(el, "labels", ""),
-                    value = vdom.vnode_prop_or(el, "values", ""),
-                    delta = "",
-                    extra = "",
+                        kind = "BarChart",
+                        key = el.key,
+                        rect = LayoutRect { x = x, y = y, w = w, h = h },
+                        label = vdom.vnode_prop_or(el, "labels", ""),
+                        value = vdom.vnode_prop_or(el, "values", ""),
+                        delta = "",
+                        extra = "",
                 })
             } else if k == "Button" {
                 var lbl = "Button"
@@ -181,13 +181,13 @@ pure fn layout_vnode_rec(
                 }
                 let bw = if w > 140.0 { 140.0 } else { w }
                 out = push(out, LayoutBox {
-                    kind = "Button",
-                    key = el.key,
-                    rect = LayoutRect { x = x, y = y, w = bw, h = h },
-                    label = lbl,
-                    value = vdom.vnode_prop_or(el, "data-action", ""),
-                    delta = "",
-                    extra = "",
+                        kind = "Button",
+                        key = el.key,
+                        rect = LayoutRect { x = x, y = y, w = bw, h = h },
+                        label = lbl,
+                        value = vdom.vnode_prop_or(el, "data-action", ""),
+                        delta = "",
+                        extra = "",
                 })
             } else {
                 // Default vertical column container

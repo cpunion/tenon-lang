@@ -608,10 +608,10 @@ pub pure fn pg_decode_frame(buf Bytes, start Int) Result[PgFrame, Text] {
         i += 1
     }
     Ok(PgFrame {
-        tag = tag
-        length = msg_len
-        payload = payload
-        consumed = 1 + msg_len
+            tag = tag
+            length = msg_len
+            payload = payload
+            consumed = 1 + msg_len
     })
 }
 

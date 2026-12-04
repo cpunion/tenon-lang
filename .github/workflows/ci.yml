@@ -194,6 +194,7 @@ jobs:
           sudo apt-get install -y z3 clang llvm libsqlite3-dev libssl-dev libcurl4-openssl-dev
       - name: Verify Taut stdlib suites (collections, r3, nn, ui, gpu, sync, net, db, web_app)
         run: |
+          ./target/release/taut fmt --check std packages
           ./target/release/taut test std/stdlib_r3_test.taut
           ./target/release/taut test std/db/db_test.taut
           ./target/release/taut test std/net/http_test.taut
@@ -480,6 +481,7 @@ jobs:
       - name: Verify Taut stdlib, container benchmarks, shape negative control & Stage-3 bootstrap
         run: |
           set -euo pipefail
+          ./target/release/taut fmt --check std packages
           ./target/release/taut test std/stdlib_r3_test.taut
           ./target/release/taut test std/db/db_test.taut
           ./target/release/taut test std/net/http_test.taut

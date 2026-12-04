@@ -101,10 +101,10 @@ impl WebApp {
         let dir = root_dir
         let pat = prefix ++ "/*file"
         self.get(pat, |ctx| {
-            match ctx.param("file") {
-                Some(rel) => serve_static_with(dir, rel, loader)
-                None => http.http_not_found("missing file path")
-            }
+                match ctx.param("file") {
+                    Some(rel) => serve_static_with(dir, rel, loader)
+                    None => http.http_not_found("missing file path")
+                }
         })
     }
 

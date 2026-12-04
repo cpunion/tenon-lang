@@ -63,9 +63,9 @@ pub comptime fn build_static_endpoint_dispatcher() Text {
         i += 1
     }
     "pub pure fn dispatch_api_endpoint(method_path Text) Option[ApiEnvelope] {\n" ++
-        body ++
-        "    None\n" ++
-        "}\n"
+    body ++
+    "    None\n" ++
+    "}\n"
 }
 
 build_openapi_31_catalog!()
@@ -121,8 +121,8 @@ pub pure fn build_select_by_keys(
     keys List[Text],
     values List[Text]
 ) SafeSqlQuery
-    requires len(columns) > 0 && len(keys) == len(values)
-    ensures len(result.params) == len(keys)
+requires len(columns) > 0 && len(keys) == len(values)
+ensures len(result.params) == len(keys)
 {
     var b = builder.TextBuilder.new()
     b.push("SELECT ")
