@@ -10113,4 +10113,178 @@ pub fn bad() Int { 0 }
             bad_rep.diagnostics
         );
     }
+
+    #[test]
+    fn pure_taut_evolve_and_verify_comptime_checks_validate_metadata_and_emit_inventory() {
+        // 1. Valid `@evolve.schema` emits structured `evolve.schema_inventory` artifact with 0 errors.
+        let valid_evolve = r#"
+import std.evolve
+
+@evolve.schema("billing.Invoice")
+pub record Invoice {
+    @evolve.field(1) id Int
+    @evolve.field(2) cents Int
+}
+"#;
+        let prog = parse(valid_evolve).expect("valid evolve parses");
+        let rep = check_program(&prog);
+        assert!(rep.ok, "valid evolve schema should pass, got: {:?}", rep.diagnostics);
+        assert!(
+            prog.comptime_artifacts
+                .iter()
+                .any(|(k, v)| k == "evolve.schema_inventory" && v.contains("Invoice")),
+            "expected evolve.schema_inventory artifact, got: {:?}",
+            prog.comptime_artifacts
+        );
+
+        // 2. Duplicate `@evolve.field(1)` slot and impure `@evolve.migration` caught at `taut check` time by pure-Taut std/evolve!
+        let bad_evolve = r#"
+import std.evolve
+
+@evolve.schema("billing.Invoice")
+pub record Invoice {
+    @evolve.field(1) id Int
+    @evolve.field(1) dup Int
+}
+
+@evolve.migration(entity = "Invoice", bogus_key = 1, down = missing_down)
+pub fn impure_up(x Int) Int { x }
+"#;
+        let bad_ev_prog = parse(bad_evolve).expect("bad evolve parses");
+        let bad_ev_rep = check_program(&bad_ev_prog);
+        assert!(!bad_ev_rep.ok);
+        let ev_msgs: Vec<&str> = bad_ev_rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E0901")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            ev_msgs.iter().any(|m| m.contains("duplicate `@evolve.field(1)`")),
+            "expected duplicate slot error, got: {:?}",
+            ev_msgs
+        );
+        assert!(
+            ev_msgs.iter().any(|m| m.contains("must be declared `pure fn`")),
+            "expected impure upgrade fn error, got: {:?}",
+            ev_msgs
+        );
+        assert!(
+            ev_msgs.iter().any(|m| m.contains("unknown `@evolve.migration` argument `bogus_key`")),
+            "expected unknown migration key error, got: {:?}",
+            ev_msgs
+        );
+        assert!(
+            ev_msgs.iter().any(|m| m.contains("unknown `down` function `missing_down`")),
+            "expected missing down fn error, got: {:?}",
+            ev_msgs
+        );
+
+        // 3. Invalid `@verify.model_check` metadata caught immediately at `taut check` time by pure-Taut std/verify!
+        let bad_mc = r#"
+import std.verify
+
+@verify.model_check(init = init_s, max_states = 0, fault_action = Drop, typo_opt = 1)
+pub pure fn spec_bad() Bool { true }
+"#;
+        let bad_mc_prog = parse(bad_mc).expect("bad mc parses");
+        let bad_mc_rep = check_program(&bad_mc_prog);
+        assert!(!bad_mc_rep.ok);
+        let mc_msgs: Vec<&str> = bad_mc_rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E0951")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            mc_msgs.iter().any(|m| m.contains("requires `events = <pure_fn>`")),
+            "expected missing events error, got: {:?}",
+            mc_msgs
+        );
+        assert!(
+            mc_msgs.iter().any(|m| m.contains("`max_states`")),
+            "expected max_states >= 1 error, got: {:?}",
+            mc_msgs
+        );
+        assert!(
+            mc_msgs.iter().any(|m| m.contains("`fault_action`")),
+            "expected fault_action requires baseline error, got: {:?}",
+            mc_msgs
+        );
+        assert!(
+            mc_msgs.iter().any(|m| m.contains("unknown `@verify.model_check` argument `typo_opt`")),
+            "expected unknown key error, got: {:?}",
+            mc_msgs
+        );
+    }
+
+    #[test]
+    fn multi_var_if_else_if_phi_preserves_loop_invariant_and_stays_sound_on_seq_writes() {
+        // Positive case: multi-variable `if / else if` + nested `if` inside verified while loop
+        // (same pattern as `examples/dogfood/quant_backtest.taut`).
+        let ok_src = r#"
+pub fn run_sim(initial Int where self >= 0, n Int where self >= 0 && self <= 64) Int {
+    var cash = initial
+    var pos = 0
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant cash >= 0
+        invariant pos >= 0
+        decreases n - i
+    {
+        let px = 100 + (i % 10)
+        if pos == 0 && cash >= px {
+            cash = cash - px
+            pos = 1
+        } else if pos == 1 {
+            if px > 0 {
+                cash = cash + px
+            }
+            pos = 0
+        }
+        i += 1
+    }
+    cash
+}
+"#;
+        let ok_prog = parse(ok_src).expect("parse ok multi-var loop");
+        let ok_rep = check_program(&ok_prog);
+        assert!(
+            ok_rep.ok,
+            "multi-var if/else-if nested-if loop invariant should verify cleanly, got: {:?}",
+            ok_rep.diagnostics
+        );
+
+        // Soundness negative control: `x = -1; y = x` inside `then` branch MUST NOT bind `y`
+        // to pre-branch `x` (>= 0); it must fail closed and catch `invariant y >= 0` violation!
+        let unsound_bait = r#"
+pub fn bad_seq(n Int where self >= 1 && self <= 10) Int {
+    var x = 5
+    var y = 5
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant x >= 0
+        invariant y >= 0
+        decreases n - i
+    {
+        if i == 0 {
+            x = -1
+            y = x
+            x = 1
+        }
+        i += 1
+    }
+    y
+}
+"#;
+        let bad_prog = parse(unsound_bait).expect("parse sequential write negative control");
+        let bad_rep = check_program(&bad_prog);
+        assert!(
+            !bad_rep.ok && bad_rep.diagnostics.iter().any(|d| d.code == "E0432"),
+            "sequential inter-var dependency `x = -1; y = x` must NOT unsoundly verify `y >= 0`, got: {:?}",
+            bad_rep.diagnostics
+        );
+    }
 }

@@ -1,5 +1,7 @@
 // Taut Standard Library — std/evolve/evolve.taut
-// Importable schema-evolution attributes (`import std.evolve` -> `@evolve.schema`, `@evolve.migration`, ...).
+// Importable schema-evolution attributes (`import std.evolve` -> `@evolve.schema`, `@evolve.migration`, ...)
+// plus pure-Taut `@comptime.check` metadata & slot-uniqueness validation (Z3 bidirectional lens
+// proofs remain in `crates/taut-verify/src/evolve.rs`).
 
 @builtin_attr("evolve.schema")
 pub attr schema(...args Any)
@@ -30,3 +32,188 @@ pub attr requires_cap(...args Any)
 
 @builtin_attr("evolve.supports_cap")
 pub attr supports_cap(...args Any)
+
+comptime fn _evolve_contains(xs List[Text], target Text) Bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+comptime fn _evolve_named_val(keys List[Text], vals List[Text], key Text) Text {
+    var i = 0
+    while i < len(keys) {
+        if keys[i] == key {
+            return vals[i]
+        }
+        i = i + 1
+    }
+    ""
+}
+
+comptime fn _evolve_valid_migration_key(k Text) Bool {
+    if k == "entity" || k == "from" || k == "to" || k == "down" || k == "reup" { return true }
+    if k == "retain" || k == "retain_down" || k == "retain_up" || k == "retain_reup" { return true }
+    if k == "allow_loss" || k == "allow_loss_down" || k == "allow_loss_up" || k == "allow_loss_reup" { return true }
+    false
+}
+
+comptime fn _evolve_strip_version(ty Text) Text {
+    var i = 0
+    while i < len(ty) {
+        if byte_at(ty, i) == 64 {
+            return str_slice(ty, 0, i)
+        }
+        i = i + 1
+    }
+    ty
+}
+
+@comptime.check
+pub comptime fn verify_evolve_metadata() {
+    let a_schema = attr_id(schema)
+    let a_field = attr_id(field)
+    let a_migration = attr_id(migration)
+
+    // 1. Validate `@evolve.schema` records & unique `@evolve.field(N)` wire slots.
+    let schemas = records_with_attr(a_schema)
+    var schema_entries List[Text] = []
+    for rec in schemas {
+        var seen_slots List[Text] = []
+        for fld in rec.fields {
+            for ae in fld.attr_entries {
+                if ae.name == a_field && len(ae.args) > 0 {
+                    let slot = ae.args[0]
+                    if _evolve_contains(seen_slots, slot) {
+                        compile_error_at(
+                            ae.span,
+                            "E0901",
+                            "duplicate `@evolve.field(" ++ slot ++ ")` wire slot in `@evolve.schema` record `" ++ rec.name ++ "`"
+                        )
+                    } else {
+                        seen_slots = push(seen_slots, slot)
+                    }
+                }
+            }
+        }
+        schema_entries = push(
+            schema_entries,
+            "{\"record\":" ++ json_escape(rec.name) ++ ",\"fields\":" ++ int_to_text(rec.field_count) ++ "}"
+        )
+    }
+
+    // 2. Validate `@evolve.migration(...)` declarations cleanly at compile time.
+    let migs = fns_with_attr(a_migration)
+    if len(migs) > 0 {
+        let fns = all_fns()
+        var fn_names List[Text] = []
+        var fn_pures List[Bool] = []
+        var fn_spans List[SpanInfo] = []
+        for f in fns {
+            fn_names = push(fn_names, f.name)
+            fn_pures = push(fn_pures, f.is_pure)
+            fn_spans = push(fn_spans, f.span)
+        }
+
+        var seen_entities List[Text] = []
+        for fi in migs {
+            if !fi.is_pure {
+                compile_error_at(
+                    fi.span,
+                    "E0901",
+                    "`@evolve.migration` upgrade function `" ++ fi.name ++ "` must be declared `pure fn`"
+                )
+            }
+            for ae in fi.attr_entries {
+                if ae.name != a_migration { continue }
+                for k in ae.named_keys {
+                    if !_evolve_valid_migration_key(k) {
+                        compile_error_at(
+                            ae.span,
+                            "E0901",
+                            "unknown `@evolve.migration` argument `" ++ k ++ "`"
+                        )
+                    }
+                }
+                var entity = _evolve_named_val(ae.named_keys, ae.named_vals, "entity")
+                if len(entity) == 0 && len(ae.positional_args) > 0 {
+                    entity = ae.positional_args[0]
+                }
+                if len(entity) == 0 && fi.param_count > 0 {
+                    entity = _evolve_strip_version(fi.param_types[0])
+                }
+                if len(entity) == 0 {
+                    compile_error_at(
+                        ae.span,
+                        "E0901",
+                        "`@evolve.migration` on `" ++ fi.name ++ "` requires an `entity = \"RecordName\"` target"
+                    )
+                } else if _evolve_contains(seen_entities, entity) {
+                    compile_error_at(
+                        ae.span,
+                        "E0901",
+                        "duplicate `@evolve.migration` registration for entity `" ++ entity ++ "`"
+                    )
+                } else {
+                    seen_entities = push(seen_entities, entity)
+                }
+
+                let down_fn = _evolve_named_val(ae.named_keys, ae.named_vals, "down")
+                if len(down_fn) > 0 {
+                    var found_idx = -1
+                    var idx = 0
+                    while idx < len(fn_names) {
+                        if fn_names[idx] == down_fn {
+                            found_idx = idx
+                            break
+                        }
+                        idx = idx + 1
+                    }
+                    if found_idx < 0 {
+                        compile_error_at(
+                            ae.span,
+                            "E0901",
+                            "`@evolve.migration` references unknown `down` function `" ++ down_fn ++ "`"
+                        )
+                    } else if !fn_pures[found_idx] {
+                        compile_error_at(
+                            fn_spans[found_idx],
+                            "E0901",
+                            "`@evolve.migration` downgrade function `" ++ down_fn ++ "` must be declared `pure fn`"
+                        )
+                    }
+                }
+
+                let reup_fn = _evolve_named_val(ae.named_keys, ae.named_vals, "reup")
+                if len(reup_fn) > 0 {
+                    var found_idx = -1
+                    var idx = 0
+                    while idx < len(fn_names) {
+                        if fn_names[idx] == reup_fn {
+                            found_idx = idx
+                            break
+                        }
+                        idx = idx + 1
+                    }
+                    if found_idx < 0 {
+                        compile_error_at(
+                            ae.span,
+                            "E0901",
+                            "`@evolve.migration` references unknown `reup` function `" ++ reup_fn ++ "`"
+                        )
+                    } else if !fn_pures[found_idx] {
+                        compile_error_at(
+                            fn_spans[found_idx],
+                            "E0901",
+                            "`@evolve.migration` reup function `" ++ reup_fn ++ "` must be declared `pure fn`"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if len(schema_entries) > 0 {
+        comptime_emit_artifact("evolve.schema_inventory", "[" ++ join(schema_entries, ",") ++ "]")
+    }
+}

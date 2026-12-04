@@ -39,7 +39,7 @@ pub pure fn safe_ratio(total Int, count Positive) Int {
 }
 EOF
 cat > /tmp/s4_good.taut << 'EOF'
-import s4_math
+pub import s4_math
 
 pub enum Mode {
     Fast
@@ -52,6 +52,7 @@ pub record Point {
     y Int
 }
 
+@verify.checkfree
 pub fn main() Int {
     let p = Point { x = 84, y = 42 }
     let m = Turbo
@@ -61,9 +62,10 @@ pub fn main() Int {
         Turbo => 3
         _ => 0
     }
-    let r = s4_math.safe_ratio(p.x + p.y, bonus)
+    let raw_sum = unsafe { p.x + p.y }
+    let r = s4_math.safe_ratio(raw_sum, bonus)
     assert r == 42
-    let _ = println("Stage-4 Native ARM64 Target (import+type+record+enum+match+assert): " ++ int_to_text(r))
+    let _ = println("Stage-4 Native ARM64 Target (pub import+@attr+unsafe+type+record+enum+match+assert): " ++ int_to_text(r))
     return 0
 }
 EOF
