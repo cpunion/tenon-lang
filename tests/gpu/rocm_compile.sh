@@ -15,8 +15,8 @@ for arch in gfx900 gfx942 gfx1100 gfx1200; do
   code="$work/$arch.hsaco"
   "$work/rocm-compile" "$arch" > "$code"
   count=$(readelf --wide --dyn-syms "$code" | awk '$NF ~ /\.kd$/ { count++ } END { print count + 0 }')
-  if [[ "$count" -ne 16 ]]; then
-    printf '%s: expected 16 kernel entries, found %s\n' "$arch" "$count" >&2
+  if [[ "$count" -ne 1 ]]; then
+    printf '%s: expected 1 kernel entry (tn_rocm_saxpy_probe), found %s\n' "$arch" "$count" >&2
     exit 1
   fi
   printf '%s: verified %s kernel entries\n' "$arch" "$count"
