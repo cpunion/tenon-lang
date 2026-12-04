@@ -1,12 +1,13 @@
-use crate::checker::{CheckReport, check_program};
+use crate::checker::{CheckReport, ItemCheckDelta, check_program};
 use crate::modelcheck::{ModelCheckSuiteReport, check_program_protocols};
 use crate::sync_solver::DistributedAppManifest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
-use taut_syntax::{Item, Program, parse};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use taut_syntax::{FnDecl, Item, Program, parse};
 
 /// Zero-allocation `std::fmt::Write` adapter streaming directly into a SHA-256 hasher.
 struct Sha256FmtWriter(Sha256);
@@ -481,7 +482,300 @@ impl IncrementalDb {
 pub const VERIFY_CACHE_VERSION: &str = "v16";
 /// Cache format/semantics version for `.taut-cache/mc_<ver>/<hash>.json`.
 pub const MODELCHECK_CACHE_VERSION: &str = "v1";
+/// Cache format/semantics version for `.taut-cache/fn_<ver>/<hash>.json` (per-function early-cutoff cache).
+pub const FN_VERIFY_CACHE_VERSION: &str = "v1";
 const MAX_SHARDED_CACHE_ENTRIES: usize = 512;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FN_SHARDED_CACHE_ENTRIES: usize = 2048;
+const MAX_FN_MEM_CACHE_ENTRIES: usize = 2048;
+
+static FN_CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
+static FN_CACHE_MISSES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(target_arch = "wasm32"))]
+static FN_DISK_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `(hits, misses)` for per-function early-cutoff verification cache.
+pub fn fn_cache_stats() -> (usize, usize) {
+    (
+        FN_CACHE_HITS.load(Ordering::Relaxed),
+        FN_CACHE_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+/// Resets per-function early-cutoff cache counters (for tests & benchmarks).
+pub fn reset_fn_cache_stats() {
+    FN_CACHE_HITS.store(0, Ordering::Relaxed);
+    FN_CACHE_MISSES.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn fn_mem_cache_disabled() -> bool {
+    std::env::var_os("TAUT_NO_CACHE").is_some()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fn_disk_cache_disabled() -> bool {
+    std::env::var_os("TAUT_NO_CACHE").is_some()
+        || std::env::var_os("TAUT_NO_DISK_CACHE").is_some()
+}
+
+fn fn_mem_cache() -> &'static Mutex<HashMap<String, ItemCheckDelta>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, ItemCheckDelta>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fn_cache_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("TAUT_CACHE_DIR") {
+        if !dir.trim().is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    std::path::PathBuf::from(".taut-cache")
+}
+
+/// Feeds a `Debug`-formatted AST string into `w` while stripping byte/line/col coordinates from
+/// `Span { start: N, end: N, line: N, col: N, file_id: F }` (preserving `file_id` for visibility!).
+/// This ensures editing a function body in one file (shifting lines/offsets below it) NEVER
+/// spuriously invalidates `fn_env_hash` for unchanged functions in other files or above the edit.
+fn write_span_agnostic_debug(w: &mut Sha256FmtWriter, s: &str) {
+    let bytes = s.as_bytes();
+    let needle = b"Span { start: ";
+    let mut i = 0;
+    let mut last_flush = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            if let Some((end_pos, fid_slice)) = parse_debug_span_tail(s, i + needle.len()) {
+                if i > last_flush {
+                    w.0.update(&bytes[last_flush..i]);
+                }
+                w.0.update(b"Span(f=");
+                w.0.update(fid_slice.as_bytes());
+                w.0.update(b")");
+                i = end_pos;
+                last_flush = end_pos;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last_flush < bytes.len() {
+        w.0.update(&bytes[last_flush..]);
+    }
+}
+
+fn parse_debug_span_tail(s: &str, start: usize) -> Option<(usize, &str)> {
+    let rest = &s[start..];
+    let n1 = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if n1 == 0 {
+        return None;
+    }
+    let rest = rest[n1..].strip_prefix(", end: ")?;
+    let n2 = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if n2 == 0 {
+        return None;
+    }
+    let rest = rest[n2..].strip_prefix(", line: ")?;
+    let n3 = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if n3 == 0 {
+        return None;
+    }
+    let rest = rest[n3..].strip_prefix(", col: ")?;
+    let n4 = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if n4 == 0 {
+        return None;
+    }
+    let rest = rest[n4..].strip_prefix(", file_id: ")?;
+    let n5 = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if n5 == 0 {
+        return None;
+    }
+    let fid = &rest[..n5];
+    let after = rest[n5..].strip_prefix(" }")?;
+    let consumed = s.len() - after.len();
+    Some((consumed, fid))
+}
+
+/// Computes a sound, span-agnostic environment hash for per-function/impl early-cutoff caching.
+/// Includes every type/record/enum/const/interface/extern/attr declaration, every function & method
+/// signature (including Phase-1 inferred `ensures`), every `pure` function/method body (since pure
+/// bodies can be unfolded by L0/L1), and package/test file tables.
+/// Per-file `file_visibility` (including byte-offset `qualified_spans`) is hashed per item in
+/// `compute_fn_item_key` so editing one file NEVER invalidates unchanged sibling files!
+pub(crate) fn compute_fn_env_hash(
+    prog: &Program,
+    all_fns: &BTreeMap<String, FnDecl>,
+) -> String {
+    let mut w = Sha256FmtWriter::new();
+    let _ = writeln!(w, "fn_env:{}", FN_VERIFY_CACHE_VERSION);
+    let _ = writeln!(w, "file_pkgs:{:?}", prog.file_packages);
+    let _ = writeln!(w, "test_files:{:?}", prog.test_file_ids);
+    write_span_agnostic_debug(&mut w, &format!("comptime_art:{:?}\n", prog.comptime_artifacts));
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => {
+                let sig = format!(
+                    "fn_sig:{} pub={} pure={} async={} ghost={} fid={} tp={:?} tpb={:?} params={:?} ret={:?} req={:?} ens={:?} attrs={:?}\n",
+                    f.name,
+                    f.is_pub,
+                    f.is_pure,
+                    f.is_async,
+                    f.is_ghost,
+                    f.span.file_id,
+                    f.type_params,
+                    f.type_param_bounds,
+                    f.params,
+                    f.ret_ty,
+                    f.requires,
+                    f.ensures,
+                    f.attrs
+                );
+                write_span_agnostic_debug(&mut w, &sig);
+                if let Some(af) = all_fns.get(&f.name) {
+                    if af.span == f.span && af.ensures.len() != f.ensures.len() {
+                        write_span_agnostic_debug(
+                            &mut w,
+                            &format!("fn_inferred_ens:{}:{:?}\n", f.name, af.ensures),
+                        );
+                    }
+                }
+                if f.is_pure {
+                    write_span_agnostic_debug(
+                        &mut w,
+                        &format!("pure_body:{}:{:?}\n", f.name, f.body),
+                    );
+                }
+            }
+            Item::Impl(imp) => {
+                let hdr = format!(
+                    "impl_hdr:iface={:?} target={:?} tp={:?} tpb={:?} assoc={:?} attrs={:?} fid={}\n",
+                    imp.interface,
+                    imp.target_ty,
+                    imp.type_params,
+                    imp.type_param_bounds,
+                    imp.assoc_bindings,
+                    imp.attrs,
+                    imp.span.file_id
+                );
+                write_span_agnostic_debug(&mut w, &hdr);
+                for m in &imp.methods {
+                    let msig = format!(
+                        "impl_m_sig:{} pub={} pure={} async={} ghost={} fid={} tp={:?} tpb={:?} params={:?} ret={:?} req={:?} ens={:?} attrs={:?}\n",
+                        m.name,
+                        m.is_pub,
+                        m.is_pure,
+                        m.is_async,
+                        m.is_ghost,
+                        m.span.file_id,
+                        m.type_params,
+                        m.type_param_bounds,
+                        m.params,
+                        m.ret_ty,
+                        m.requires,
+                        m.ensures,
+                        m.attrs
+                    );
+                    write_span_agnostic_debug(&mut w, &msig);
+                    if m.is_pure {
+                        write_span_agnostic_debug(
+                            &mut w,
+                            &format!("impl_pure_body:{}:{:?}\n", m.name, m.body),
+                        );
+                    }
+                }
+            }
+            other => {
+                write_span_agnostic_debug(&mut w, &format!("decl:{:?}\n", other));
+            }
+        }
+    }
+    w.finish_hex()
+}
+
+pub(crate) fn compute_fn_item_key(env_hash: &str, item: &Item, prog: &Program) -> String {
+    let mut w = Sha256FmtWriter::new();
+    let _ = writeln!(w, "item:{}:{}", FN_VERIFY_CACHE_VERSION, env_hash);
+    let item_fid = match item {
+        Item::Fn(f) => f.span.file_id,
+        Item::Impl(imp) => imp.span.file_id,
+        _ => 0,
+    };
+    if let Some(vis) = prog.file_visibility.get(item_fid as usize) {
+        let _ = writeln!(w, "vis:{:?}", vis);
+    }
+    let _ = writeln!(w, "{:?}", item);
+    w.finish_hex()
+}
+
+pub(crate) fn load_fn_delta_cached(key: &str) -> Option<ItemCheckDelta> {
+    if fn_mem_cache_disabled() {
+        return None;
+    }
+    if let Ok(guard) = fn_mem_cache().lock() {
+        if let Some(hit) = guard.get(key) {
+            FN_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(hit.clone());
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !fn_disk_cache_disabled() {
+        let dir = fn_cache_dir();
+        let entry_path = dir
+            .join(format!("fn_{}", FN_VERIFY_CACHE_VERSION))
+            .join(format!("{}.json", key));
+        if let Ok(txt) = std::fs::read_to_string(&entry_path) {
+            if let Ok(delta) = serde_json::from_str::<ItemCheckDelta>(&txt) {
+                if let Ok(mut guard) = fn_mem_cache().lock() {
+                    if guard.len() >= MAX_FN_MEM_CACHE_ENTRIES {
+                        guard.clear();
+                    }
+                    guard.insert(key.to_string(), delta.clone());
+                }
+                FN_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return Some(delta);
+            }
+        }
+    }
+    FN_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+pub(crate) fn store_fn_delta_cached(key: &str, delta: &ItemCheckDelta) {
+    if fn_mem_cache_disabled() || !delta.diagnostics.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = fn_mem_cache().lock() {
+        if guard.len() >= MAX_FN_MEM_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key.to_string(), delta.clone());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !fn_disk_cache_disabled() {
+        let cache_dir = fn_cache_dir();
+        let dir_name = format!("fn_{}", FN_VERIFY_CACHE_VERSION);
+        let shard_dir = cache_dir.join(&dir_name);
+        if std::fs::create_dir_all(&shard_dir).is_err() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(delta) {
+            let target = shard_dir.join(format!("{}.json", key));
+            let tmp = shard_dir.join(format!(
+                "{}.{}.{}.tmp",
+                key,
+                std::process::id(),
+                FN_DISK_WRITES.fetch_add(1, Ordering::Relaxed)
+            ));
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &target);
+                let n = FN_DISK_WRITES.load(Ordering::Relaxed);
+                if n <= 1 || n % 64 == 0 {
+                    prune_stale_cache_versions(&cache_dir, "fn_v", &dir_name);
+                    trim_shard_dir(&shard_dir, MAX_FN_SHARDED_CACHE_ENTRIES);
+                }
+            }
+        }
+    }
+}
 
 fn prune_stale_cache_versions(cache_dir: &std::path::Path, prefix: &str, keep_dir_name: &str) {
     let Ok(entries) = std::fs::read_dir(cache_dir) else { return };
@@ -910,5 +1204,172 @@ pub pure fn beta(n Int where self >= 1 && self <= 32) Int {
                 cert.smtlib2
             );
         }
+    }
+
+    #[test]
+    fn per_fn_early_cutoff_cache_skips_unchanged_fns_and_invalidates_on_sig_or_pure_edit() {
+        let base_src = r#"
+pub pure fn helper_scale(x Int where self >= 0 && self <= 100) Int
+    ensures result >= 0 && result <= 200
+{
+    x * 2
+}
+
+pub fn worker_b(n Int where self >= 1 && self <= 10) Int
+    ensures result >= 2
+{
+    var acc = 0
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant acc >= 0
+        decreases n - i
+    {
+        acc = acc + helper_scale(1)
+        i += 1
+    }
+    acc + 2
+}
+
+pub fn worker_a(n Int where self >= 1 && self <= 10) Int
+    ensures result >= 2
+{
+    helper_scale(n)
+}
+"#;
+        // 1. Editing `worker_a`'s non-pure body preserves `env_hash` (even when byte length changes!)
+        //    AND preserves unchanged sibling `worker_b`'s cache key!
+        let edited_body_src = base_src.replace("helper_scale(n)", "helper_scale(n) + 1");
+        // 2. Editing `worker_a`'s signature (`ensures`) invalidates `env_hash`!
+        let edited_sig_src = base_src.replace(
+            "ensures result >= 2\n{\n    helper_scale(n)",
+            "ensures result >= 1\n{\n    helper_scale(n)",
+        );
+        // 3. Editing `pure fn helper_scale`'s body invalidates `env_hash`!
+        let edited_pure_src = base_src.replace("x * 2", "x + x");
+
+        let p_base = parse(base_src).unwrap();
+        let p_body = parse(&edited_body_src).unwrap();
+        let p_sig = parse(&edited_sig_src).unwrap();
+        let p_pure = parse(&edited_pure_src).unwrap();
+
+        let empty_fns = BTreeMap::new();
+        let eh_base = compute_fn_env_hash(&p_base, &empty_fns);
+        let eh_body = compute_fn_env_hash(&p_body, &empty_fns);
+        let eh_sig = compute_fn_env_hash(&p_sig, &empty_fns);
+        let eh_pure = compute_fn_env_hash(&p_pure, &empty_fns);
+
+        assert_eq!(
+            eh_base, eh_body,
+            "editing a non-pure fn body must preserve fn_env_hash for early cutoff"
+        );
+        assert_ne!(
+            eh_base, eh_sig,
+            "editing a function signature/contract must invalidate fn_env_hash"
+        );
+        assert_ne!(
+            eh_base, eh_pure,
+            "editing a pure fn body must invalidate fn_env_hash"
+        );
+
+        fn find_fn<'a>(p: &'a Program, name: &str) -> &'a Item {
+            p.items
+                .iter()
+                .find(|it| matches!(it, Item::Fn(f) if f.name == name))
+                .unwrap()
+        }
+        let key_b_base = compute_fn_item_key(&eh_base, find_fn(&p_base, "worker_b"), &p_base);
+        let key_b_body = compute_fn_item_key(&eh_body, find_fn(&p_body, "worker_b"), &p_body);
+        let key_a_base = compute_fn_item_key(&eh_base, find_fn(&p_base, "worker_a"), &p_base);
+        let key_a_body = compute_fn_item_key(&eh_body, find_fn(&p_body, "worker_a"), &p_body);
+        assert_eq!(key_b_base, key_b_body, "unchanged sibling fn must reuse exact item key");
+        assert_ne!(key_a_base, key_a_body, "edited fn must compute a fresh item key");
+
+        // Run real check_program on both and verify correctness (plus warm lookup when cache enabled)
+        let r_base = check_program(&p_base);
+        let r_body = check_program(&p_body);
+        assert!(r_base.ok, "base failed: {:?}", r_base.diagnostics);
+        assert!(r_body.ok, "edited body failed: {:?}", r_body.diagnostics);
+        if !fn_mem_cache_disabled() {
+            assert!(
+                load_fn_delta_cached(&key_b_body).is_some(),
+                "unchanged `worker_b` delta should be present in per-fn cache after base check"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_verify_matches_serial_verify_deterministically() {
+        let src = r#"
+pub record Vec2 { x Float, y Float }
+
+pub pure fn clamp_idx(i Int where self >= 0 && self <= 50) Int {
+    if i > 10 { 10 } else { i }
+}
+
+pub pure fn vec_dot(a Vec2, b Vec2) Float {
+    a.x * b.x + a.y * b.y
+}
+
+pub pure fn vec_scale(a Vec2, s Float) Vec2 {
+    Vec2 { x = a.x * s, y = a.y * s }
+}
+
+pub fn f1(n Int where self >= 1 && self <= 20) Int ensures result >= 0 {
+    var s = 0
+    var i = 0
+    while i < n invariant 0 <= i && i <= n invariant s >= 0 decreases n - i {
+        s = s + clamp_idx(i)
+        i += 1
+    }
+    s
+}
+
+pub fn f2(n Int where self >= 1 && self <= 20) Int ensures result >= n {
+    var s = 0
+    var i = 0
+    while i < n invariant 0 <= i && i <= n invariant s >= i decreases n - i {
+        s = s + 1
+        i += 1
+    }
+    s
+}
+
+pub fn f3(a Int where self >= 0 && self <= 10, b Int where self >= 1 && self <= 10) Int
+    ensures result >= 0
+{
+    (a * 10) / b
+}
+
+pub fn f4(xs List[Int] where len(self) >= 2) Int {
+    xs[0] + xs[1]
+}
+
+pub fn f5(v Vec2) Float {
+    vec_dot(vec_scale(v, 2.0), v)
+}
+
+pub fn f6(x Int where self >= 5 && self <= 15) Int ensures result >= 0 {
+    x - 5
+}
+"#;
+        let prog = parse(src).unwrap();
+        let serial = crate::checker::check_program_with_options(&prog, true, true);
+        let parallel = crate::checker::check_program_with_options(&prog, false, true);
+        assert!(serial.ok, "serial check failed: {:?}", serial.diagnostics);
+        assert_eq!(serial.ok, parallel.ok);
+        assert_eq!(serial.diagnostics.len(), parallel.diagnostics.len());
+        assert_eq!(serial.proofs.len(), parallel.proofs.len());
+        assert_eq!(serial.proved_safe_indices, parallel.proved_safe_indices);
+        assert_eq!(serial.infallible_casts, parallel.infallible_casts);
+        assert_eq!(
+            format!("{:?}", serial.mir),
+            format!("{:?}", parallel.mir),
+            "parallel VerifiedMir must match serial deterministically"
+        );
+        // Verify deterministic proof ordering!
+        let s_obs: Vec<&str> = serial.proofs.iter().map(|p| p.obligation.as_str()).collect();
+        let p_obs: Vec<&str> = parallel.proofs.iter().map(|p| p.obligation.as_str()).collect();
+        assert_eq!(s_obs, p_obs, "parallel verification proof order must match serial deterministically");
     }
 }

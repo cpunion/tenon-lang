@@ -1,9 +1,34 @@
 use crate::ast::*;
 use crate::parser::parse_with_file_id;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const MAX_PARSED_AST_CACHE_ENTRIES: usize = 1024;
+
+fn parse_with_file_id_cached(src: &str, file_id: u32) -> Result<Program, crate::ParseError> {
+    static AST_CACHE: OnceLock<Mutex<HashMap<(u32, [u8; 32]), Program>>> = OnceLock::new();
+    let mut hasher = Sha256::new();
+    hasher.update(src.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let key = (file_id, digest);
+    let cache = AST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let parsed = parse_with_file_id(src, file_id)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_PARSED_AST_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, parsed.clone());
+    }
+    Ok(parsed)
+}
 
 /// Compilation mode controlling test file (`*_test.taut`) & `test fn` inclusion (Loom-aligned).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -869,7 +894,7 @@ impl ProjectLoader {
             } else {
                 raw_src
             };
-            let prog = parse_with_file_id(&src, file_id)
+            let prog = parse_with_file_id_cached(&src, file_id)
                 .map_err(|e| format!("{}: {}", canon.display(), e))?;
 
             let mut imports = Vec::new();
