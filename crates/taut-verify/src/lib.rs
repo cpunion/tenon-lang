@@ -10074,6 +10074,38 @@ pub fn bad() Int { 0 }
         )
         .expect("bad_attr test must parse");
         let bad_rep = check_program(&bad_prog);
+        // Multi-file directory sibling order-independence: `pkg/a_user.taut` (alphabetically
+        // first) imports `ext.helper`, which imports sibling `pkg/z_facade.taut` (`pub import`).
+        // Phase 1b must populate `z_facade.taut`'s re-exports BEFORE `a_user.taut` loads `ext.helper`!
+        let _ = std::fs::create_dir_all(tmp.join("dirpkg"));
+        let _ = std::fs::create_dir_all(tmp.join("extpkg"));
+        std::fs::write(
+            tmp.join("dirpkg/z_facade.taut"),
+            "pub import reexp.internal.core as core\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("extpkg/helper.taut"),
+            "import reexp.dirpkg.z_facade as zf\n\n@zf.tagged(\"ext\")\npub pure fn ext_val() Int { 7 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("dirpkg/a_user.taut"),
+            "import reexp.extpkg.helper\n\npub fn run_dir() Int { helper.ext_val() }\n",
+        )
+        .unwrap();
+        let dir_prog = taut_syntax::load_package(
+            &tmp.join("dirpkg/a_user.taut"),
+            taut_syntax::LoadMode::Production,
+        )
+        .expect("multi-file directory pub import order-independence must load");
+        let dir_rep = check_program(&dir_prog);
+        assert!(
+            dir_rep.ok,
+            "sibling pub import must be visible regardless of filename order, got: {:?}",
+            dir_rep.diagnostics
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(
             !bad_rep.ok && bad_rep.diagnostics.iter().any(|d| d.code == "E0216"),
