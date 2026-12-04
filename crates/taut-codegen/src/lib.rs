@@ -567,7 +567,9 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { taut_name: "__cell_get", c_symbol: "taut_cell_get", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Any" },
     CoreSyscallSpec { taut_name: "__cell_set", c_symbol: "taut_cell_set", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { taut_name: "chan_new", c_symbol: "taut_chan_new", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Channel" },
+    CoreSyscallSpec { taut_name: "chan_bounded", c_symbol: "taut_chan_bounded", arity: 2, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Channel" },
     CoreSyscallSpec { taut_name: "chan_send", c_symbol: "taut_chan_send", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { taut_name: "chan_try_send", c_symbol: "taut_chan_try_send", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { taut_name: "chan_recv", c_symbol: "taut_chan_recv", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Option" },
     CoreSyscallSpec { taut_name: "chan_try_recv", c_symbol: "taut_chan_try_recv", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Option" },
     CoreSyscallSpec { taut_name: "chan_close", c_symbol: "taut_chan_close", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
@@ -1289,7 +1291,9 @@ impl JitProgram {
         jit_builder.symbol("taut_weak_upgrade", perceus::taut_weak_upgrade as *const u8);
         jit_builder.symbol("taut_weak_is_alive", perceus::taut_weak_is_alive as *const u8);
         jit_builder.symbol("taut_chan_new", systems::taut_chan_new as *const u8);
+        jit_builder.symbol("taut_chan_bounded", systems::taut_chan_bounded as *const u8);
         jit_builder.symbol("taut_chan_send", systems::taut_chan_send as *const u8);
+        jit_builder.symbol("taut_chan_try_send", systems::taut_chan_try_send as *const u8);
         jit_builder.symbol("taut_chan_recv", systems::taut_chan_recv as *const u8);
         jit_builder.symbol("taut_chan_try_recv", systems::taut_chan_try_recv as *const u8);
         jit_builder.symbol("taut_chan_close", systems::taut_chan_close as *const u8);
@@ -1461,7 +1465,13 @@ impl JitProgram {
                         }
                         let is_rc = c_layout.is_none()
                             && is_rc_type_expr(&f.ty, &alias_bases, &record_names, &enum_names);
-                        if is_rc && idx < 64 {
+                        if is_rc {
+                            if idx >= 64 {
+                                return Err(format!(
+                                    "E0705: record `{}` RC field `{}` at slot {} exceeds 64-slot inline RC mask limit",
+                                    r.name, f.name, idx
+                                ));
+                            }
                             rc_mask |= 1u64 << idx;
                         }
                         fields.push(FieldLayout {
@@ -2137,6 +2147,12 @@ impl JitProgram {
                 let alloc_callee = module.declare_func_in_func(rt.async_frame_alloc, builder.func);
                 let call = builder.ins().call(alloc_callee, &[slots_v, poll_ptr]);
                 let frame = builder.inst_results(call)[0];
+                if let Some((vname, slot)) = &cfg.rc_slot_overflow {
+                    return Err(format!(
+                        "E0705: async fn `{}` RC frame local `{}` at slot {} exceeds 64-slot inline RC mask limit",
+                        f.name, vname, slot
+                    ));
+                }
                 if cfg.rc_mask != 0 {
                     let mask_v = builder.ins().iconst(types::I64, cfg.rc_mask as i64);
                     let mask_callee = module.declare_func_in_func(rt.rc_set_rc_mask, builder.func);
@@ -6058,7 +6074,13 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 for (idx, e) in elems.iter().enumerate() {
                     let ety = exp_elems.as_ref().and_then(|es| es.get(idx));
                     let is_rc = ety.is_some_and(|t| self.type_is_rc(t)) || self.expr_produces_rc(e);
-                    if is_rc && idx < 64 {
+                    if is_rc {
+                        if idx >= 64 {
+                            return Err(format!(
+                                "E0705: tuple RC element at slot {} exceeds 64-slot inline RC mask limit",
+                                idx
+                            ));
+                        }
                         rc_mask |= 1u64 << idx;
                     }
                 }
@@ -7514,7 +7536,13 @@ impl<'a, 'b> FnLower<'a, 'b> {
         for (idx, a) in args.iter().enumerate() {
             let pty = payload_tys.get(idx);
             let is_rc = pty.is_some_and(|t| self.type_is_rc(t)) || self.expr_produces_rc(&a.value);
-            if is_rc && idx < 64 {
+            if is_rc {
+                if idx >= 64 {
+                    return Err(format!(
+                        "E0705: enum variant RC payload at slot {} exceeds 64-slot inline RC mask limit",
+                        idx
+                    ));
+                }
                 rc_mask |= 1u64 << idx;
             }
         }

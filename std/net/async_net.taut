@@ -230,34 +230,149 @@ impl AsyncExecutor {
         }
     }
 
-    /// Runs `N` concurrent `Future[Int]` tasks to completion on a single OS Reactor,
-    /// multiplexing socket readiness and non-blocking timers in one unified event loop.
+    /// Runs `N` concurrent `Future[Int]` tasks to completion on a single OS Reactor with
+    /// O(1) persistent fd registration (zero per-tick re-registration churn) and an event-driven
+    /// ready queue that wakes only tasks whose fd became ready, timer expired, or yielded.
     pub fn run_all(self, tasks List[Future[Int]]) List[Int] {
         let n = len(tasks)
         var done = list_filled(n, 0)
         var results = list_filled(n, 0)
+        var ready = list_filled(n, 1)
+        var reg_fd = list_filled(n, -1)
+        var reg_ev = list_filled(n, 0)
+        var timer_dl = list_filled(n, 0)
         var remaining = n
         while remaining > 0 {
-            var hints List[Int] = []
             var i = 0
             while i < n {
-                if done[i] == 0 {
+                if done[i] == 0 && ready[i] != 0 {
+                    ready[i] = 0
+                    timer_dl[i] = 0
                     let f = tasks[i]
                     if future_poll(f) {
                         results[i] = future_result(f)
                         done[i] = 1
                         remaining -= 1
+                        if reg_fd[i] >= 0 {
+                            self.reactor.unregister(reg_fd[i])
+                            reg_fd[i] = -1
+                            reg_ev[i] = 0
+                        }
                     } else {
-                        hints = push(hints, future_wait_hint(f))
+                        let h = future_wait_hint(f)
+                        let kind = wait_hint_kind(h)
+                        let payload = wait_hint_payload(h)
+                        if kind == WAIT_KIND_YIELD {
+                            if reg_fd[i] >= 0 {
+                                self.reactor.unregister(reg_fd[i])
+                                reg_fd[i] = -1
+                                reg_ev[i] = 0
+                            }
+                            ready[i] = 1
+                        } else if kind == WAIT_KIND_READ || kind == WAIT_KIND_WRITE {
+                            let want_ev = if kind == WAIT_KIND_READ { rct.EVENT_READ } else { rct.EVENT_WRITE }
+                            if reg_fd[i] != payload || reg_ev[i] != want_ev {
+                                if reg_fd[i] >= 0 {
+                                    self.reactor.unregister(reg_fd[i])
+                                }
+                                self.reactor.register(payload, want_ev, i)
+                                reg_fd[i] = payload
+                                reg_ev[i] = want_ev
+                            }
+                        } else if kind == WAIT_KIND_TIMER {
+                            if reg_fd[i] >= 0 {
+                                self.reactor.unregister(reg_fd[i])
+                                reg_fd[i] = -1
+                                reg_ev[i] = 0
+                            }
+                            timer_dl[i] = payload
+                            if payload <= time_now_ms() {
+                                ready[i] = 1
+                            }
+                        } else {
+                            ready[i] = 1
+                        }
                     }
                 }
                 i += 1
             }
-            if remaining > 0 && len(hints) > 0 {
-                park_on_hints(self.reactor, hints)
+
+            if remaining > 0 {
+                var any_ready = false
+                var has_reg_fd = false
+                var has_timer = false
+                var min_wait = 50
+                let now = time_now_ms()
+                var k = 0
+                while k < n {
+                    if done[k] == 0 {
+                        if ready[k] != 0 {
+                            any_ready = true
+                        }
+                        if reg_fd[k] >= 0 {
+                            has_reg_fd = true
+                        }
+                        if timer_dl[k] > 0 {
+                            has_timer = true
+                            let rem = timer_dl[k] - now
+                            if rem <= 0 {
+                                ready[k] = 1
+                                any_ready = true
+                            } else if rem < min_wait {
+                                min_wait = rem
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                if !any_ready {
+                    let max_evs = if has_reg_fd { 64 } else { 1 }
+                    let wait_ms = if has_reg_fd || has_timer { min_wait } else { 1 }
+                    let evs = self.reactor.wait(wait_ms, max_evs)
+                    var woke = 0
+                    var ei = 0
+                    while ei < len(evs) {
+                        let tid = rct.event_token(evs[ei])
+                        if tid >= 0 && tid < n && done[tid] == 0 {
+                            ready[tid] = 1
+                            woke += 1
+                        }
+                        ei += 1
+                    }
+                    let now_after = time_now_ms()
+                    var ti = 0
+                    while ti < n {
+                        if done[ti] == 0 && timer_dl[ti] > 0 && timer_dl[ti] <= now_after {
+                            ready[ti] = 1
+                            woke += 1
+                        }
+                        ti += 1
+                    }
+                    // Liveness fallback on reactor timeout: wake pending fd tasks so deadline checks fire
+                    if woke == 0 {
+                        var fi = 0
+                        while fi < n {
+                            if done[fi] == 0 && reg_fd[fi] >= 0 {
+                                ready[fi] = 1
+                            }
+                            fi += 1
+                        }
+                    }
+                }
             }
         }
+        var ci = 0
+        while ci < n {
+            if reg_fd[ci] >= 0 {
+                self.reactor.unregister(reg_fd[ci])
+            }
+            ci += 1
+        }
         results
+    }
+
+    pub fn close(self) {
+        self.reactor.close()
     }
 
     /// Runs two heterogeneous futures concurrently on the shared Reactor until both finish.
@@ -320,4 +435,19 @@ impl AsyncExecutor {
             Err(_) => None
         }
     }
+}
+
+/// Bridges an async coroutine onto an OS worker thread backed by its own `AsyncExecutor`.
+/// Returns a joinable thread handle (`thread_join(h)` returns the future's `Int` result).
+pub fn spawn_async_int(f fn() Future[Int]) Int {
+    thread_spawn(|| {
+            match AsyncExecutor.new() {
+                Ok(ex) => {
+                    let res = ex.run_all([f()])
+                    ex.close()
+                    if len(res) > 0 { res[0] } else { -1 }
+                }
+                Err(_) => block_on(f())
+            }
+    })
 }

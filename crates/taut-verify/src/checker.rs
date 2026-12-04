@@ -2009,8 +2009,24 @@ impl CheckerCtx {
                     for (k, v) in &r.type_param_bounds {
                         self.cur_type_param_bounds.insert(k.clone(), v.clone());
                     }
-                    for f in &r.fields {
+                    for (idx, f) in r.fields.iter().enumerate() {
                         self.check_type_bounds(&f.ty, f.span);
+                        if idx >= 64
+                            && !taut_syntax::has_repr_c(&r.attrs)
+                            && !taut_syntax::has_gpu_struct(&r.attrs)
+                            && self.type_is_rc_for_mask(&f.ty)
+                        {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0705".into(),
+                                message: format!(
+                                    "record `{}` has reference-counted field `{}` at slot {} (exceeds 64-slot inline RC bitmask limit)",
+                                    r.name, f.name, idx
+                                ),
+                                span: f.span,
+                                notes: vec!["group fields into nested sub-records so every RC field sits at slot index < 64 for leak-free Perceus reclamation".into()],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
                     }
                     self.cur_type_params = prev_tp;
                     self.cur_type_param_bounds = prev_bounds;
@@ -2030,8 +2046,20 @@ impl CheckerCtx {
                         self.cur_type_param_bounds.insert(k.clone(), v.clone());
                     }
                     for v in &e.variants {
-                        for f in &v.fields {
+                        for (idx, f) in v.fields.iter().enumerate() {
                             self.check_type_bounds(&f.ty, f.span);
+                            if idx >= 64 && self.type_is_rc_for_mask(&f.ty) {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0705".into(),
+                                    message: format!(
+                                        "enum variant `{}.{}` has reference-counted payload field `{}` at slot {} (exceeds 64-slot inline RC bitmask limit)",
+                                        e.name, v.name, f.name, idx
+                                    ),
+                                    span: f.span,
+                                    notes: vec!["wrap payload fields into nested records so every RC slot index is < 64 for leak-free Perceus reclamation".into()],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
                         }
                     }
                     self.cur_type_params = prev_tp;
@@ -2221,6 +2249,162 @@ impl CheckerCtx {
                     Item::Fn(f) => self.check_fn(f),
                     Item::Impl(imp) => self.check_impl(imp),
                     _ => {}
+                }
+            }
+        }
+    }
+
+    fn type_is_rc_for_mask(&self, ty: &TypeExpr) -> bool {
+        let base = self.resolve_base_type(ty);
+        match base {
+            TypeExpr::Dyn { .. }
+            | TypeExpr::Tuple(_, _)
+            | TypeExpr::Fn { .. }
+            | TypeExpr::Array { .. } => true,
+            TypeExpr::Named { name, .. } => {
+                self.records.contains_key(&name)
+                    || self.enums.contains_key(&name)
+                    || taut_syntax::SimdKind::from_name(&name).is_some()
+                    || matches!(
+                        name.as_str(),
+                        "Text"
+                            | "List"
+                            | "Option"
+                            | "Result"
+                            | "Range"
+                            | "Bytes"
+                            | "BytesSlice"
+                            | "AtomicInt"
+                            | "Mutex"
+                            | "Cell"
+                            | "Channel"
+                            | "Weak"
+                            | "Map"
+                            | "Set"
+                            | "Future"
+                            | "GpuBuffer"
+                            | "Any"
+                    )
+            }
+        }
+    }
+
+    fn find_non_send_in_type(&self, ty: &TypeExpr, depth: usize) -> Option<(&'static str, String)> {
+        if depth > 8 {
+            return None;
+        }
+        let base = self.resolve_base_type(ty);
+        match base {
+            TypeExpr::Named { name, args, .. } => {
+                if name == "Cell" {
+                    return Some(("Cell", ty.display_name()));
+                }
+                if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr") {
+                    return Some(("RawPtr", ty.display_name()));
+                }
+                for a in &args {
+                    if let Some(found) = self.find_non_send_in_type(a, depth + 1) {
+                        return Some(found);
+                    }
+                }
+                if let Some(rec) = self.records.get(&name) {
+                    for f in &rec.fields {
+                        if let Some(found) = self.find_non_send_in_type(&f.ty, depth + 1) {
+                            return Some(found);
+                        }
+                    }
+                }
+                if let Some(en) = self.enums.get(&name) {
+                    for v in &en.variants {
+                        for f in &v.fields {
+                            if let Some(found) = self.find_non_send_in_type(&f.ty, depth + 1) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            TypeExpr::Tuple(elems, _) => {
+                for e in &elems {
+                    if let Some(found) = self.find_non_send_in_type(e, depth + 1) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            TypeExpr::Array { elem, .. } => self.find_non_send_in_type(&elem, depth + 1),
+            _ => None,
+        }
+    }
+
+    fn check_spawn_closure_send(
+        &mut self,
+        arg_expr: &Expr,
+        spawn_api: &str,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) {
+        let ExprKind::Lambda { params: lps, body: lbody, .. } = &arg_expr.kind else {
+            return;
+        };
+        let mut bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
+        let mut captured = BTreeSet::new();
+        collect_captured_idents_expr(lbody, &mut bound, &mut captured);
+
+        let mut mut_bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
+        let mut mutated_outer = BTreeSet::new();
+        collect_mutated_captured_idents_expr(lbody, &mut mut_bound, &mut mutated_outer);
+
+        for cap in &mutated_outer {
+            if var_types.contains_key(cap) {
+                self.diagnostics.push(Diagnostic {
+                    code: "E0611".into(),
+                    message: format!(
+                        "cannot mutate outer variable `{}` across concurrent boundary `{}` (implicitly boxed into non-Send `Cell`)",
+                        cap, spawn_api
+                    ),
+                    span: arg_expr.span,
+                    notes: vec![
+                        "`Cell[T]` uses non-atomic interior mutability and is `!Send`; use `AtomicInt`, `Mutex[T]`, or `Channel[T]` for cross-thread shared state".into(),
+                    ],
+                    counterexample: BTreeMap::new(),
+                });
+            }
+        }
+
+        for cap in captured {
+            if mutated_outer.contains(&cap) {
+                continue;
+            }
+            if let Some(cty) = var_types.get(&cap) {
+                if let Some((kind, desc)) = self.find_non_send_in_type(cty, 0) {
+                    if kind == "Cell" {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0611".into(),
+                            message: format!(
+                                "cannot capture non-Send `{}` (`{}`) across concurrent boundary `{}`",
+                                cap, desc, spawn_api
+                            ),
+                            span: arg_expr.span,
+                            notes: vec![
+                                "`Cell[T]` has non-atomic interior mutability and is `!Send`; replace with `AtomicInt`, `Mutex[T]`, or `Channel[T]`".into(),
+                            ],
+                            counterexample: BTreeMap::new(),
+                        });
+                    } else if kind == "RawPtr" && !self.in_unsafe {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0810".into(),
+                            message: format!(
+                                "cannot capture non-Send raw pointer `{}` (`{}`) across OS thread boundary outside `unsafe`",
+                                cap, desc
+                            ),
+                            span: arg_expr.span,
+                            notes: vec![
+                                "MVS value types (`Int`/`Float`/`Text`/`Bytes`/`Record`/`List`/`Map`) and `AtomicInt`/`Mutex`/`Channel` are `Send`; raw pointers require `unsafe`".into(),
+                            ],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
                 }
             }
         }
@@ -4458,7 +4642,7 @@ impl CheckerCtx {
                                 vec![type_args.first().cloned().unwrap_or_else(|| named_ty("CVoid"))],
                             );
                         }
-                        if fname == "chan_new" {
+                        if fname == "chan_new" || fname == "chan_bounded" {
                             return generic_ty(
                                 "Channel",
                                 vec![type_args.first().cloned().unwrap_or_else(|| named_ty("Any"))],
@@ -11629,36 +11813,18 @@ impl CheckerCtx {
                                     counterexample: BTreeMap::new(),
                                 });
                             }
-                            // MVS Send thread-safety boundary check on `thread_start(|| { ... })`
-                            if fname == "thread_start" && !self.in_unsafe {
+                            // MVS Send thread-safety boundary check on `thread_start` / `sched.spawn` / `spawn_async_int`
+                            let base_fn = strip_pkg_prefix(fname);
+                            let is_concurrent_spawn_fn = matches!(
+                                base_fn,
+                                "thread_start" | "spawn_async_int"
+                            ) || (base_fn == "spawn"
+                                && fdecl.params.first().is_some_and(|p| {
+                                    matches!(self.resolve_base_type(&p.ty), TypeExpr::Fn { .. })
+                                }));
+                            if is_concurrent_spawn_fn {
                                 if let Some(arg0) = args.first() {
-                                    if let ExprKind::Lambda { params: lps, body: lbody, .. } = &arg0.value.kind {
-                                        let mut bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
-                                        let mut captured = BTreeSet::new();
-                                        collect_captured_idents_expr(lbody, &mut bound, &mut captured);
-                                        for cap in captured {
-                                            if let Some(cty) = var_types.get(&cap) {
-                                                let base = self.resolve_base_type(cty);
-                                                if matches!(
-                                                    &base,
-                                                    TypeExpr::Named { name, .. }
-                                                        if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr")
-                                                ) {
-                                                    self.diagnostics.push(Diagnostic {
-                                                        code: "E0810".into(),
-                                                        message: format!(
-                                                            "cannot capture non-Send raw pointer `{}` (`{}`) across OS thread boundary outside `unsafe`",
-                                                            cap,
-                                                            cty.display_name()
-                                                        ),
-                                                        span: arg0.value.span,
-                                                        notes: vec!["use `AtomicInt`, `Mutex[T]`, `Channel[T]`, or value types for thread-safe sharing".into()],
-                                                        counterexample: BTreeMap::new(),
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
+                                    self.check_spawn_closure_send(&arg0.value, base_fn, var_types);
                                 }
                             }
                             self.check_direct_fn_call(
@@ -11732,35 +11898,9 @@ impl CheckerCtx {
                 } else if let Some(vi) = self.enum_variants.get(fname).cloned() {
                     self.check_variant_ctor_args(fname, &vi, args, var_types, expr.span);
                 } else if let Some(b) = lookup_builtin(fname) {
-                    if fname == "thread_spawn" && !self.in_unsafe {
+                    if fname == "thread_spawn" || fname == "task_spawn" {
                         if let Some(arg0) = args.first() {
-                            if let ExprKind::Lambda { params: lps, body: lbody, .. } = &arg0.value.kind {
-                                let mut bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
-                                let mut captured = BTreeSet::new();
-                                collect_captured_idents_expr(lbody, &mut bound, &mut captured);
-                                for cap in captured {
-                                    if let Some(cty) = var_types.get(&cap) {
-                                        let base = self.resolve_base_type(cty);
-                                        if matches!(
-                                            &base,
-                                            TypeExpr::Named { name, .. }
-                                                if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr")
-                                        ) {
-                                            self.diagnostics.push(Diagnostic {
-                                                code: "E0810".into(),
-                                                message: format!(
-                                                    "cannot capture non-Send raw pointer `{}` (`{}`) across OS thread boundary outside `unsafe`",
-                                                    cap,
-                                                    cty.display_name()
-                                                ),
-                                                span: arg0.value.span,
-                                                notes: vec!["MVS value types (`Int`/`Float`/`Text`/`Bytes`/`Record`/`List`/`Map`) and `AtomicInt`/`Mutex`/`Channel` are `Send`; raw pointers require `unsafe`".into()],
-                                                counterexample: BTreeMap::new(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
+                            self.check_spawn_closure_send(&arg0.value, fname, var_types);
                         }
                     }
                     if is_unsafe_builtin(fname) && !self.in_unsafe {
@@ -12921,6 +13061,16 @@ impl CheckerCtx {
         active_mutate: &Option<String>,
         span: Span,
     ) {
+        if label == "TaskScope.spawn"
+            || (label.ends_with(".spawn")
+                && mdecl.params.get(1).is_some_and(|p| {
+                    matches!(self.resolve_base_type(&p.ty), TypeExpr::Fn { .. })
+                }))
+        {
+            if let Some(arg0) = args.first() {
+                self.check_spawn_closure_send(&arg0.value, label, var_types);
+            }
+        }
         if cur_fn.is_pure && !mdecl.is_pure {
             self.diagnostics.push(Diagnostic {
                 code: "E0610".into(),
@@ -18220,6 +18370,161 @@ fn is_untyped_float_expr(expr: &Expr) -> bool {
         } => is_untyped_float_expr(inner),
         _ => false,
     }
+}
+
+fn strip_pkg_prefix(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("__p") {
+        if let Some(idx) = rest.find("__") {
+            if idx > 0 && rest[..idx].bytes().all(|b| b.is_ascii_digit()) {
+                return &rest[idx + 2..];
+            }
+        }
+    }
+    name
+}
+
+fn root_assign_ident(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(s) => Some(s.clone()),
+        ExprKind::Field { target, .. }
+        | ExprKind::Index { target, .. }
+        | ExprKind::TupleIndex { target, .. } => root_assign_ident(target),
+        _ => None,
+    }
+}
+
+fn collect_mutated_captured_idents_expr(
+    expr: &Expr,
+    bound: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Binary { left, right, .. } => {
+            collect_mutated_captured_idents_expr(left, bound, out);
+            collect_mutated_captured_idents_expr(right, bound, out);
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e) => collect_mutated_captured_idents_expr(e, bound, out),
+        ExprKind::Call { callee, args } => {
+            collect_mutated_captured_idents_expr(callee, bound, out);
+            for a in args {
+                collect_mutated_captured_idents_expr(&a.value, bound, out);
+            }
+        }
+        ExprKind::Index { target, index } => {
+            collect_mutated_captured_idents_expr(target, bound, out);
+            collect_mutated_captured_idents_expr(index, bound, out);
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            for e in es {
+                collect_mutated_captured_idents_expr(e, bound, out);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_mutated_captured_idents_expr(v, bound, out);
+            }
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            collect_mutated_captured_idents_expr(cond, bound, out);
+            collect_mutated_captured_idents_block(then_block, bound, out);
+            if let Some(eb) = else_branch {
+                collect_mutated_captured_idents_expr(eb, bound, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+            collect_mutated_captured_idents_block(b, bound, out);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_mutated_captured_idents_expr(scrutinee, bound, out);
+            for arm in arms {
+                let mut arm_bound = bound.clone();
+                for p in &arm.patterns {
+                    collect_pattern_bindings(p, &mut arm_bound);
+                }
+                if let Some(g) = &arm.guard {
+                    collect_mutated_captured_idents_expr(g, &mut arm_bound, out);
+                }
+                collect_mutated_captured_idents_expr(&arm.body, &mut arm_bound, out);
+            }
+        }
+        ExprKind::Lambda { params, body, .. } => {
+            let mut inner_bound = bound.clone();
+            for p in params {
+                inner_bound.insert(p.name.clone());
+            }
+            collect_mutated_captured_idents_expr(body, &mut inner_bound, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_mutated_captured_idents_block(
+    blk: &Block,
+    bound: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let saved = bound.clone();
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                collect_mutated_captured_idents_expr(value, bound, out);
+                bound.insert(name.clone());
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                collect_mutated_captured_idents_expr(value, bound, out);
+                for n in names {
+                    bound.insert(n.clone());
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                if let Some(root) = root_assign_ident(target) {
+                    if !bound.contains(&root) {
+                        out.insert(root);
+                    }
+                }
+                collect_mutated_captured_idents_expr(target, bound, out);
+                collect_mutated_captured_idents_expr(value, bound, out);
+            }
+            Stmt::Expr { expr, .. }
+            | Stmt::Assert { cond: expr, .. }
+            | Stmt::Return { value: Some(expr), .. } => {
+                collect_mutated_captured_idents_expr(expr, bound, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_mutated_captured_idents_expr(cond, bound, out);
+                collect_mutated_captured_idents_block(body, bound, out);
+            }
+            Stmt::For { binding, iter, body, .. } => {
+                collect_mutated_captured_idents_expr(iter, bound, out);
+                let mut fb = bound.clone();
+                match binding {
+                    ForBinding::Ident(v) => {
+                        fb.insert(v.clone());
+                    }
+                    ForBinding::Tuple(vs) => {
+                        for v in vs {
+                            fb.insert(v.clone());
+                        }
+                    }
+                }
+                collect_mutated_captured_idents_block(body, &mut fb, out);
+            }
+            Stmt::Defer { body, .. } | Stmt::Mutate { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_mutated_captured_idents_block(body, bound, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_mutated_captured_idents_expr(t, bound, out);
+    }
+    *bound = saved;
 }
 
 fn collect_captured_idents_expr(

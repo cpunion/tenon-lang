@@ -17,6 +17,8 @@ class Taut < Formula
   depends_on "rust" => :build
   depends_on "z3"
 
+  uses_from_macos "curl"
+
   deny_network_access!
 
   def fetch

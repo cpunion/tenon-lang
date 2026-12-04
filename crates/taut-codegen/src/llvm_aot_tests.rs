@@ -841,20 +841,22 @@ fn llvm_aot_sqlite3_check_constraints_and_openssl_tls_zero_leaks() {
     let lfd = net_tcp_listen("127.0.0.1:0")
     if lfd < 0 {{ cctx.close(); sctx.close(); return -14 }}
     let port = net_tcp_local_port(lfd)
-    let srv = thread_spawn(|| {{
-        let cfd = net_tcp_accept(lfd)
-        if cfd < 0 {{ return -1 }}
-        let served = match sctx.accept_fd(cfd) {{
-            Ok(st) => {{
-                let n = tls.https_serve_stream(st, |req| http.http_ok("tls:" ++ req.path))
-                st.close()
-                n
+    let srv = unsafe {{
+        thread_spawn(|| {{
+            let cfd = net_tcp_accept(lfd)
+            if cfd < 0 {{ return -1 }}
+            let served = match sctx.accept_fd(cfd) {{
+                Ok(st) => {{
+                    let n = tls.https_serve_stream(st, |req| http.http_ok("tls:" ++ req.path))
+                    st.close()
+                    n
+                }}
+                Err(_) => -1
             }}
-            Err(_) => -1
-        }}
-        let _ = net_close(cfd)
-        served
-    }})
+            let _ = net_close(cfd)
+            served
+        }})
+    }}
     let tls_ok = match tls.https_get_with_context(cctx, f"127.0.0.1:{{port}}", "localhost", "/secure") {{
         Ok(res) => if res.status == 200 && res.body == "tls:/secure" && ver > 0 {{ 1 }} else {{ -15 }}
         Err(_) => -16
@@ -10043,6 +10045,81 @@ pub fn main() Int / io {
             && aot_out.contains("main() => 77")
             && aot_out.contains("live_objects=0"),
         "AOT implicit discard mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn bounded_channel_backpressure_and_try_send_jit_aot_parity() {
+    let src = r#"
+pub fn main() Int {
+    let ch = chan_bounded[Int](2)
+    assert chan_try_send(ch, 10)
+    assert chan_try_send(ch, 20)
+    assert !chan_try_send(ch, 999)
+
+    let prod = thread_spawn(|| {
+        assert chan_send(ch, 30)
+        assert chan_send(ch, 40)
+        let _ = chan_close(ch)
+        1
+    })
+
+    var sum = 0
+    var active = true
+    while active {
+        match chan_recv(ch) {
+            Some(v) => { sum = sum + v }
+            None => { active = false }
+        }
+    }
+    let _ = thread_join(prod)
+    assert !chan_try_send(ch, 1)
+
+    let tch = chan_bounded[Text](1)
+    assert chan_try_send(tch, "one")
+    assert !chan_try_send(tch, "overflow_rejected")
+    match chan_try_recv(tch) {
+        Some(s) => { assert s == "one" }
+        None => { assert false }
+    }
+    assert chan_try_send(tch, "two")
+    let _ = chan_close(tch)
+    match chan_recv(tch) {
+        Some(s) => { assert s == "two" }
+        None => { assert false }
+    }
+    sum
+}
+"#;
+    let prog = parse(src).expect("parse bounded channel test");
+    let rep = taut_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // 1. Cranelift JIT
+    let jit = crate::JitProgram::compile(&prog).expect("JIT compile bounded channel");
+    assert_eq!(jit.call_0("main").expect("JIT main"), 100);
+
+    // 2. LLVM AOT -O2 + zero leaks
+    let aot_bin = std::env::temp_dir().join(format!(
+        "taut_bounded_chan_aot_{}",
+        std::process::id()
+    ));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &aot_bin, &opts).expect("AOT bounded channel");
+    let _ = fs::remove_file(&aot_bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && aot_out.contains("main() => 100")
+            && aot_out.contains("live_objects=0"),
+        "AOT bounded channel parity failed: status={:?} stdout={} stderr={}",
         run.status,
         aot_out,
         String::from_utf8_lossy(&run.stderr)

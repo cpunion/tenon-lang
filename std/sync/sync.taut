@@ -77,6 +77,10 @@ impl[T] Channel[T] {
         chan_send(self, val)
     }
 
+    pub fn try_send(self, val T) Bool {
+        chan_try_send(self, val)
+    }
+
     pub fn recv(self) Option[T] {
         chan_recv(self)
     }

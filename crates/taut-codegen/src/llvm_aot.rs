@@ -2213,7 +2213,13 @@ pub fn emit_llvm_ir_units_with_build_options(
                     }
                     let is_rc = c_layout.is_none()
                         && is_rc_type_expr(&f.ty, &alias_bases, &record_names, &enum_names);
-                    if is_rc && idx < 64 {
+                    if is_rc {
+                        if idx >= 64 {
+                            return Err(format!(
+                                "E0705: record `{}` RC field `{}` at slot {} exceeds 64-slot inline RC mask limit",
+                                r.name, f.name, idx
+                            ));
+                        }
                         rc_mask |= 1u64 << idx;
                     }
                     fields.push(LlvmFieldLayout {
@@ -6941,6 +6947,12 @@ impl<'a> LlvmFnGen<'a> {
             "  %pp = ptrtoint ptr @taut_fn_{}__poll to i64\n  %fr = call i64 @taut_async_frame_alloc(i64 {}, i64 %pp)\n",
             sname, cfg.total_slots
         ));
+        if let Some((vname, slot)) = &cfg.rc_slot_overflow {
+            return Err(format!(
+                "E0705: async fn `{}` RC frame local `{}` at slot {} exceeds 64-slot inline RC mask limit",
+                f.name, vname, slot
+            ));
+        }
         if cfg.rc_mask != 0 {
             ctor_body.push_str(&format!(
                 "  call void @__tn_rc_set_rc_mask(i64 %fr, i64 {})\n",
@@ -10601,7 +10613,13 @@ impl<'a> LlvmFnGen<'a> {
                 for (idx, e) in elems.iter().enumerate() {
                     let ety = exp_elems.as_ref().and_then(|es| es.get(idx));
                     let is_rc = ety.is_some_and(|t| self.type_is_rc(t)) || self.expr_produces_rc(e);
-                    if is_rc && idx < 64 {
+                    if is_rc {
+                        if idx >= 64 {
+                            return Err(format!(
+                                "E0705: tuple RC element at slot {} exceeds 64-slot inline RC mask limit",
+                                idx
+                            ));
+                        }
                         rc_mask |= 1u64 << idx;
                     }
                 }
@@ -12714,7 +12732,13 @@ impl<'a> LlvmFnGen<'a> {
         for (i, a) in args.iter().enumerate() {
             let pty = payload_tys.get(i);
             let is_rc = pty.is_some_and(|t| self.type_is_rc(t)) || self.expr_produces_rc(&a.value);
-            if is_rc && i < 64 {
+            if is_rc {
+                if i >= 64 {
+                    return Err(format!(
+                        "E0705: enum variant RC payload at slot {} exceeds 64-slot inline RC mask limit",
+                        i
+                    ));
+                }
                 rc_mask |= 1u64 << i;
             }
         }

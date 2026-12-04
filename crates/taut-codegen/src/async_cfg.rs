@@ -16,6 +16,7 @@ pub(crate) struct AsyncCfg {
     pub var_types: BTreeMap<String, TypeExpr>,
     pub rc_vars: BTreeSet<String>,
     pub rc_mask: u64,
+    pub rc_slot_overflow: Option<(String, i64)>,
     pub total_slots: i64,
     pub blocks: Vec<AsyncCfgBlock>,
 }
@@ -1433,12 +1434,15 @@ pub(crate) fn build_async_cfg(
     // Bit 3 tracks the active suspended child future (`fields[3]`), so cancelling/dropping
     // a pending parent future deterministically drops its entire suspended child chain (`live_objects == 0`).
     let mut rc_mask: u64 = 1u64 << 3;
+    let mut rc_slot_overflow: Option<(String, i64)> = None;
     for (vname, &slot) in &builder.frame_slots {
         if let Some(ty) = builder.var_types.get(vname) {
             if is_rc_type_expr(ty, alias_bases, record_names, enum_names) {
                 rc_vars.insert(vname.clone());
                 if (0..64).contains(&slot) {
                     rc_mask |= 1u64 << (slot as u32);
+                } else if rc_slot_overflow.is_none() {
+                    rc_slot_overflow = Some((vname.clone(), slot));
                 }
             }
         }
@@ -1449,6 +1453,7 @@ pub(crate) fn build_async_cfg(
         var_types: builder.var_types,
         rc_vars,
         rc_mask,
+        rc_slot_overflow,
         total_slots: builder.next_slot,
         blocks: builder.blocks,
     }

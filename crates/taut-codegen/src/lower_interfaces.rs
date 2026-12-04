@@ -1401,6 +1401,9 @@ impl LowerCtx {
                 }
                 ExprKind::GenericInst { expr: inner, type_args } => {
                     if let ExprKind::Ident(fname) = &inner.kind {
+                        if (fname == "chan_new" || fname == "chan_bounded") && type_args.len() == 1 {
+                            return generic_ty("Channel", vec![type_args[0].clone()]);
+                        }
                         if fname == "refine_cast" && type_args.len() == 1 && args.len() == 1 {
                             let dst_ty = &type_args[0];
                             let src_ty = self.infer_expr_ty(&args[0].value, var_types);
@@ -2639,6 +2642,15 @@ impl LowerCtx {
                             Some(named_ty(rname))
                         }
                         ExprKind::Call { callee, .. } => match &callee.kind {
+                            ExprKind::GenericInst { expr: inner, type_args }
+                                if type_args.len() == 1
+                                    && matches!(
+                                        &inner.kind,
+                                        ExprKind::Ident(n) if n == "chan_new" || n == "chan_bounded"
+                                    ) =>
+                            {
+                                Some(generic_ty("Channel", vec![type_args[0].clone()]))
+                            }
                             ExprKind::Field { target, field }
                                 if field == "from_raw" =>
                             {
@@ -5213,6 +5225,31 @@ impl LowerCtx {
                                     span: sp,
                                 };
                             }
+                            if fname == "chan_bounded" && args.len() == 1 {
+                                let is_rc = type_args
+                                    .first()
+                                    .is_some_and(|t| self.type_is_rc(t));
+                                let lcap = self.lower_expr(&args[0].value, var_types, ret_ty, None);
+                                return Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Ident("chan_bounded".into()),
+                                            span: callee.span,
+                                        }),
+                                        args: vec![
+                                            CallArg { name: None, value: lcap },
+                                            CallArg {
+                                                name: None,
+                                                value: Expr {
+                                                    kind: ExprKind::Int(if is_rc { 1 } else { 0 }),
+                                                    span: sp,
+                                                },
+                                            },
+                                        ],
+                                    },
+                                    span: sp,
+                                };
+                            }
                             let resolved_gen_fn = self
                                 .resolve_fn_overload(fname, type_args, args, var_types, inner.span)
                                 .unwrap_or_else(|| fname.clone());
@@ -5527,6 +5564,33 @@ impl LowerCtx {
                                             span: sp,
                                         },
                                     }],
+                                },
+                                span: sp,
+                            };
+                        }
+                        if fname == "chan_bounded" && args.len() == 1 {
+                            let is_rc = match expected_ty.map(|t| self.resolve_alias(t)) {
+                                Some(TypeExpr::Named { name, args: ca, .. })
+                                    if name == "Channel" && !ca.is_empty() =>
+                                {
+                                    if self.type_is_rc(&ca[0]) { 1 } else { 0 }
+                                }
+                                _ => 0,
+                            };
+                            let lcap = self.lower_expr(&args[0].value, var_types, ret_ty, None);
+                            return Expr {
+                                kind: ExprKind::Call {
+                                    callee: callee.clone(),
+                                    args: vec![
+                                        CallArg { name: None, value: lcap },
+                                        CallArg {
+                                            name: None,
+                                            value: Expr {
+                                                kind: ExprKind::Int(is_rc),
+                                                span: sp,
+                                            },
+                                        },
+                                    ],
                                 },
                                 span: sp,
                             };

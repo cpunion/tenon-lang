@@ -103,3 +103,54 @@ fn test_async_reactor_tcp_echo() {
     assert n == 10
     assert reply == "echo:ping_async"
 }
+
+async fn async_nb_echo_once(lfd Int) Int {
+    let cfd = await async_net.async_accept_nb(lfd, 2000)
+    if cfd < 0 { return -1 }
+    let data = await async_net.async_tcp_read(cfd, 1024, 2000)
+    let n = bytes_len(data)
+    let _ = await async_net.async_tcp_write(cfd, data, 2000)
+    net_close(cfd)
+    n
+}
+
+@test
+fn test_persistent_reactor_executor_multi_task_and_spawn_async() {
+    let lfd = net_tcp_listen("127.0.0.1:0")
+    assert lfd >= 0
+    let port = net_tcp_local_port(lfd)
+
+    // Client connects and exchanges bytes on a separate thread while AsyncExecutor
+    // multiplexes socket readiness + a non-blocking timer on one persistent Reactor.
+    let cli = thread_spawn(|| {
+            let cfd = net_tcp_connect(f"127.0.0.1:{port}")
+            if cfd < 0 { return -1 }
+            net_write_text(cfd, "persistent_ok")
+            let reply = net_read_text(cfd, 1024)
+            net_close(cfd)
+            if reply == "persistent_ok" { 13 } else { -2 }
+    })
+
+    match async_net.AsyncExecutor.new() {
+        Ok(ex) => {
+            let tasks = [
+                async_task(async_nb_echo_once(lfd)),
+                async_task(async_net.async_sleep_ms(10)),
+            ]
+            let out = ex.run_all(tasks)
+            ex.close()
+            assert len(out) == 2
+            assert out[0] == 13
+            assert out[1] == 10
+        }
+        Err(_) => { assert false }
+    }
+    assert thread_join(cli) == 13
+    net_close(lfd)
+
+    // Multi-threaded async bridge helper (`spawn_async_int`)
+    let h = async_net.spawn_async_int(|| {
+            async_task(async_net.async_sleep_ms(5))
+    })
+    assert thread_join(h) == 5
+}
