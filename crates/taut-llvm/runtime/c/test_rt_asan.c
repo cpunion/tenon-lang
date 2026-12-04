@@ -1,6 +1,21 @@
-/* Standalone ASan/UBSan test harness for Taut's AOT C runtime.
- * Compiled both single-threaded and with -DTAUT_THREAD_SAFE -lpthread.
+/* Standalone ASan/UBSan test harness for Taut's unified C11 Perceus core + AOT runtime.
+ * Compiled in 3 modes:
+ *   1. Single-threaded AOT
+ *   2. Multi-threaded AOT (-DTAUT_THREAD_SAFE -lpthread)
+ *   3. Multi-threaded JIT (-DTAUT_JIT_RUNTIME -DTAUT_THREAD_SAFE -lpthread)
  */
+#include "../../../taut-rt/c/taut_perceus_core.c"
+#ifdef TAUT_JIT_RUNTIME
+/* Stub JIT callbacks for standalone C ASan/UBSan verification */
+int64_t taut_jit_lookup_drop(int64_t tag, int64_t* out_is_inout) {
+    (void)tag;
+    if (out_is_inout) *out_is_inout = 0;
+    return 0;
+}
+void taut_jit_drop_mutex(int64_t raw) { (void)raw; }
+void taut_jit_drop_channel(int64_t raw, int64_t is_rc) { (void)raw; (void)is_rc; }
+int64_t taut_rt_has_host_error(void) { return 0; }
+#endif
 #include "taut_aot_core.c"
 #include "taut_systems_core.c"
 

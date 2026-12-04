@@ -1,7 +1,6 @@
 use crate::llvm_aot_rt::{
     TAUT_AOT_HTTP_C, TAUT_AOT_MAIN_CLI_C, TAUT_AOT_MAIN_STATS_C, TAUT_AOT_OS_C,
-    TAUT_AOT_RUNTIME_C, TAUT_INLINE_IR_HELPERS, TAUT_NONATOMIC_RC_IR_HELPERS,
-    TAUT_TBAA_METADATA,
+    TAUT_INLINE_IR_HELPERS, TAUT_NONATOMIC_RC_IR_HELPERS, TAUT_TBAA_METADATA, taut_aot_runtime_c,
 };
 use crate::llvm_runtime::{
     TAUT_AOT_NET_C, TAUT_AOT_SYNC_C, TAUT_AOT_SYSTEMS_CORE_C, TAUT_ATOMIC_RC_IR_HELPERS,
@@ -436,7 +435,7 @@ fn runtime_c_templates_digest() -> &'static str {
     DIGEST.get_or_init(|| {
         sha256_hex_parts(&[
             env!("CARGO_PKG_VERSION").as_bytes(),
-            TAUT_AOT_RUNTIME_C.as_bytes(),
+            taut_aot_runtime_c().as_bytes(),
             TAUT_AOT_SYSTEMS_CORE_C.as_bytes(),
             TAUT_AOT_SYNC_C.as_bytes(),
             TAUT_AOT_NET_C.as_bytes(),
