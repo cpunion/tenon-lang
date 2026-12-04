@@ -10465,3 +10465,83 @@ pub fn empty_link_fn() Int { 1 }
             r_bad_link.diagnostics
         );
     }
+
+    #[test]
+    fn l0_float_interval_propagation_discharges_pure_fn_summaries_and_stays_fail_closed() {
+        // 1. Positive control: pure fn float body unfolding (`clamp01`) & explicit `ensures`
+        //    propagate finite intervals `[lo, hi]` directly in L0 (0 L1 SMT FP proofs needed!).
+        let good_src = r#"
+pub type UnitFloat = Float where is_finite(self) && self >= 0.0 && self <= 1.0
+
+pub pure fn clamp01(x Float where is_finite(self)) Float {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+pub pure fn bounded_score(x Float where is_finite(self)) Float
+    ensures result >= 0.0 && result <= 10.0
+{
+    clamp01(x) * 10.0
+}
+
+pub fn normalize_pipeline(raw Float where is_finite(self)) UnitFloat {
+    let c = clamp01(raw)
+    let s = bounded_score(raw)
+    let avg = (c + s / 10.0) * 0.5
+    avg
+}
+"#;
+        let rep_good = check_program(&taut_syntax::parse(good_src).unwrap());
+        assert!(
+            rep_good.ok,
+            "L0 float interval propagation should prove normalize_pipeline: {:?}",
+            rep_good.diagnostics
+        );
+        let l0_count = rep_good
+            .proofs
+            .iter()
+            .filter(|p| p.tier == taut_verify::ProofTier::L0Fast)
+            .count();
+        let l1_count = rep_good
+            .proofs
+            .iter()
+            .filter(|p| p.tier == taut_verify::ProofTier::L1Smt)
+            .count();
+        assert!(
+            l0_count > 0 && l1_count == 0,
+            "expected all finite float interval obligations discharged in L0 without Z3 FP (L0={}, L1={}): {:?}",
+            l0_count,
+            l1_count,
+            rep_good.proofs
+        );
+
+        // 2. Negative control (Fail-Closed on potential NaN): `raw` is NOT proved finite,
+        //    so `clamp01_unchecked(raw)` MUST NOT be proved finite/in-[0.0, 1.0]!
+        let bad_nan_src = r#"
+pub type UnitFloat = Float where is_finite(self) && self >= 0.0 && self <= 1.0
+
+pub pure fn clamp01_unchecked(x Float) Float {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+pub fn bad_nan_pipeline(raw Float) UnitFloat {
+    clamp01_unchecked(raw)
+}
+"#;
+        let rep_bad = check_program(&taut_syntax::parse(bad_nan_src).unwrap());
+        assert!(
+            !rep_bad.ok,
+            "unproved-finite float returning from clamp01_unchecked MUST be rejected (NaN leaks through else branch!)"
+        );
+    }

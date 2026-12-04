@@ -52,9 +52,21 @@ pub record Point {
     y Int
 }
 
+impl Point {
+    pub pure fn sum(self) Int {
+        return self.x + self.y
+    }
+
+    pub pure fn add_bias(self, delta Int) Int {
+        return self.x + self.y + delta
+    }
+}
+
 @verify.checkfree
 pub fn main() Int {
-    let p = Point { x = 84, y = 42 }
+    var p = Point { x = 10, y = 20 }
+    p.x = 84
+    p.y = 42
     let m = Turbo
     let bonus = match m {
         Fast => 1
@@ -62,7 +74,8 @@ pub fn main() Int {
         Turbo => 3
         _ => 0
     }
-    let raw_sum = unsafe { p.x + p.y }
+    let raw_sum = unsafe { p.sum() }
+    let biased = p.add_bias(6)
     var range_sum = 0
     for idx in 1..=4 {
         range_sum += idx
@@ -76,9 +89,10 @@ pub fn main() Int {
     }
     let r = s4_math.safe_ratio(raw_sum, bonus)
     assert r == 42
+    assert biased == 132
     assert range_sum == 10
     assert cnt == 2
-    let _ = println("Stage-4 Native ARM64 Target (pub import+@attr+unsafe+type+record+enum+match+for..=+while-inv+assert): " ++ int_to_text(r + range_sum + cnt))
+    let _ = println("Stage-4 Native ARM64 Target (pub import+@attr+unsafe+type+record+impl+field-mut+enum+match+for..=+while-inv+assert): " ++ int_to_text(r + range_sum + cnt))
     return 0
 }
 EOF
