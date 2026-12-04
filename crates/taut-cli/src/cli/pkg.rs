@@ -75,7 +75,7 @@ pub(crate) fn cmd_cache(args: &[String]) -> ExitCode {
         vec![
             PathBuf::from(".taut-cache").join("build"),
             PathBuf::from(".taut-cache"),
-            taut_codegen::llvm_aot::default_build_cache_dir(),
+            taut_llvm::llvm_aot::default_build_cache_dir(),
         ]
     };
     match sub {
@@ -83,7 +83,7 @@ pub(crate) fn cmd_cache(args: &[String]) -> ExitCode {
             let mut total_files = 0usize;
             let mut total_bytes = 0u64;
             for d in &build_dirs {
-                let (f, b) = taut_codegen::llvm_aot::cache_dir_stats(d);
+                let (f, b) = taut_llvm::llvm_aot::cache_dir_stats(d);
                 total_files += f;
                 total_bytes += b;
                 println!(
@@ -114,7 +114,7 @@ pub(crate) fn cmd_cache(args: &[String]) -> ExitCode {
             let mut total_removed = 0usize;
             let mut total_freed = 0u64;
             for d in &build_dirs {
-                match taut_codegen::llvm_aot::prune_build_cache(d, max_bytes) {
+                match taut_llvm::llvm_aot::prune_build_cache(d, max_bytes) {
                     Ok((rem, freed)) => {
                         total_removed += rem;
                         total_freed += freed;

@@ -3,7 +3,7 @@ use super::LspServer;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use taut_syntax::{Block, Expr, ExprKind, Item, Program, ScalarKind, Span, Stmt, TypeExpr};
-use taut_verify::ProofTier;
+use taut_verify::{ProofTier, SemanticIndex};
 
 impl LspServer {
     pub(super) fn handle_inlay_hint(&self, params: &Value) -> Value {
@@ -130,12 +130,43 @@ impl LspServer {
                     collect_tensor_hints(&f.body, &lines, &mut hints);
 
                     // 4. Inferred local variable type inlay hints for untyped `let x = ...` / `var x = ...`
+                    //    Authoritative compiler `SemanticIndex` first; AST heuristic fallback only if missing.
                     let mut locals: BTreeMap<String, String> = BTreeMap::new();
                     for p in &f.params {
                         locals.insert(p.name.clone(), p.ty.display_name());
                     }
                     let full_prog = analyzed.full_program.as_ref().unwrap_or(prog);
-                    collect_inferred_let_hints(&f.body, full_prog, &mut locals, &lines, &mut hints);
+                    collect_inferred_let_hints(
+                        &f.body,
+                        full_prog,
+                        Some(&rep.semantic),
+                        analyzed.active_file_id,
+                        &mut locals,
+                        &lines,
+                        &mut hints,
+                    );
+                } else if let Item::Impl(im) = item {
+                    let full_prog = analyzed.full_program.as_ref().unwrap_or(prog);
+                    for m in &im.methods {
+                        let mut locals: BTreeMap<String, String> = BTreeMap::new();
+                        for p in &m.params {
+                            let pty = if p.name == "self" && p.ty.display_name() == "Self" {
+                                im.target_ty.display_name()
+                            } else {
+                                p.ty.display_name()
+                            };
+                            locals.insert(p.name.clone(), pty);
+                        }
+                        collect_inferred_let_hints(
+                            &m.body,
+                            full_prog,
+                            Some(&rep.semantic),
+                            analyzed.active_file_id,
+                            &mut locals,
+                            &lines,
+                            &mut hints,
+                        );
+                    }
                 }
             }
         }
@@ -641,6 +672,8 @@ fn infer_let_inlay_type(
 fn collect_inferred_let_hints(
     blk: &Block,
     prog: &Program,
+    semantic: Option<&SemanticIndex>,
+    active_file_id: u32,
     locals: &mut BTreeMap<String, String>,
     lines: &[&str],
     hints: &mut Vec<Value>,
@@ -651,7 +684,14 @@ fn collect_inferred_let_hints(
                 if let Some(t) = ty {
                     locals.insert(name.clone(), t.display_name());
                 } else if name != "_" {
-                    if let Some(inferred) = infer_let_inlay_type(value, prog, locals) {
+                    let from_semantic = semantic.and_then(|s| {
+                        s.local_type(active_file_id, span.start)
+                            .or_else(|| s.local_type(span.file_id, span.start))
+                            .map(|st| st.to_string())
+                    });
+                    if let Some(inferred) =
+                        from_semantic.or_else(|| infer_let_inlay_type(value, prog, locals))
+                    {
                         locals.insert(name.clone(), inferred.clone());
                         let ln = span.line.saturating_sub(1) as u32;
                         if let Some(line_str) = lines.get(ln as usize) {
@@ -676,7 +716,15 @@ fn collect_inferred_let_hints(
                 }
             }
             Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Mutate { body, .. } => {
-                collect_inferred_let_hints(body, prog, locals, lines, hints);
+                collect_inferred_let_hints(
+                    body,
+                    prog,
+                    semantic,
+                    active_file_id,
+                    locals,
+                    lines,
+                    hints,
+                );
             }
             _ => {}
         }

@@ -8,8 +8,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use std::collections::{BTreeMap, BTreeSet};
-use taut_llvm::lower_interfaces::{DynInterfaceLayout, prepare_program_for_codegen};
-use taut_llvm::*;
+use taut_lower::lower_interfaces::{DynInterfaceLayout, prepare_program_for_codegen};
+use taut_lower::*;
+use taut_rt::perceus;
 use taut_rt::perceus::*;
 use taut_rt::{syscalls, systems};
 use taut_syntax::*;
@@ -746,8 +747,8 @@ pub fn main() Int {
 
         // Also verify LLVM AOT native codegen parity!
         let tmp = std::env::temp_dir().join("taut_dyn_inout_aot_test");
-        let opts = crate::llvm_aot::BuildOptions::default();
-        let (_, output) = crate::llvm_aot::compile_and_run_for_test(&prog, &tmp, &opts).unwrap();
+        let opts = taut_llvm::llvm_aot::BuildOptions::default();
+        let (_, output) = taut_llvm::llvm_aot::compile_and_run_for_test(&prog, &tmp, &opts).unwrap();
         let _ = std::fs::remove_file(&tmp);
         assert!(
             output.status.success(),
@@ -806,8 +807,8 @@ pub fn main() Int {
         );
 
         let tmp = std::env::temp_dir().join("taut_nested_field_assign_aot");
-        let opts = crate::llvm_aot::BuildOptions::default();
-        let (_, output) = crate::llvm_aot::compile_and_run_for_test(&prog, &tmp, &opts).unwrap();
+        let opts = taut_llvm::llvm_aot::BuildOptions::default();
+        let (_, output) = taut_llvm::llvm_aot::compile_and_run_for_test(&prog, &tmp, &opts).unwrap();
         let _ = std::fs::remove_file(&tmp);
         assert!(
             output.status.success(),
@@ -1302,10 +1303,10 @@ pub fn main() Int {
 
         let ll_path = std::env::temp_dir().join(format!("taut_tier2_{}.ll", std::process::id()));
         let bin_path = std::env::temp_dir().join(format!("taut_tier2_{}_bin", std::process::id()));
-        let mut opts = llvm_aot::BuildOptions::default();
+        let mut opts = taut_llvm::llvm_aot::BuildOptions::default();
         opts.apply_verified_mir(&rep.mir);
         opts.emit_ll_path = Some(ll_path.clone());
-        let (_art, out) = llvm_aot::compile_and_run_for_test(&prog, &bin_path, &opts).unwrap();
+        let (_art, out) = taut_llvm::llvm_aot::compile_and_run_for_test(&prog, &bin_path, &opts).unwrap();
 
         let ir = std::fs::read_to_string(&ll_path).unwrap();
         assert!(ir.contains("@taut_arena_enter"), "expected @mem.arena enter in LLVM IR");
@@ -1332,7 +1333,7 @@ pub fn main() Int {
 
     #[test]
     fn differential_fuzz_jit_vs_llvm_aot_vs_wasm32_and_parser_roundtrip() {
-        let has_wasm = wasm_llvm::has_llvm_wasm32_toolchain()
+        let has_wasm = taut_llvm::wasm_llvm::has_llvm_wasm32_toolchain()
             && std::process::Command::new("node")
                 .arg("--version")
                 .output()
@@ -1419,10 +1420,10 @@ pub fn fuzz_case_{idx}() Int {{
 
         // Backend 2: LLVM AOT + Perceus live_objects == 0 (all 8 cases in 1 binary)
         let bin = std::env::temp_dir().join(format!("taut_fuzz_all_{}", pid));
-        let mut opts = llvm_aot::BuildOptions::default();
+        let mut opts = taut_llvm::llvm_aot::BuildOptions::default();
         opts.opt_level = "O0".into();
         opts.apply_verified_mir(&rep.mir);
-        let (_art, aot_out) = llvm_aot::compile_and_run_for_test(&prog, &bin, &opts).unwrap();
+        let (_art, aot_out) = taut_llvm::llvm_aot::compile_and_run_for_test(&prog, &bin, &opts).unwrap();
         let aot_stdout = String::from_utf8_lossy(&aot_out.stdout);
         assert!(
             aot_out.status.success()
@@ -1436,7 +1437,7 @@ pub fn fuzz_case_{idx}() Int {{
         // Backend 3: Full LLVM Wasm32 in Node.js V8 + Perceus live_objects == 0 (all 8 cases in 1 wasm module)
         if has_wasm {
             let wasm_p = std::env::temp_dir().join(format!("taut_fuzz_all_{}.wasm", pid));
-            wasm_llvm::compile_program_to_wasm32_llvm(&prog, &wasm_p, &opts).unwrap();
+            taut_llvm::wasm_llvm::compile_program_to_wasm32_llvm(&prog, &wasm_p, &opts).unwrap();
             let js = format!(
                 "const fs=require('fs');(async()=>{{const {{instance}}=await WebAssembly.instantiate(fs.readFileSync({:?}),{{}});const r=instance.exports.main();const l=instance.exports.taut_wasm_live_objects();console.log(Number(r)+','+Number(l));}})();",
                 wasm_p.to_string_lossy()

@@ -32,7 +32,7 @@ pub(crate) fn cmd_build_wasm(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     if let Some(ts_path) = &emit_ts {
-        let ts = taut_codegen::bindings::emit_typescript_bindings(&prog);
+        let ts = taut_llvm::bindings::emit_typescript_bindings(&prog);
         if let Some(parent) = ts_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
@@ -46,7 +46,7 @@ pub(crate) fn cmd_build_wasm(args: &[String]) -> ExitCode {
     }
     let Some(manifest) = report.manifest else {
         // General-purpose Taut -> standalone `.wasm` compilation!
-        let bytes = match taut_codegen::wasm_general::compile_program_to_wasm(&prog) {
+        let bytes = match taut_llvm::wasm_general::compile_program_to_wasm(&prog) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("general wasm32 compilation failed: {}", e);
@@ -84,8 +84,8 @@ pub(crate) fn cmd_build_wasm(args: &[String]) -> ExitCode {
         .unwrap_or(100) as u32;
     let anti_join = manifest.views.iter().any(|v| v.uses_anti_join_overlay);
 
-    let bytes = taut_codegen::wasm_client::compile_wasm_client_store(
-        taut_codegen::wasm_client::WasmClientConfig {
+    let bytes = taut_wasm_client::compile_wasm_client_store(
+        taut_wasm_client::WasmClientConfig {
             coalesce_ms,
             anti_join,
             debounce_cards_ms,
@@ -111,7 +111,7 @@ pub(crate) fn cmd_build_wasm(args: &[String]) -> ExitCode {
 }
 
 pub(crate) fn cmd_targets(_args: &[String]) -> ExitCode {
-    let list = taut_codegen::targets::list_builtin_targets();
+    let list = taut_llvm::targets::list_builtin_targets();
     println!("Taut Declarative Cross-Compilation Targets ({} built-in; custom `.json` with `inherits` & raw LLVM triples also supported):", list.len());
     println!(
         "  {:<22} {:<10} {:<30} {:<12} {}",
@@ -222,7 +222,7 @@ fn run_polyglot_export(
     file: &str,
     export_spec: &str,
     export_dir: &Path,
-    base_opts: &taut_codegen::llvm_aot::BuildOptions,
+    base_opts: &taut_llvm::llvm_aot::BuildOptions,
 ) -> Result<(), String> {
     fs::create_dir_all(export_dir).map_err(|e| e.to_string())?;
     let mod_stem = Path::new(file)
@@ -247,11 +247,11 @@ fn run_polyglot_export(
     let static_lib_path = export_dir.join(format!("lib{}.a", mod_name));
     let header_path = export_dir.join(format!("{}.h", mod_name));
     let mut lib_opts = base_opts.clone();
-    lib_opts.output_kind = taut_codegen::llvm_aot::OutputKind::StaticLib;
+    lib_opts.output_kind = taut_llvm::llvm_aot::OutputKind::StaticLib;
     lib_opts.emit_header_path = Some(header_path.clone());
-    let art = taut_codegen::llvm_aot::compile_with_options(prog, &static_lib_path, &lib_opts)?;
+    let art = taut_llvm::llvm_aot::compile_with_options(prog, &static_lib_path, &lib_opts)?;
     let abi_path = export_dir.join(format!("{}.abi.json", mod_name));
-    fs::write(&abi_path, taut_codegen::polyglot::emit_abi_json(prog, &mod_name))
+    fs::write(&abi_path, taut_llvm::polyglot::emit_abi_json(prog, &mod_name))
         .map_err(|e| e.to_string())?;
     println!(
         "  [core]   `{}` ({} bytes) + `{}` + `{}`",
@@ -274,12 +274,12 @@ fn run_polyglot_export(
         let py_c = export_dir.join(format!("{}_pyext.c", mod_name));
         let py_i = export_dir.join(format!("{}.pyi", mod_name));
         let py_so = export_dir.join(format!("{}.so", mod_name));
-        fs::write(&py_c, taut_codegen::polyglot::emit_python_c_ext(prog, &mod_name))
+        fs::write(&py_c, taut_llvm::polyglot::emit_python_c_ext(prog, &mod_name))
             .map_err(|e| e.to_string())?;
-        fs::write(&py_i, taut_codegen::polyglot::emit_python_pyi(prog, &mod_name))
+        fs::write(&py_i, taut_llvm::polyglot::emit_python_pyi(prog, &mod_name))
             .map_err(|e| e.to_string())?;
         let py_proj = export_dir.join("pyproject.toml");
-        fs::write(&py_proj, taut_codegen::polyglot::emit_python_pyproject(&mod_name))
+        fs::write(&py_proj, taut_llvm::polyglot::emit_python_pyproject(&mod_name))
             .map_err(|e| e.to_string())?;
         let py_incs = detect_python_includes();
         if !py_incs.is_empty() {
@@ -325,9 +325,9 @@ fn run_polyglot_export(
         let napi_c = export_dir.join(format!("{}_napi.c", mod_name));
         let napi_dts = export_dir.join(format!("{}.d.ts", mod_name));
         let napi_node = export_dir.join(format!("{}.node", mod_name));
-        fs::write(&napi_c, taut_codegen::polyglot::emit_napi_c_addon(prog, &mod_name))
+        fs::write(&napi_c, taut_llvm::polyglot::emit_napi_c_addon(prog, &mod_name))
             .map_err(|e| e.to_string())?;
-        fs::write(&napi_dts, taut_codegen::polyglot::emit_napi_dts(prog, &mod_name))
+        fs::write(&napi_dts, taut_llvm::polyglot::emit_napi_dts(prog, &mod_name))
             .map_err(|e| e.to_string())?;
         let mut cmd = std::process::Command::new("clang");
         cmd.args([opt_flag, "-shared", "-fPIC"]);
@@ -360,11 +360,11 @@ fn run_polyglot_export(
     if has("swift") {
         let sw_path = export_dir.join(format!("{}.swift", class_name));
         let mm_path = export_dir.join("module.modulemap");
-        fs::write(&sw_path, taut_codegen::polyglot::emit_swift_rich_bindings(prog))
+        fs::write(&sw_path, taut_llvm::polyglot::emit_swift_rich_bindings(prog))
             .map_err(|e| e.to_string())?;
         fs::write(
             &mm_path,
-            taut_codegen::polyglot::emit_swift_modulemap(&mod_name, &format!("{}.h", mod_name)),
+            taut_llvm::polyglot::emit_swift_modulemap(&mod_name, &format!("{}.h", mod_name)),
         )
         .map_err(|e| e.to_string())?;
         println!("  [swift]  `{}` + `{}`", sw_path.display(), mm_path.display());
@@ -376,16 +376,16 @@ fn run_polyglot_export(
         let jni_c = export_dir.join(format!("{}.c", jni_lib_stem));
         let java_src = export_dir.join(format!("{}.java", class_name));
         let kt_src = export_dir.join(format!("{}.kt", class_name));
-        fs::write(&jni_c, taut_codegen::polyglot::emit_jni_c_bridge(prog, "", &class_name))
+        fs::write(&jni_c, taut_llvm::polyglot::emit_jni_c_bridge(prog, "", &class_name))
             .map_err(|e| e.to_string())?;
         fs::write(
             &java_src,
-            taut_codegen::polyglot::emit_java_bindings(prog, "", &class_name, &jni_lib_stem),
+            taut_llvm::polyglot::emit_java_bindings(prog, "", &class_name, &jni_lib_stem),
         )
         .map_err(|e| e.to_string())?;
         fs::write(
             &kt_src,
-            taut_codegen::bindings::emit_kotlin_bindings(prog, "com.taut.generated"),
+            taut_llvm::bindings::emit_kotlin_bindings(prog, "com.taut.generated"),
         )
         .map_err(|e| e.to_string())?;
 
@@ -432,7 +432,7 @@ fn run_polyglot_export(
     // 6. C++17 RAII Header
     if has("cpp") || has("c++") || has("cxx") {
         let hpp = export_dir.join(format!("{}.hpp", mod_name));
-        fs::write(&hpp, taut_codegen::polyglot::emit_cpp_header(prog, &mod_name))
+        fs::write(&hpp, taut_llvm::polyglot::emit_cpp_header(prog, &mod_name))
             .map_err(|e| e.to_string())?;
         println!("  [cpp]    `{}`", hpp.display());
     }
@@ -440,7 +440,7 @@ fn run_polyglot_export(
     // 7. Safe Rust Wrapper
     if has("rust") || has("rs") {
         let rs = export_dir.join(format!("{}.rs", mod_name));
-        fs::write(&rs, taut_codegen::polyglot::emit_rust_bindings(prog, &mod_name))
+        fs::write(&rs, taut_llvm::polyglot::emit_rust_bindings(prog, &mod_name))
             .map_err(|e| e.to_string())?;
         println!("  [rust]   `{}`", rs.display());
     }
@@ -448,7 +448,7 @@ fn run_polyglot_export(
     // 8. Zig Wrapper
     if has("zig") {
         let zg = export_dir.join(format!("{}.zig", mod_name));
-        fs::write(&zg, taut_codegen::polyglot::emit_zig_bindings(prog))
+        fs::write(&zg, taut_llvm::polyglot::emit_zig_bindings(prog))
             .map_err(|e| e.to_string())?;
         println!("  [zig]    `{}`", zg.display());
     }
@@ -458,7 +458,7 @@ fn run_polyglot_export(
         let go_f = export_dir.join(format!("{}.go", mod_name));
         fs::write(
             &go_f,
-            taut_codegen::bindings::emit_go_cgo_bindings(
+            taut_llvm::bindings::emit_go_cgo_bindings(
                 prog,
                 &mod_name,
                 &format!("{}.h", mod_name),
@@ -475,7 +475,7 @@ fn run_polyglot_export(
 pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
     let mut file_arg: Option<String> = None;
     let mut out_bin = "target/taut_out".to_string();
-    let mut opts = taut_codegen::llvm_aot::BuildOptions::default();
+    let mut opts = taut_llvm::llvm_aot::BuildOptions::default();
     let mut emit_mir: Option<PathBuf> = None;
     let mut emit_msl: Option<PathBuf> = None;
     let mut emit_wgsl: Option<PathBuf> = None;
@@ -620,9 +620,9 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
             }
             "--lib" if i + 1 < args.len() => {
                 opts.output_kind = match args[i + 1].as_str() {
-                    "static" => taut_codegen::llvm_aot::OutputKind::StaticLib,
-                    "shared" | "dylib" | "so" => taut_codegen::llvm_aot::OutputKind::SharedLib,
-                    "obj" | "object" => taut_codegen::llvm_aot::OutputKind::Object,
+                    "static" => taut_llvm::llvm_aot::OutputKind::StaticLib,
+                    "shared" | "dylib" | "so" => taut_llvm::llvm_aot::OutputKind::SharedLib,
+                    "obj" | "object" => taut_llvm::llvm_aot::OutputKind::Object,
                     other => {
                         eprintln!("unknown --lib kind `{}` (expected `static`, `shared`, or `obj`)", other);
                         return ExitCode::from(2);
@@ -709,7 +709,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
     };
 
     if let Some(tspec) = &target_spec {
-        match taut_codegen::targets::resolve_target(tspec) {
+        match taut_llvm::targets::resolve_target(tspec) {
             Ok(rt) => {
                 opts.target_triple = Some(rt.llvm_target.clone());
                 opts.resolved_target = Some(rt);
@@ -720,13 +720,13 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
             }
         }
     }
-    if opts.output_kind == taut_codegen::llvm_aot::OutputKind::Executable
+    if opts.output_kind == taut_llvm::llvm_aot::OutputKind::Executable
         && Path::new(&out_bin)
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e == "o" || e == "obj")
     {
-        opts.output_kind = taut_codegen::llvm_aot::OutputKind::Object;
+        opts.output_kind = taut_llvm::llvm_aot::OutputKind::Object;
     }
 
     let prog = match load_and_parse(&file) {
@@ -756,7 +756,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
     let class_name = to_pascal_case(&mod_stem);
 
     if let Some(p) = &emit_ts {
-        let _ = fs::write(p, taut_codegen::bindings::emit_typescript_bindings(&prog));
+        let _ = fs::write(p, taut_llvm::bindings::emit_typescript_bindings(&prog));
         println!("Emitted TypeScript bindings -> `{}`", p.display());
     }
     if let Some(p) = &emit_mjs {
@@ -765,11 +765,11 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let _ = fs::write(p, taut_codegen::bindings::emit_wasm_mjs_loader(&prog));
+        let _ = fs::write(p, taut_llvm::bindings::emit_wasm_mjs_loader(&prog));
         println!("Emitted Wasm32 ESM Auto-Bridge -> `{}`", p.display());
     }
     if let Some(p) = &emit_swift {
-        let _ = fs::write(p, taut_codegen::polyglot::emit_swift_rich_bindings(&prog));
+        let _ = fs::write(p, taut_llvm::polyglot::emit_swift_rich_bindings(&prog));
         println!("Emitted Swift 6 Native Bridge -> `{}`", p.display());
     }
     if let Some(p) = &emit_modulemap {
@@ -779,54 +779,54 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
             .and_then(|h| h.file_name())
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("{}.h", mod_stem));
-        let _ = fs::write(p, taut_codegen::polyglot::emit_swift_modulemap(&mod_stem, &hdr));
+        let _ = fs::write(p, taut_llvm::polyglot::emit_swift_modulemap(&mod_stem, &hdr));
         println!("Emitted Swift module.modulemap -> `{}`", p.display());
     }
     if let Some(p) = &emit_kotlin {
-        let _ = fs::write(p, taut_codegen::bindings::emit_kotlin_bindings(&prog, "com.taut.generated"));
+        let _ = fs::write(p, taut_llvm::bindings::emit_kotlin_bindings(&prog, "com.taut.generated"));
         println!("Emitted Kotlin bindings -> `{}`", p.display());
     }
     if let Some(p) = &emit_java {
         let _ = fs::write(
             p,
-            taut_codegen::polyglot::emit_java_bindings(&prog, "", &class_name, &format!("{}_jni", mod_stem)),
+            taut_llvm::polyglot::emit_java_bindings(&prog, "", &class_name, &format!("{}_jni", mod_stem)),
         );
         println!("Emitted Java JNI class -> `{}`", p.display());
     }
     if let Some(p) = &emit_jni {
-        let _ = fs::write(p, taut_codegen::polyglot::emit_jni_c_bridge(&prog, "", &class_name));
+        let _ = fs::write(p, taut_llvm::polyglot::emit_jni_c_bridge(&prog, "", &class_name));
         println!("Emitted JNI C glue -> `{}`", p.display());
     }
     if let Some(p) = &emit_cpp {
-        let _ = fs::write(p, taut_codegen::polyglot::emit_cpp_header(&prog, &mod_stem));
+        let _ = fs::write(p, taut_llvm::polyglot::emit_cpp_header(&prog, &mod_stem));
         println!("Emitted C++17 RAII header -> `{}`", p.display());
     }
     if let Some(p) = &emit_rust {
-        let _ = fs::write(p, taut_codegen::polyglot::emit_rust_bindings(&prog, &mod_stem));
+        let _ = fs::write(p, taut_llvm::polyglot::emit_rust_bindings(&prog, &mod_stem));
         println!("Emitted Safe Rust bindings -> `{}`", p.display());
     }
     if let Some(p) = &emit_zig {
-        let _ = fs::write(p, taut_codegen::polyglot::emit_zig_bindings(&prog));
+        let _ = fs::write(p, taut_llvm::polyglot::emit_zig_bindings(&prog));
         println!("Emitted Zig FFI bindings -> `{}`", p.display());
     }
     if let Some(p) = &emit_abi_json {
-        let _ = fs::write(p, taut_codegen::polyglot::emit_abi_json(&prog, &mod_stem));
+        let _ = fs::write(p, taut_llvm::polyglot::emit_abi_json(&prog, &mod_stem));
         println!("Emitted ABI JSON manifest -> `{}`", p.display());
     }
     if let Some(dir) = &emit_python {
         let _ = fs::create_dir_all(dir);
         let c_p = dir.join(format!("{}_pyext.c", mod_stem));
         let i_p = dir.join(format!("{}.pyi", mod_stem));
-        let _ = fs::write(&c_p, taut_codegen::polyglot::emit_python_c_ext(&prog, &mod_stem));
-        let _ = fs::write(&i_p, taut_codegen::polyglot::emit_python_pyi(&prog, &mod_stem));
+        let _ = fs::write(&c_p, taut_llvm::polyglot::emit_python_c_ext(&prog, &mod_stem));
+        let _ = fs::write(&i_p, taut_llvm::polyglot::emit_python_pyi(&prog, &mod_stem));
         println!("Emitted Python C-API extension -> `{}` + `{}`", c_p.display(), i_p.display());
     }
     if let Some(dir) = &emit_napi {
         let _ = fs::create_dir_all(dir);
         let c_p = dir.join(format!("{}_napi.c", mod_stem));
         let d_p = dir.join(format!("{}.d.ts", mod_stem));
-        let _ = fs::write(&c_p, taut_codegen::polyglot::emit_napi_c_addon(&prog, &mod_stem));
-        let _ = fs::write(&d_p, taut_codegen::polyglot::emit_napi_dts(&prog, &mod_stem));
+        let _ = fs::write(&c_p, taut_llvm::polyglot::emit_napi_c_addon(&prog, &mod_stem));
+        let _ = fs::write(&d_p, taut_llvm::polyglot::emit_napi_dts(&prog, &mod_stem));
         println!("Emitted Node-API v8 addon -> `{}` + `{}`", c_p.display(), d_p.display());
     }
     if let Some(p) = &emit_go {
@@ -842,7 +842,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
             .unwrap_or_else(|| "taut".into());
         let _ = fs::write(
             p,
-            taut_codegen::bindings::emit_go_cgo_bindings(&prog, "main", &hdr, &lib_stem),
+            taut_llvm::bindings::emit_go_cgo_bindings(&prog, "main", &hdr, &lib_stem),
         );
         println!("Emitted Go cgo bindings -> `{}`", p.display());
     }
@@ -881,7 +881,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
         println!("Emitted Taut SSA/CFG MIR -> `{}`", p.display());
     }
     if [&emit_msl, &emit_cuda, &emit_stablehlo, &emit_wgsl, &emit_webgpu, &emit_spirv_glsl].iter().any(|p| p.is_some()) {
-        if let Err(error) = taut_codegen::gpu_shader::validate_graph_export_precision(&report.mir) {
+        if let Err(error) = taut_gpu::gpu_shader::validate_graph_export_precision(&report.mir) {
             eprintln!("{error}");
             return ExitCode::from(1);
         }
@@ -892,7 +892,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let msl = taut_codegen::gpu_shader::emit_msl(&prog, &report.mir);
+        let msl = taut_gpu::gpu_shader::emit_msl(&prog, &report.mir);
         let _ = fs::write(p, &msl);
         println!("Emitted Apple Metal MSL ({} bytes) -> `{}`", msl.len(), p.display());
     }
@@ -902,7 +902,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let wgsl = match taut_codegen::gpu_shader::emit_wgsl(&prog, &report.mir) {
+        let wgsl = match taut_gpu::gpu_shader::emit_wgsl(&prog, &report.mir) {
             Ok(source) => source,
             Err(error) => { eprintln!("{error}"); return ExitCode::from(1); }
         };
@@ -915,7 +915,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let cuda = taut_codegen::gpu_shader::emit_cuda(&prog, &report.mir);
+        let cuda = taut_gpu::gpu_shader::emit_cuda(&prog, &report.mir);
         let _ = fs::write(p, &cuda);
         println!("Emitted NVIDIA CUDA C++/PTX ({} bytes) -> `{}`", cuda.len(), p.display());
     }
@@ -925,7 +925,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let glsl = taut_codegen::gpu_shader::emit_spirv_glsl(&prog, &report.mir);
+        let glsl = taut_gpu::gpu_shader::emit_spirv_glsl(&prog, &report.mir);
         let _ = fs::write(p, &glsl);
         println!("Emitted Vulkan 1.3 GLSL/SPIR-V ({} bytes) -> `{}`", glsl.len(), p.display());
     }
@@ -935,7 +935,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let mlir = match taut_codegen::gpu_shader::emit_stablehlo(&prog, &report.mir) {
+        let mlir = match taut_gpu::gpu_shader::emit_stablehlo(&prog, &report.mir) {
             Ok(mlir) => mlir,
             Err(error) => { eprintln!("{error}"); return ExitCode::from(1); }
         };
@@ -951,7 +951,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let mjs = match taut_codegen::gpu_shader::emit_webgpu_host_mjs(&prog, &report.mir) {
+        let mjs = match taut_gpu::gpu_shader::emit_webgpu_host_mjs(&prog, &report.mir) {
             Ok(source) => source,
             Err(error) => { eprintln!("{error}"); return ExitCode::from(1); }
         };
@@ -959,8 +959,8 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
         println!("Emitted Browser WebGPU ESM Host ({} bytes) -> `{}`", mjs.len(), p.display());
     }
     if opts.resolved_target.as_ref().is_some_and(|t| t.is_wasm()) {
-        if taut_codegen::wasm_llvm::has_llvm_wasm32_toolchain() {
-            return match taut_codegen::wasm_llvm::compile_program_to_wasm32_llvm(
+        if taut_llvm::wasm_llvm::has_llvm_wasm32_toolchain() {
+            return match taut_llvm::wasm_llvm::compile_program_to_wasm32_llvm(
                 &prog,
                 Path::new(&out_bin),
                 &opts,
@@ -981,7 +981,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                 }
             };
         }
-        return match taut_codegen::wasm_general::compile_program_to_wasm(&prog) {
+        return match taut_llvm::wasm_general::compile_program_to_wasm(&prog) {
             Ok(bytes) => {
                 if let Some(parent) = Path::new(&out_bin).parent() {
                     let _ = fs::create_dir_all(parent);
@@ -1008,13 +1008,13 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
         opts.build_cache_dir = Some(project_root.join(".taut-cache").join("build"));
     }
 
-    match taut_codegen::llvm_aot::compile_with_options(&prog, Path::new(&out_bin), &opts) {
+    match taut_llvm::llvm_aot::compile_with_options(&prog, Path::new(&out_bin), &opts) {
         Ok(art) => {
             let kind_str = match opts.output_kind {
-                taut_codegen::llvm_aot::OutputKind::Executable => "native binary",
-                taut_codegen::llvm_aot::OutputKind::StaticLib => "static library",
-                taut_codegen::llvm_aot::OutputKind::SharedLib => "shared library",
-                taut_codegen::llvm_aot::OutputKind::Object => "relocatable object",
+                taut_llvm::llvm_aot::OutputKind::Executable => "native binary",
+                taut_llvm::llvm_aot::OutputKind::StaticLib => "static library",
+                taut_llvm::llvm_aot::OutputKind::SharedLib => "shared library",
+                taut_llvm::llvm_aot::OutputKind::Object => "relocatable object",
             };
             let target_info = opts
                 .resolved_target
@@ -1041,9 +1041,9 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let bdir = opts
                     .build_cache_dir
                     .clone()
-                    .unwrap_or_else(taut_codegen::llvm_aot::default_build_cache_dir);
-                let (c_files, c_bytes) = taut_codegen::llvm_aot::cache_dir_stats(&bdir);
-                let (v_files, v_bytes) = taut_codegen::llvm_aot::cache_dir_stats(Path::new(".taut-cache"));
+                    .unwrap_or_else(taut_llvm::llvm_aot::default_build_cache_dir);
+                let (c_files, c_bytes) = taut_llvm::llvm_aot::cache_dir_stats(&bdir);
+                let (v_files, v_bytes) = taut_llvm::llvm_aot::cache_dir_stats(Path::new(".taut-cache"));
                 println!(
                     "Artifact Size Report:\n  output binary : {:>10} bytes ({:.1} KiB)  [opt={}, strip={}]\n  LLVM IR total : {:>10} bytes ({:.1} KiB)\n  obj cache     : {:>10} bytes ({:.1} KiB, {} files) in `{}`\n  verify cache  : {:>10} bytes ({:.1} KiB, {} files) in `.taut-cache`",
                     art.binary_bytes,

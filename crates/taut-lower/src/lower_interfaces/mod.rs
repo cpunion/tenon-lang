@@ -538,6 +538,16 @@ use exprs::{collect_free_vars_expr, find_mutably_captured_vars_in_block, program
 
 
 pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram, String> {
+    prepare_program_for_codegen_with(program, |_| Ok(()))
+}
+
+pub fn prepare_program_for_codegen_with<F>(
+    program: &Program,
+    pre_lower: F,
+) -> Result<PreparedProgram, String>
+where
+    F: FnOnce(&mut Program) -> Result<(), String>,
+{
     let mut expanded = program.clone();
     // Idempotent check: expand `@derive` if the caller used `parse(...)` directly instead of `load_program_with_imports`
     let existing_impl_keys: BTreeSet<(String, String)> = expanded
@@ -567,7 +577,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         expand_derives(&mut expanded);
     }
     crate::linear_graph::lower(&mut expanded);
-    crate::gpu_shader::inline_embedded_gpu_shaders(&mut expanded)?;
+    pre_lower(&mut expanded)?;
     let ghost_plan = taut_verify::ghost::collect_ghost_erasure_plan(&expanded)?;
     let mut non_ghost_field_names: BTreeSet<String> = BTreeSet::new();
     let mut all_ghost_field_names: BTreeSet<String> = BTreeSet::new();

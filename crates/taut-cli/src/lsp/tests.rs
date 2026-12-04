@@ -1184,3 +1184,72 @@ pub fn main() Int {
             folds
         );
     }
+
+    #[test]
+    fn lsp_semantic_index_authoritative_inlay_hints_for_generics_and_methods() {
+        let src = r#"pub record Boxed[T] {
+    value T
+}
+
+pub pure fn wrap[T](x T) Boxed[T] {
+    Boxed { value = x }
+}
+
+impl Boxed[Int] {
+    pub pure fn doubled(self) Int {
+        let twice = self.value + self.value
+        twice
+    }
+}
+
+pub fn demo() Int {
+    let b = wrap(21)
+    let d = b.doubled()
+    d
+}
+"#;
+        let uri = "file:///tmp/taut_lsp_semantic_inlay_test.taut";
+        let mut input = Vec::new();
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "taut", "version": 1, "text": src } }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 22, "character": 0 } }
+            }
+        })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "method": "exit" })));
+
+        let mut out = Vec::new();
+        let mut srv = LspServer::new();
+        assert!(srv.run_loop(&mut input.as_slice(), &mut out));
+        let msgs = read_all_messages(&out);
+
+        let hints = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            hints.iter().any(|h| h["label"] == json!(": Boxed[Int]")),
+            "expected authoritative SemanticIndex inlay `: Boxed[Int]` for generic `wrap(21)`, got: {:?}",
+            hints
+        );
+        assert!(
+            hints.iter().any(|h| h["label"] == json!(": Int") && h["position"]["line"] == json!(10)),
+            "expected authoritative SemanticIndex inlay `: Int` inside impl method `doubled`, got: {:?}",
+            hints
+        );
+        assert!(
+            hints.iter().any(|h| h["label"] == json!(": Int") && h["position"]["line"] == json!(17)),
+            "expected authoritative SemanticIndex inlay `: Int` for method call `b.doubled()`, got: {:?}",
+            hints
+        );
+    }

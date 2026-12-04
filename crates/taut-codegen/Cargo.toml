@@ -8,9 +8,7 @@ license.workspace = true
 taut-syntax.workspace = true
 taut-rt.workspace = true
 taut-verify.workspace = true
-taut-gpu.workspace = true
-taut-wasm-client.workspace = true
-taut-llvm.workspace = true
+taut-lower.workspace = true
 taut-mir.workspace = true
 cranelift-codegen.workspace = true
 cranelift-frontend.workspace = true
@@ -21,3 +19,6 @@ cranelift-native.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 taut-evolve.workspace = true
+taut-gpu.workspace = true
+taut-llvm.workspace = true
+taut-wasm-client.workspace = true
