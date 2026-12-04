@@ -9,9 +9,34 @@ use std::process::{Command, ExitCode};
 use taut_codegen::JitProgram;
 use taut_syntax::{Item, discover_test_packages, load_program_for_test, load_program_with_imports};
 use taut_verify::{
-    ProofTier, check_evolution, check_program, check_program_protocols, export_program_tla_specs,
+    ProofTier, check_evolution, check_program, check_program_cached_on_disk,
+    check_program_protocols, check_program_protocols_cached_on_disk, export_program_tla_specs,
     export_tla_specs, run_all_protocol_checks,
 };
+
+fn disk_cache_enabled() -> bool {
+    env::var("TAUT_NO_CACHE").as_deref() != Ok("1")
+        && env::var("TAUT_NO_DISK_CACHE").as_deref() != Ok("1")
+}
+
+pub(crate) fn verify_program_cached(prog: &taut_syntax::Program) -> (taut_verify::CheckReport, bool) {
+    if disk_cache_enabled() {
+        check_program_cached_on_disk(prog, Path::new(".taut-cache"))
+    } else {
+        (check_program(prog), false)
+    }
+}
+
+fn modelcheck_program_cached(
+    prog: &taut_syntax::Program,
+    no_cache: bool,
+) -> (taut_verify::ModelCheckSuiteReport, bool) {
+    if !no_cache && disk_cache_enabled() {
+        check_program_protocols_cached_on_disk(prog, Path::new(".taut-cache"))
+    } else {
+        (check_program_protocols(prog), false)
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -365,7 +390,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let use_disk_cache = !mir_verify_mode
         && emit_proofs.is_none()
         && emit_repro_test.is_none()
-        && std::env::var("TAUT_NO_CACHE").as_deref() != Ok("1");
+        && disk_cache_enabled();
     if emit_proofs.is_some() {
         taut_verify::begin_proof_recording();
     }
@@ -593,7 +618,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
     // Fail-Closed: verify BEFORE compiling/executing native machine code!
-    let report = check_program(&prog);
+    let (report, _cache_hit) = verify_program_cached(&prog);
     if !report.ok {
         eprintln!("FAIL-CLOSED: verification failed for `{}`; refusing to execute.", file);
         for d in &report.diagnostics {
@@ -746,7 +771,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 continue;
             }
         };
-        let report = check_program(&prog);
+        let (report, _cache_hit) = verify_program_cached(&prog);
         if !report.ok {
             eprintln!("FAIL-CLOSED: verification failed for `{}`.", pkg.display());
             for d in &report.diagnostics {
@@ -973,6 +998,7 @@ fn cmd_evolve(args: &[String]) -> ExitCode {
 
 fn cmd_modelcheck(args: &[String]) -> ExitCode {
     let as_json = args.iter().any(|a| a == "--json");
+    let no_cache = args.iter().any(|a| a == "--no-cache");
     let export_dir = args
         .windows(2)
         .find(|w| w[0] == "--export-tla")
@@ -1023,7 +1049,7 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
         }
     }
 
-    let (report, exported) = if let Some(path) = file_arg {
+    let (report, exported, mc_cache_hit) = if let Some(path) = file_arg {
         let prog = match load_and_parse(path) {
             Ok(p) => p,
             Err(e) => {
@@ -1031,7 +1057,7 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let rep = check_program_protocols(&prog);
+        let (rep, hit) = modelcheck_program_cached(&prog, no_cache);
         let exp = if let Some(dir) = export_dir {
             match export_program_tla_specs(&prog, Path::new(dir)) {
                 Ok(files) => files,
@@ -1043,7 +1069,7 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
         } else {
             Vec::new()
         };
-        (rep, exp)
+        (rep, exp, hit)
     } else {
         let rep = run_all_protocol_checks();
         let exp = if let Some(dir) = export_dir {
@@ -1057,7 +1083,7 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
         } else {
             Vec::new()
         };
-        (rep, exp)
+        (rep, exp, false)
     };
 
     if as_json {
@@ -1070,8 +1096,9 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
     }
 
     println!(
-        "Taut L2-b Protocol Model Checker ({}):",
-        file_arg.unwrap_or("built-in core protocols")
+        "Taut L2-b Protocol Model Checker ({}{}):",
+        file_arg.unwrap_or("built-in core protocols"),
+        if mc_cache_hit { ", cache=HIT" } else { "" }
     );
     for c in &report.cases {
         let status = if c.passed { "PASS" } else { "FAIL" };
@@ -1166,7 +1193,7 @@ fn cmd_build_wasm(args: &[String]) -> ExitCode {
         .windows(2)
         .find(|w| w[0] == "--emit-ts")
         .map(|w| PathBuf::from(&w[1]));
-    let report = check_program(&prog);
+    let (report, _cache_hit) = verify_program_cached(&prog);
     if !report.ok {
         eprintln!("FAIL-CLOSED: verification failed for `{}`.", file);
         return ExitCode::from(1);
@@ -1876,7 +1903,7 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let report = check_program(&prog);
+    let (report, _cache_hit) = verify_program_cached(&prog);
     if !report.ok {
         eprintln!("FAIL-CLOSED: verification failed for `{}`; refusing AOT build.", file);
         for d in &report.diagnostics {
@@ -4124,7 +4151,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let report = check_program(&prog);
+    let (report, _cache_hit) = verify_program_cached(&prog);
     if !report.ok {
         eprintln!("FAIL-CLOSED: verification failed for `{}`", file);
         return ExitCode::from(1);
