@@ -1,4 +1,5 @@
-    use super::*;
+use taut_evolve::*;
+use taut_syntax::*;
 
     /// Exercise both public entry points with the same fields, bodies and declarations.
     fn check_both(

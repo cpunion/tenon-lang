@@ -2196,6 +2196,39 @@ impl Parser {
         Ok(left)
     }
 
+    fn fold_concat_balanced(mut terms: Vec<Expr>) -> Expr {
+        debug_assert!(!terms.is_empty());
+        if terms.len() <= 3 {
+            let mut iter = terms.into_iter();
+            let mut acc = iter.next().unwrap();
+            for right in iter {
+                let span = acc.span.merge(right.span);
+                acc = Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Concat,
+                        left: Box::new(acc),
+                        right: Box::new(right),
+                    },
+                    span,
+                };
+            }
+            return acc;
+        }
+        let mid = terms.len() / 2;
+        let right_terms = terms.split_off(mid);
+        let left = Self::fold_concat_balanced(terms);
+        let right = Self::fold_concat_balanced(right_terms);
+        let span = left.span.merge(right.span);
+        Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::Concat,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            span,
+        }
+    }
+
     fn parse_add(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_mul()?;
         loop {
@@ -2212,6 +2245,26 @@ impl Parser {
             let Some(op) = op_opt else {
                 break;
             };
+            if op == BinOp::Concat {
+                let mut terms = vec![left];
+                loop {
+                    self.bump();
+                    self.skip_newlines();
+                    terms.push(self.parse_mul()?);
+                    match self.peek().kind {
+                        TokenKind::PlusPlus => continue,
+                        TokenKind::Newline
+                            if self.peek_ahead_non_nl(0).kind == TokenKind::PlusPlus =>
+                        {
+                            self.skip_newlines();
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
+                left = Self::fold_concat_balanced(terms);
+                continue;
+            }
             self.bump();
             self.skip_newlines();
             let right = self.parse_mul()?;
@@ -3248,18 +3301,6 @@ impl Parser {
                 span,
             });
         }
-        let mut iter = parts.into_iter();
-        let mut acc = iter.next().unwrap();
-        for p in iter {
-            acc = Expr {
-                kind: ExprKind::Binary {
-                    op: BinOp::Concat,
-                    left: Box::new(acc),
-                    right: Box::new(p),
-                },
-                span,
-            };
-        }
-        Ok(acc)
+        Ok(Self::fold_concat_balanced(parts))
     }
 }
