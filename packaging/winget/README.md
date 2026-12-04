@@ -1,6 +1,6 @@
 # WinGet Packaging Templates (`TautLang.Taut`)
 
-Run `packaging/scripts/generate-winget.sh` (or download `taut-<tag>-winget-manifests.tar.gz` attached to every GitHub Release) to get SHA-256 populated WinGet 1.6 manifests ready for `microsoft/winget-pkgs`:
+WinGet 1.6 manifests are generated during `.github/workflows/release.yml` and submitted directly as a PR to `microsoft/winget-pkgs` (they are not attached to GitHub Release pages):
 
 ```
 manifests/t/TautLang/Taut/<version>/
@@ -9,8 +9,14 @@ manifests/t/TautLang/Taut/<version>/
   TautLang.Taut.locale.en-US.yaml
 ```
 
-Validate and submit with `wingetcreate`:
+To generate and submit manually from any tagged release:
+```bash
+gh release download v0.2.0 --repo taut-lang/taut -p SHA256SUMS.txt -O /tmp/SHA256SUMS.txt
+packaging/scripts/generate-winget.sh v0.2.0 /tmp/SHA256SUMS.txt taut-lang/taut /tmp/winget
+packaging/scripts/submit-winget-pr.sh v0.2.0 /tmp/winget cpunion/winget-pkgs taut-lang/taut
+```
+
+Or validate locally on Windows with `winget`:
 ```powershell
 winget validate --manifest .\winget
-wingetcreate submit --token $env:GITHUB_TOKEN .\winget
 ```

@@ -9,6 +9,7 @@ SUMS="$2"
 REPO="$3"
 OUT_DIR="$4"
 VER="${TAG#v}"
+RELEASE_DATE="${TAUT_RELEASE_DATE:-$(date -u +%Y-%m-%d)}"
 
 mkdir -p "${OUT_DIR}"
 
@@ -17,6 +18,9 @@ sha_for() {
 }
 
 cat > "${OUT_DIR}/TautLang.Taut.yaml" <<EOF
+# Created using Taut release automation
+# yaml-language-server: \$schema=https://aka.ms/winget-manifest.version.1.6.0.schema.json
+
 PackageIdentifier: TautLang.Taut
 PackageVersion: ${VER}
 DefaultLocale: en-US
@@ -26,6 +30,9 @@ EOF
 
 {
   cat <<EOF
+# Created using Taut release automation
+# yaml-language-server: \$schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
 PackageIdentifier: TautLang.Taut
 PackageVersion: ${VER}
 InstallerType: zip
@@ -56,12 +63,16 @@ EOF
     fi
   done
   cat <<EOF
+ReleaseDate: ${RELEASE_DATE}
 ManifestType: installer
 ManifestVersion: 1.6.0
 EOF
 } > "${OUT_DIR}/TautLang.Taut.installer.yaml"
 
 cat > "${OUT_DIR}/TautLang.Taut.locale.en-US.yaml" <<EOF
+# Created using Taut release automation
+# yaml-language-server: \$schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
 PackageIdentifier: TautLang.Taut
 PackageVersion: ${VER}
 PackageLocale: en-US

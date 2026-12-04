@@ -443,7 +443,7 @@ winget install TautLang.Taut
 Optional system tools for full L1 SMT solving and LLVM AOT builds:
 - **macOS**: `brew install z3 llvm`
 - **Ubuntu / Debian**: `sudo apt-get install -y z3 clang llvm`
-- **APT / YUM (Gemfury)**: `https://apt.fury.io/taut-lang/` (`.deb`) and `https://yum.fury.io/taut-lang/` (`.rpm`) — plus all 9 release archives, `SHA256SUMS.txt`, Homebrew `taut.rb`, and WinGet manifests on [GitHub Releases (`v0.2.0`)](https://github.com/taut-lang/taut/releases/tag/v0.2.0) (release notes in [`CHANGELOG.md`](CHANGELOG.md), packaging details in [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md)).
+- **APT / YUM (Gemfury)**: `https://apt.fury.io/taut-lang/` (`.deb`) and `https://yum.fury.io/taut-lang/` (`.rpm`) — plus all 9 release archives & `SHA256SUMS.txt` on [GitHub Releases (`v0.2.0`)](https://github.com/taut-lang/taut/releases/tag/v0.2.0), Homebrew tap [`taut-lang/homebrew-tap`](https://github.com/taut-lang/homebrew-tap), and WinGet [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs) (release notes in [`CHANGELOG.md`](CHANGELOG.md), packaging details in [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md)).
 
 ### First Commands
 
