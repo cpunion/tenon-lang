@@ -32,7 +32,7 @@ pub record Map[K ops.Hash + ops.Eq, V] {
 
 @mem.no_heap
 pub pure fn map_next_pow2_cap(min_cap types.NonNegative) types.Positive
-    ensures result >= 8
+ensures result >= 8
 {
     var cap = 8
     while cap < min_cap {
@@ -63,13 +63,13 @@ pub pure fn siphash13_bytes_raw(data Bytes, k0 Int, k1 Int) Int {
     while i < blocks {
         let base = i * 8
         let m = (bytes_get(data, base) as Int) |
-            ((bytes_get(data, base + 1) as Int) << 8) |
-            ((bytes_get(data, base + 2) as Int) << 16) |
-            ((bytes_get(data, base + 3) as Int) << 24) |
-            ((bytes_get(data, base + 4) as Int) << 32) |
-            ((bytes_get(data, base + 5) as Int) << 40) |
-            ((bytes_get(data, base + 6) as Int) << 48) |
-            ((bytes_get(data, base + 7) as Int) << 56)
+        ((bytes_get(data, base + 1) as Int) << 8) |
+        ((bytes_get(data, base + 2) as Int) << 16) |
+        ((bytes_get(data, base + 3) as Int) << 24) |
+        ((bytes_get(data, base + 4) as Int) << 32) |
+        ((bytes_get(data, base + 5) as Int) << 40) |
+        ((bytes_get(data, base + 6) as Int) << 48) |
+        ((bytes_get(data, base + 7) as Int) << 56)
         v3 = v3 ^ m
         // 1 SipRound
         v0 = wrapping_add(v0, v1)

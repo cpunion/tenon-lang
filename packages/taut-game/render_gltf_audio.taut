@@ -121,10 +121,10 @@ pub pure fn parse_gltf_summary(src Text) Result[GltfSummary, Text] {
         _ => 0
     }
     Ok(GltfSummary {
-        version = version,
-        mesh_count = meshes,
-        node_count = nodes,
-        accessor_count = accessors,
+            version = version,
+            mesh_count = meshes,
+            node_count = nodes,
+            accessor_count = accessors,
     })
 }
 

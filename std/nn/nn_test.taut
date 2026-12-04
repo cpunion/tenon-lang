@@ -20,7 +20,7 @@ pure fn verified_chained_matmul_op(a tensor.Matrix[2, 3], b tensor.Matrix[3, 4],
 }
 
 fn verified_grad_chain(x autograd.Tensor[3, 4], blk module.TransformerEncoderLayer, head module.Linear) autograd.Tensor[3, 2]
-    requires blk.d_model == 4 && head.in_features == 4 && head.out_features == 2
+requires blk.d_model == 4 && head.in_features == 4 && head.out_features == 2
 {
     head(blk(x))
 }
@@ -29,13 +29,13 @@ fn verified_grad_chain(x autograd.Tensor[3, 4], blk module.TransformerEncoderLay
 fn test_compile_time_verified_matrix_and_tensor_shapes() {
     // 1. Static `Matrix[R, C]` operator proofs (`@`, `+`, `-`, `*`, chained `(a @ b) @ c`)
     let a tensor.Matrix[2, 3] = tensor.tensor2d_from_data(2, 3, [
-        1.0 as Float32, 2.0 as Float32, 3.0 as Float32,
-        4.0 as Float32, 5.0 as Float32, 6.0 as Float32,
+            1.0 as Float32, 2.0 as Float32, 3.0 as Float32,
+            4.0 as Float32, 5.0 as Float32, 6.0 as Float32,
     ])
     let b tensor.Matrix[3, 2] = tensor.tensor2d_from_data(3, 2, [
-        7.0 as Float32, 8.0 as Float32,
-        9.0 as Float32, 10.0 as Float32,
-        11.0 as Float32, 12.0 as Float32,
+            7.0 as Float32, 8.0 as Float32,
+            9.0 as Float32, 10.0 as Float32,
+            11.0 as Float32, 12.0 as Float32,
     ])
     let c tensor.Matrix[2, 2] = verified_matmul_op(a, b)
     assert c.rows == 2 && c.cols == 2
@@ -43,8 +43,8 @@ fn test_compile_time_verified_matrix_and_tensor_shapes() {
     assert float_to_int(c.data[3] as Float) == 154
 
     let d tensor.Matrix[2, 2] = tensor.tensor2d_from_data(2, 2, [
-        2.0 as Float32, 4.0 as Float32,
-        1.0 as Float32, 6.0 as Float32,
+            2.0 as Float32, 4.0 as Float32,
+            1.0 as Float32, 6.0 as Float32,
     ])
     let sum_m tensor.Matrix[2, 2] = c + d
     let diff_m tensor.Matrix[2, 2] = c - d
@@ -54,15 +54,15 @@ fn test_compile_time_verified_matrix_and_tensor_shapes() {
     assert float_to_int(prod_m.data[1] as Float) == 16
 
     let m34 tensor.Matrix[3, 4] = tensor.tensor2d_from_data(3, 4, [
-        1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 0.0 as Float32,
-        0.0 as Float32, 1.0 as Float32, 0.0 as Float32, 0.0 as Float32,
-        0.0 as Float32, 0.0 as Float32, 1.0 as Float32, 0.0 as Float32,
+            1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 0.0 as Float32,
+            0.0 as Float32, 1.0 as Float32, 0.0 as Float32, 0.0 as Float32,
+            0.0 as Float32, 0.0 as Float32, 1.0 as Float32, 0.0 as Float32,
     ])
     let m42 tensor.Matrix[4, 2] = tensor.tensor2d_from_data(4, 2, [
-        7.0 as Float32, 8.0 as Float32,
-        9.0 as Float32, 10.0 as Float32,
-        11.0 as Float32, 12.0 as Float32,
-        0.0 as Float32, 0.0 as Float32,
+            7.0 as Float32, 8.0 as Float32,
+            9.0 as Float32, 10.0 as Float32,
+            11.0 as Float32, 12.0 as Float32,
+            0.0 as Float32, 0.0 as Float32,
     ])
     let ch tensor.Matrix[2, 2] = verified_chained_matmul_op(a, m34, m42)
     assert float_to_int(ch.data[0] as Float) == 58
@@ -95,10 +95,10 @@ fn test_autograd_operators_and_finite_difference_gradcheck() {
 
     // 2. Finite-difference gradient check on callable `Linear` layers + GELU + CrossEntropy
     let x autograd.Tensor[4, 2] = autograd.tensor(4, 2, [
-        -1.0, -1.0,
-        -1.0,  1.0,
-         1.0, -1.0,
-         1.0,  1.0,
+            -1.0, -1.0,
+            -1.0,  1.0,
+            1.0, -1.0,
+            1.0,  1.0,
     ])
     let y List[Int] = [0, 1, 1, 0]
     let l1 = module.Linear(2, 4, seed=7)
@@ -129,10 +129,10 @@ fn test_autograd_operators_and_finite_difference_gradcheck() {
 @test
 fn test_mlp_xor_convergence_with_adamw() {
     let x autograd.Tensor[4, 2] = autograd.tensor(4, 2, [
-        -1.0, -1.0,
-        -1.0,  1.0,
-         1.0, -1.0,
-         1.0,  1.0,
+            -1.0, -1.0,
+            -1.0,  1.0,
+            1.0, -1.0,
+            1.0,  1.0,
     ])
     let y List[Int] = [0, 1, 1, 0]
     let l1 = module.Linear(2, 8, seed=42)
@@ -156,9 +156,9 @@ fn test_mlp_xor_convergence_with_adamw() {
 @test
 fn test_transformer_encoder_convergence_and_sgd() {
     let seq autograd.Tensor[3, 4] = autograd.tensor(3, 4, [
-        1.0,  0.2, -0.5,  0.3,
-       -0.4,  1.1,  0.2, -0.8,
-        0.5, -0.6,  1.2,  0.4,
+            1.0,  0.2, -0.5,  0.3,
+            -0.4,  1.1,  0.2, -0.8,
+            0.5, -0.6,  1.2,  0.4,
     ])
     let targets List[Int] = [0, 1, 0]
     let encoder = module.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)
@@ -203,10 +203,10 @@ fn test_transformer_encoder_convergence_and_sgd() {
 @test
 fn test_mixed_precision_fp16_amp_and_grad_scaler() {
     let x autograd.Tensor[4, 2] = autograd.tensor(4, 2, [
-        -1.0, -1.0,
-        -1.0,  1.0,
-         1.0, -1.0,
-         1.0,  1.0,
+            -1.0, -1.0,
+            -1.0,  1.0,
+            1.0, -1.0,
+            1.0,  1.0,
     ])
     let y List[Int] = [0, 1, 1, 0]
     let mp = module.MixedPrecisionLinear(2, 2, seed=31)

@@ -71,11 +71,11 @@ pub pure fn render_verified_pbr_frame(
     physics ArchetypePhysicsTable,
     dt Float,
 ) Result[PbrFrameOutput, Text]
-    requires dt > 0.0 &&
-        len(physics.px) == len(physics.py) && len(physics.px) == len(physics.pz) &&
-        len(physics.px) == len(physics.vx) && len(physics.px) == len(physics.vy) &&
-        len(physics.px) == len(physics.vz) && len(physics.px) == len(physics.inv_mass) &&
-        len(physics.px) == len(physics.radius)
+requires dt > 0.0 &&
+len(physics.px) == len(physics.py) && len(physics.px) == len(physics.pz) &&
+len(physics.px) == len(physics.vx) && len(physics.px) == len(physics.vy) &&
+len(physics.px) == len(physics.vz) && len(physics.px) == len(physics.inv_mass) &&
+len(physics.px) == len(physics.radius)
 {
     let rg = [
         RenderGraphNode { name = "shadow_map", reads = [], writes = ["shadow_depth"] },
@@ -164,11 +164,11 @@ pub pure fn render_verified_pbr_frame(
         py += 1
     }
     Ok(PbrFrameOutput {
-        width = width,
-        height = height,
-        rgb_pixels = fb,
-        lit_pixels = lit,
-        render_passes = passes,
-        entities_step = stepped.count(),
+            width = width,
+            height = height,
+            rgb_pixels = fb,
+            lit_pixels = lit,
+            render_passes = passes,
+            entities_step = stepped.count(),
     })
 }

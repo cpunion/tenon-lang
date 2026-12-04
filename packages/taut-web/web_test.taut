@@ -257,8 +257,8 @@ fn test_rate_limiter_sql_safety_json_and_workflow() {
     while s_idx < 32 {
         let sid types.Positive = 1 + s_idx * 2
         let he = http2.hpack_encode_headers(cli_hpack, [
-            http2.H2Header { name = ":method", value = "GET" },
-            http2.H2Header { name = ":path", value = "/health" }
+                http2.H2Header { name = ":method", value = "GET" },
+                http2.H2Header { name = ":path", value = "/health" }
         ])
         cli_hpack = he.table
         let hf_bytes = http2.h2_encode_frame(http2.H2_FRAME_HEADERS, http2.H2_FLAG_END_HEADERS, sid, he.block)

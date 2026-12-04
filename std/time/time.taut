@@ -130,9 +130,9 @@ pub pure fn parse_rfc3339(s Text) Result[DateTime, Text] {
         return Err("expected 20-char UTC RFC 3339 timestamp `YYYY-MM-DDTHH:MM:SSZ`")
     }
     if byte_at(s, 4) != 45 || byte_at(s, 7) != 45 ||
-        (byte_at(s, 10) != 84 && byte_at(s, 10) != 116) ||
-        byte_at(s, 13) != 58 || byte_at(s, 16) != 58 ||
-        (byte_at(s, 19) != 90 && byte_at(s, 19) != 122)
+    (byte_at(s, 10) != 84 && byte_at(s, 10) != 116) ||
+    byte_at(s, 13) != 58 || byte_at(s, 16) != 58 ||
+    (byte_at(s, 19) != 90 && byte_at(s, 19) != 122)
     {
         return Err("invalid RFC 3339 separators")
     }

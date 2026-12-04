@@ -19,7 +19,7 @@ comptime fn _sql_col_type(base_ty Text, dialect Text) Text {
     if base_ty == "Int" || base_ty == "Int64" || base_ty == "ISize" || base_ty == "UInt64" || base_ty == "USize" {
         if is_pg { "BIGINT" } else { "INTEGER" }
     } else if base_ty == "Int8" || base_ty == "Int16" || base_ty == "Int32" ||
-        base_ty == "UInt8" || base_ty == "UInt16" || base_ty == "UInt32" || base_ty == "Byte" {
+    base_ty == "UInt8" || base_ty == "UInt16" || base_ty == "UInt32" || base_ty == "Byte" {
         "INTEGER"
     } else if base_ty == "Float" || base_ty == "Float64" || base_ty == "Float32" {
         if is_pg { "DOUBLE PRECISION" } else { "REAL" }
@@ -131,19 +131,19 @@ pub comptime fn derive_sql_ddl_impl(info TypeInfo) Text {
     let sqlite_chk = _escape_taut_str(sql_check_clause_for(info, "sqlite"))
     let pg_chk = _escape_taut_str(sql_check_clause_for(info, "postgres"))
     "impl SqlDdl for " ++ info.name ++ " {\n" ++
-        "    pub pure fn sql_create_table(dialect Text) Text {\n" ++
-        "        if dialect == \"postgres\" || dialect == \"postgresql\" {\n" ++
-        "            \"" ++ pg_ddl ++ "\"\n" ++
-        "        } else {\n" ++
-        "            \"" ++ sqlite_ddl ++ "\"\n" ++
-        "        }\n" ++
-        "    }\n" ++
-        "    pub pure fn sql_check_clause(dialect Text) Text {\n" ++
-        "        if dialect == \"postgres\" || dialect == \"postgresql\" {\n" ++
-        "            \"" ++ pg_chk ++ "\"\n" ++
-        "        } else {\n" ++
-        "            \"" ++ sqlite_chk ++ "\"\n" ++
-        "        }\n" ++
-        "    }\n" ++
-        "}\n"
+    "    pub pure fn sql_create_table(dialect Text) Text {\n" ++
+    "        if dialect == \"postgres\" || dialect == \"postgresql\" {\n" ++
+    "            \"" ++ pg_ddl ++ "\"\n" ++
+    "        } else {\n" ++
+    "            \"" ++ sqlite_ddl ++ "\"\n" ++
+    "        }\n" ++
+    "    }\n" ++
+    "    pub pure fn sql_check_clause(dialect Text) Text {\n" ++
+    "        if dialect == \"postgres\" || dialect == \"postgresql\" {\n" ++
+    "            \"" ++ pg_chk ++ "\"\n" ++
+    "        } else {\n" ++
+    "            \"" ++ sqlite_chk ++ "\"\n" ++
+    "        }\n" ++
+    "    }\n" ++
+    "}\n"
 }

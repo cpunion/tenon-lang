@@ -12,7 +12,7 @@ pub pure fn sphere_sphere_overlaps(
     ax Float, ay Float, az Float, ra Float,
     bx Float, by Float, bz Float, rb Float,
 ) Bool
-    requires ra >= 0.0 && rb >= 0.0
+requires ra >= 0.0 && rb >= 0.0
 {
     let dx = bx - ax
     let dy = by - ay
@@ -27,7 +27,7 @@ pub pure fn sphere_sphere_penetration(
     ax Float, ay Float, az Float, ra Float,
     bx Float, by Float, bz Float, rb Float,
 ) Float
-    requires ra >= 0.0 && rb >= 0.0
+requires ra >= 0.0 && rb >= 0.0
 {
     let dx = bx - ax
     let dy = by - ay
@@ -48,7 +48,7 @@ pub pure fn sphere_aabb3_overlaps(
     min_x Float, min_y Float, min_z Float,
     max_x Float, max_y Float, max_z Float,
 ) Bool
-    requires r >= 0.0 && min_x <= max_x && min_y <= max_y && min_z <= max_z
+requires r >= 0.0 && min_x <= max_x && min_y <= max_y && min_z <= max_z
 {
     let qx = if cx < min_x { min_x } else if cx > max_x { max_x } else { cx }
     let qy = if cy < min_y { min_y } else if cy > max_y { max_y } else { cy }
@@ -68,7 +68,7 @@ pub pure fn capsule_sphere_overlaps(
     px Float, py Float, pz Float,
     rs Float,
 ) Bool
-    requires rc >= 0.0 && rs >= 0.0
+requires rc >= 0.0 && rs >= 0.0
 {
     let abx = bx - ax
     let aby = by - ay
@@ -99,8 +99,8 @@ pub pure fn compute_contact_impulse(
     inv_mass_a Float,
     inv_mass_b Float,
 ) Float
-    requires restitution >= 0.0 && restitution <= 1.0
-    requires inv_mass_a >= 0.0 && inv_mass_b >= 0.0
+requires restitution >= 0.0 && restitution <= 1.0
+requires inv_mass_a >= 0.0 && inv_mass_b >= 0.0
 {
     if rel_vn >= 0.0 {
         return 0.0

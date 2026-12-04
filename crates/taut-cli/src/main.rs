@@ -157,7 +157,7 @@ USAGE:
   taut llm <model.gguf> [--chat "..."|--serve 127.0.0.1:8080] [--max-vram-gb N] [--ctx 4096]
                                                   Run streaming GGUF LLM CLI or OpenAI `/v1/chat/completions` SSE server
   taut serve|authority|worker|cluster-demo|agent Distributed runtime, Fenced Authority/Worker & CLI Agent
-  taut fmt <file.taut> [--check]                   Format Taut source file with canonical indentation
+  taut fmt <file-or-dir>... [--check]              Format Taut source files/dirs with canonical indentation
   taut lsp                                       Run Language Server Protocol (JSON-RPC 2.0 over stdio)"#
     );
 }
@@ -4211,37 +4211,74 @@ fn format_taut_source(src: &str) -> String {
     taut_syntax::format_taut_source(src)
 }
 
+fn collect_fmt_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if path.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(path)
+            .map_err(|e| format!("error reading dir `{}`: {}", path.display(), e))?
+            .filter_map(|e| e.ok().map(|ent| ent.path()))
+            .collect();
+        entries.sort();
+        for p in entries {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(
+                name,
+                ".git" | "target" | ".taut-cache" | ".tenon-cache" | "node_modules" | ".venv"
+            ) {
+                continue;
+            }
+            if p.is_dir() {
+                collect_fmt_files(&p, out)?;
+            } else if p.extension().and_then(|e| e.to_str()) == Some("taut") {
+                out.push(p);
+            }
+        }
+        return Ok(());
+    }
+    Err(format!("path `{}` does not exist", path.display()))
+}
+
 fn cmd_fmt(args: &[String]) -> ExitCode {
     let check_only = args.iter().any(|a| a == "--check");
-    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-    if files.is_empty() {
-        eprintln!("usage: taut fmt <file.taut> [--check]");
+    let raw_paths: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    if raw_paths.is_empty() {
+        eprintln!("usage: taut fmt <file-or-dir>... [--check]");
         return ExitCode::from(2);
+    }
+    let mut files = Vec::new();
+    for raw in raw_paths {
+        if let Err(e) = collect_fmt_files(Path::new(raw), &mut files) {
+            eprintln!("{}", e);
+            return ExitCode::from(1);
+        }
     }
     let mut dirty = false;
     for file in files {
-        let src = match fs::read_to_string(file) {
+        let src = match fs::read_to_string(&file) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("error reading `{}`: {}", file, e);
+                eprintln!("error reading `{}`: {}", file.display(), e);
                 return ExitCode::from(1);
             }
         };
         if let Err(e) = taut_syntax::parse(&src) {
-            eprintln!("syntax error in `{}`: {}", file, e);
+            eprintln!("syntax error in `{}`: {}", file.display(), e);
             return ExitCode::from(1);
         }
         let formatted = format_taut_source(&src);
         if formatted != src {
             if check_only {
-                eprintln!("would reformat `{}`", file);
+                eprintln!("would reformat `{}`", file.display());
                 dirty = true;
             } else {
-                if let Err(e) = fs::write(file, &formatted) {
-                    eprintln!("error writing `{}`: {}", file, e);
+                if let Err(e) = fs::write(&file, &formatted) {
+                    eprintln!("error writing `{}`: {}", file.display(), e);
                     return ExitCode::from(1);
                 }
-                println!("Formatted `{}`", file);
+                println!("Formatted `{}`", file.display());
             }
         }
     }

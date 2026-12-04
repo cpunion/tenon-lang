@@ -25,8 +25,8 @@ pub pure fn ring_allreduce_sum_flat(
     world_size types.Positive,
     count types.Positive,
 ) List[Float]
-    requires len(rank_bufs) == world_size * count
-    ensures len(result) == world_size * count
+requires len(rank_bufs) == world_size * count
+ensures len(result) == world_size * count
 {
     let total = world_size * count
     var out = list_filled(total, 0.0)
@@ -61,8 +61,8 @@ pub pure fn ring_allreduce_mean_flat(
     world_size types.Positive,
     count types.Positive,
 ) List[Float]
-    requires len(rank_bufs) == world_size * count
-    ensures len(result) == world_size * count
+requires len(rank_bufs) == world_size * count
+ensures len(result) == world_size * count
 {
     let summed = ring_allreduce_sum_flat(rank_bufs, world_size, count)
     let total = world_size * count
@@ -83,8 +83,8 @@ pub pure fn ring_broadcast_flat(
     count types.Positive,
     root_rank types.NonNegative,
 ) List[Float]
-    requires len(rank_bufs) == world_size * count && root_rank < world_size
-    ensures len(result) == world_size * count
+requires len(rank_bufs) == world_size * count && root_rank < world_size
+ensures len(result) == world_size * count
 {
     let total = world_size * count
     var out = list_filled(total, 0.0)
@@ -110,8 +110,8 @@ pub pure fn ring_allgather_slice(
     world_size types.Positive,
     count types.Positive,
 ) List[Float]
-    requires len(rank_bufs) == world_size * count
-    ensures len(result) == world_size * count
+requires len(rank_bufs) == world_size * count
+ensures len(result) == world_size * count
 {
     let total = world_size * count
     var out = list_filled(total, 0.0)
@@ -124,7 +124,7 @@ pub pure fn ring_allgather_slice(
 }
 
 pub pure fn clamp_class_target(tgt types.NonNegative, num_classes types.Positive) types.NonNegative
-    ensures result < num_classes
+ensures result < num_classes
 {
     if tgt < num_classes { tgt } else { 0 }
 }
@@ -150,15 +150,15 @@ pub pure fn dp_allreduce_train_step(
     world_size types.Positive,
     lr Float,
 ) DpTrainResult
-    requires len(w_state.param) == d_in * d_out &&
-        len(w_state.m) == d_in * d_out &&
-        len(w_state.v) == d_in * d_out &&
-        len(b_state.param) == d_out &&
-        len(b_state.m) == d_out &&
-        len(b_state.v) == d_out &&
-        len(rank_xs) == world_size * d_in &&
-        len(rank_targets) == world_size &&
-        lr > 0.0
+requires len(w_state.param) == d_in * d_out &&
+len(w_state.m) == d_in * d_out &&
+len(w_state.v) == d_in * d_out &&
+len(b_state.param) == d_out &&
+len(b_state.m) == d_out &&
+len(b_state.v) == d_out &&
+len(rank_xs) == world_size * d_in &&
+len(rank_targets) == world_size &&
+lr > 0.0
 {
     let dw_count = d_in * d_out
     let all_dw_total = world_size * dw_count

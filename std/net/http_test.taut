@@ -58,15 +58,15 @@ fn http_reactor_server_and_keepalive_client_zero_leaks() {
     let stop_flag = atomic_new(0)
 
     let srv = sync.thread_start(|| {
-        http_serve_reactor("127.0.0.1:0", 2, port_box, stop_flag, |req| {
-            if req.path == "/ping" {
-                http_ok("pong")
-            } else if req.method == "POST" && req.path == "/echo" {
-                http_json(201, "{\"echo\":\"" ++ req.body ++ "\"}")
-            } else {
-                http_not_found("missing")
-            }
-        })
+            http_serve_reactor("127.0.0.1:0", 2, port_box, stop_flag, |req| {
+                    if req.path == "/ping" {
+                        http_ok("pong")
+                    } else if req.method == "POST" && req.path == "/echo" {
+                        http_json(201, "{\"echo\":\"" ++ req.body ++ "\"}")
+                    } else {
+                        http_not_found("missing")
+                    }
+            })
     })
 
     // Wait for server socket bind
@@ -125,9 +125,9 @@ fn http_multiplexed_c10k_single_thread_concurrent_keepalive() {
     let stop_flag = atomic_new(0)
 
     let srv = sync.thread_start(|| {
-        http_serve_multiplexed("127.0.0.1:0", port_box, stop_flag, |req| {
-            http_ok("mux:" ++ req.path)
-        })
+            http_serve_multiplexed("127.0.0.1:0", port_box, stop_flag, |req| {
+                    http_ok("mux:" ++ req.path)
+            })
     })
 
     var port = 0

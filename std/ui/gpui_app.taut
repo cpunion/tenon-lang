@@ -47,13 +47,13 @@ pub pure fn gpui_extract_targets(boxes List[layout.LayoutBox]) List[HitTarget] {
         if bx.kind == "Button" || len(act) > 0 {
             let tid = if len(bx.key) > 0 { bx.key } else { bx.kind ++ "_" ++ text.int_to_text(i) }
             out = push(out, HitTarget {
-                id = tid,
-                kind = bx.kind,
-                action = act,
-                x = float_to_int(bx.rect.x),
-                y = float_to_int(bx.rect.y),
-                w = float_to_int(bx.rect.w),
-                h = float_to_int(bx.rect.h),
+                    id = tid,
+                    kind = bx.kind,
+                    action = act,
+                    x = float_to_int(bx.rect.x),
+                    y = float_to_int(bx.rect.y),
+                    w = float_to_int(bx.rect.w),
+                    h = float_to_int(bx.rect.h),
             })
         }
         i += 1

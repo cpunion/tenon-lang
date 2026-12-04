@@ -6,13 +6,13 @@ import std.ui.tui
 @test
 fn test_vdom_keyed_diff_and_json_patches() {
     let old_tree = vdom.vel("ul", [vdom.vprop("class", "list")], [
-        vdom.vel_keyed("li", "a", [], [vdom.vtext("Alpha")]),
-        vdom.vel_keyed("li", "b", [], [vdom.vtext("Beta")]),
+            vdom.vel_keyed("li", "a", [], [vdom.vtext("Alpha")]),
+            vdom.vel_keyed("li", "b", [], [vdom.vtext("Beta")]),
     ])
     let new_tree = vdom.vel("ul", [vdom.vprop("class", "list active")], [
-        vdom.vel_keyed("li", "b", [], [vdom.vtext("Beta Updated")]),
-        vdom.vel_keyed("li", "a", [], [vdom.vtext("Alpha")]),
-        vdom.vel_keyed("li", "c", [], [vdom.vtext("Gamma")]),
+            vdom.vel_keyed("li", "b", [], [vdom.vtext("Beta Updated")]),
+            vdom.vel_keyed("li", "a", [], [vdom.vtext("Alpha")]),
+            vdom.vel_keyed("li", "c", [], [vdom.vtext("Gamma")]),
     ])
     let patches = vdom.diff_vdom(old_tree, new_tree)
     let json = vdom.patches_to_json(patches)

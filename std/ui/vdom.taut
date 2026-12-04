@@ -171,11 +171,11 @@ pure fn diff_props(path Text, old_props List[VProp], new_props List[VProp], inou
         }
         if changed {
             out = push(out, VDomPatch {
-                op = "set_prop",
-                path = path,
-                key = np.name,
-                value = np.value,
-                index = 0,
+                    op = "set_prop",
+                    path = path,
+                    key = np.name,
+                    value = np.value,
+                    index = 0,
             })
         }
         i += 1
@@ -190,11 +190,11 @@ pure fn diff_props(path Text, old_props List[VProp], new_props List[VProp], inou
         }
         if !still_exists {
             out = push(out, VDomPatch {
-                op = "remove_prop",
-                path = path,
-                key = op_prop.name,
-                value = "",
-                index = 0,
+                    op = "remove_prop",
+                    path = path,
+                    key = op_prop.name,
+                    value = "",
+                    index = 0,
             })
         }
         j += 1
@@ -218,11 +218,11 @@ pure fn find_child_by_key(children List[VNode], key Text) Int {
 pure fn diff_vdom_rec(old_node VNode, new_node VNode, path Text, depth Int, inout out List[VDomPatch]) {
     if depth <= 0 {
         out = push(out, VDomPatch {
-            op = "replace",
-            path = path,
-            key = vnode_key(new_node),
-            value = vnode_to_html(new_node),
-            index = 0,
+                op = "replace",
+                path = path,
+                key = vnode_key(new_node),
+                value = vnode_to_html(new_node),
+                index = 0,
         })
         return
     }
@@ -232,21 +232,21 @@ pure fn diff_vdom_rec(old_node VNode, new_node VNode, path Text, depth Int, inou
                 VText(nt) => {
                     if ot != nt {
                         out = push(out, VDomPatch {
-                            op = "set_text",
-                            path = path,
-                            key = "",
-                            value = nt,
-                            index = 0,
+                                op = "set_text",
+                                path = path,
+                                key = "",
+                                value = nt,
+                                index = 0,
                         })
                     }
                 }
                 VEl(_) => {
                     out = push(out, VDomPatch {
-                        op = "replace",
-                        path = path,
-                        key = vnode_key(new_node),
-                        value = vnode_to_html(new_node),
-                        index = 0,
+                            op = "replace",
+                            path = path,
+                            key = vnode_key(new_node),
+                            value = vnode_to_html(new_node),
+                            index = 0,
                     })
                 }
             }
@@ -255,21 +255,21 @@ pure fn diff_vdom_rec(old_node VNode, new_node VNode, path Text, depth Int, inou
             match new_node {
                 VText(_) => {
                     out = push(out, VDomPatch {
-                        op = "replace",
-                        path = path,
-                        key = "",
-                        value = vnode_to_html(new_node),
-                        index = 0,
+                            op = "replace",
+                            path = path,
+                            key = "",
+                            value = vnode_to_html(new_node),
+                            index = 0,
                     })
                 }
                 VEl(nel) => {
                     if oel.tag != nel.tag || oel.key != nel.key {
                         out = push(out, VDomPatch {
-                            op = "replace",
-                            path = path,
-                            key = nel.key,
-                            value = vnode_to_html(new_node),
-                            index = 0,
+                                op = "replace",
+                                path = path,
+                                key = nel.key,
+                                value = vnode_to_html(new_node),
+                                index = 0,
                         })
                         return
                     }
@@ -292,11 +292,11 @@ pure fn diff_vdom_rec(old_node VNode, new_node VNode, path Text, depth Int, inou
                             let ok = vnode_key(oel.children[oi])
                             if len(ok) > 0 && find_child_by_key(nel.children, ok) < 0 {
                                 out = push(out, VDomPatch {
-                                    op = "remove_child",
-                                    path = path,
-                                    key = ok,
-                                    value = "",
-                                    index = oi,
+                                        op = "remove_child",
+                                        path = path,
+                                        key = ok,
+                                        value = "",
+                                        index = oi,
                                 })
                             }
                             oi += 1
@@ -309,11 +309,11 @@ pure fn diff_vdom_rec(old_node VNode, new_node VNode, path Text, depth Int, inou
                             if prev_idx >= 0 {
                                 if prev_idx != ni {
                                     out = push(out, VDomPatch {
-                                        op = "move_child",
-                                        path = path,
-                                        key = nk,
-                                        value = text.int_to_text(prev_idx),
-                                        index = ni,
+                                            op = "move_child",
+                                            path = path,
+                                            key = nk,
+                                            value = text.int_to_text(prev_idx),
+                                            index = ni,
                                     })
                                 }
                                 diff_vdom_rec(oel.children[prev_idx], nc, join_path(path, ni), depth - 1, out)
@@ -321,11 +321,11 @@ pure fn diff_vdom_rec(old_node VNode, new_node VNode, path Text, depth Int, inou
                                 diff_vdom_rec(oel.children[ni], nc, join_path(path, ni), depth - 1, out)
                             } else {
                                 out = push(out, VDomPatch {
-                                    op = "insert_child",
-                                    path = path,
-                                    key = nk,
-                                    value = vnode_to_html(nc),
-                                    index = ni,
+                                        op = "insert_child",
+                                        path = path,
+                                        key = nk,
+                                        value = vnode_to_html(nc),
+                                        index = ni,
                                 })
                             }
                             ni += 1
@@ -341,22 +341,22 @@ pure fn diff_vdom_rec(old_node VNode, new_node VNode, path Text, depth Int, inou
                         var ins = common
                         while ins < new_n {
                             out = push(out, VDomPatch {
-                                op = "insert_child",
-                                path = path,
-                                key = vnode_key(nel.children[ins]),
-                                value = vnode_to_html(nel.children[ins]),
-                                index = ins,
+                                    op = "insert_child",
+                                    path = path,
+                                    key = vnode_key(nel.children[ins]),
+                                    value = vnode_to_html(nel.children[ins]),
+                                    index = ins,
                             })
                             ins += 1
                         }
                         var rem = old_n - 1
                         while rem >= new_n {
                             out = push(out, VDomPatch {
-                                op = "remove_child",
-                                path = path,
-                                key = "",
-                                value = "",
-                                index = rem,
+                                    op = "remove_child",
+                                    path = path,
+                                    key = "",
+                                    value = "",
+                                    index = rem,
                             })
                             rem -= 1
                         }

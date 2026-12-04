@@ -35,7 +35,7 @@ impl ArchetypePhysicsTable {
         inv_mass Float,
         radius Float,
     ) ArchetypePhysicsTable
-        requires inv_mass >= 0.0 && radius > 0.0
+    requires inv_mass >= 0.0 && radius > 0.0
     {
         ArchetypePhysicsTable {
             px = push(self.px, x),
@@ -51,11 +51,11 @@ impl ArchetypePhysicsTable {
 
     /// Batch semi-implicit Euler integration over contiguous SoA arrays (`p += v * dt`).
     pub pure fn integrate_all(self, dt Float, gravity_y Float) ArchetypePhysicsTable
-        requires dt >= 0.0
-        requires len(self.px) == len(self.py) && len(self.px) == len(self.pz)
-        requires len(self.px) == len(self.vx) && len(self.px) == len(self.vy) && len(self.px) == len(self.vz)
-        requires len(self.px) == len(self.inv_mass) && len(self.px) == len(self.radius)
-        ensures len(result.px) == len(self.px) && len(result.py) == len(self.py) && len(result.pz) == len(self.pz)
+    requires dt >= 0.0
+    requires len(self.px) == len(self.py) && len(self.px) == len(self.pz)
+    requires len(self.px) == len(self.vx) && len(self.px) == len(self.vy) && len(self.px) == len(self.vz)
+    requires len(self.px) == len(self.inv_mass) && len(self.px) == len(self.radius)
+    ensures len(result.px) == len(self.px) && len(result.py) == len(self.py) && len(result.pz) == len(self.pz)
     {
         let n = len(self.px)
         var npx = list_filled(n, 0.0)
@@ -66,7 +66,7 @@ impl ArchetypePhysicsTable {
         var nvz = list_filled(n, 0.0)
         var i = 0
         while i < n
-            invariant len(npx) == n && len(npy) == n && len(npz) == n && len(nvx) == n && len(nvy) == n && len(nvz) == n
+        invariant len(npx) == n && len(npy) == n && len(npz) == n && len(nvx) == n && len(nvy) == n && len(nvz) == n
         {
             let im = self.inv_mass[i]
             let vy1 = if im > 0.0 { self.vy[i] + gravity_y * dt } else { self.vy[i] }

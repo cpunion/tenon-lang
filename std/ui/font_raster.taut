@@ -52,7 +52,7 @@ pub record GlyphAtlasBuffer {
 }
 
 pub pure fn glyph_atlas_buffer_new(atlas_w types.Positive, atlas_h types.Positive) GlyphAtlasBuffer
-    ensures result.atlas_w == atlas_w && result.atlas_h == atlas_h && len(result.pixels) == atlas_w * atlas_h
+ensures result.atlas_w == atlas_w && result.atlas_h == atlas_h && len(result.pixels) == atlas_w * atlas_h
 {
     let px = list_filled(atlas_w * atlas_h, 0)
     GlyphAtlasBuffer {
@@ -101,8 +101,8 @@ pub pure fn blit_glyph_5x7(
     gy types.NonNegative,
     cp Int,
 ) List[Int]
-    requires len(pixels) == atlas_w * atlas_h && gx + 5 <= atlas_w && gy + 7 <= atlas_h
-    ensures len(result) == atlas_w * atlas_h
+requires len(pixels) == atlas_w * atlas_h && gx + 5 <= atlas_w && gy + 7 <= atlas_h
+ensures len(result) == atlas_w * atlas_h
 {
     let total = atlas_w * atlas_h
     var out = pixels
@@ -131,8 +131,8 @@ pub pure fn maybe_blit_glyph_5x7(
     gy types.NonNegative,
     cp Int,
 ) List[Int]
-    requires len(pixels) == atlas_w * atlas_h
-    ensures len(result) == atlas_w * atlas_h
+requires len(pixels) == atlas_w * atlas_h
+ensures len(result) == atlas_w * atlas_h
 {
     if gx + 5 <= atlas_w && gy + 7 <= atlas_h {
         return blit_glyph_5x7(pixels, atlas_w, atlas_h, gx, gy, cp)
@@ -149,7 +149,7 @@ pub pure fn rasterize_text_run(
     origin_y Float,
     scale Float,
 ) Result[TextRasterResult, Text]
-    requires len(atlas.pixels) == atlas.atlas_w * atlas.atlas_h && scale > 0.0
+requires len(atlas.pixels) == atlas.atlas_w * atlas.atlas_h && scale > 0.0
 {
     let aw = atlas.atlas_w
     let ah = atlas.atlas_h
@@ -173,15 +173,15 @@ pub pure fn rasterize_text_run(
         match maybe_rect {
             Some(rect) => {
                 quads = push(quads, GlyphQuad {
-                    codepoint = cp,
-                    x = pen_x,
-                    y = origin_y,
-                    w = gw_f,
-                    h = gh_f,
-                    u0 = int_to_float(rect.x) / aw_f,
-                    v0 = int_to_float(rect.y) / ah_f,
-                    u1 = int_to_float(rect.x + rect.w) / aw_f,
-                    v1 = int_to_float(rect.y + rect.h) / ah_f,
+                        codepoint = cp,
+                        x = pen_x,
+                        y = origin_y,
+                        w = gw_f,
+                        h = gh_f,
+                        u0 = int_to_float(rect.x) / aw_f,
+                        v0 = int_to_float(rect.y) / ah_f,
+                        u1 = int_to_float(rect.x + rect.w) / aw_f,
+                        v1 = int_to_float(rect.y + rect.h) / ah_f,
                 })
             }
             None => {
@@ -193,15 +193,15 @@ pub pure fn rasterize_text_run(
                             cur_pixels = maybe_blit_glyph_5x7(cur_pixels, aw, ah, rect.x, rect.y, cp)
                         }
                         quads = push(quads, GlyphQuad {
-                            codepoint = cp,
-                            x = pen_x,
-                            y = origin_y,
-                            w = gw_f,
-                            h = gh_f,
-                            u0 = int_to_float(rect.x) / aw_f,
-                            v0 = int_to_float(rect.y) / ah_f,
-                            u1 = int_to_float(rect.x + rect.w) / aw_f,
-                            v1 = int_to_float(rect.y + rect.h) / ah_f,
+                                codepoint = cp,
+                                x = pen_x,
+                                y = origin_y,
+                                w = gw_f,
+                                h = gh_f,
+                                u0 = int_to_float(rect.x) / aw_f,
+                                v0 = int_to_float(rect.y) / ah_f,
+                                u1 = int_to_float(rect.x + rect.w) / aw_f,
+                                v1 = int_to_float(rect.y + rect.h) / ah_f,
                         })
                     }
                 }
@@ -211,7 +211,7 @@ pub pure fn rasterize_text_run(
         i += 1
     }
     Ok(TextRasterResult {
-        atlas = GlyphAtlasBuffer { atlas_w = aw, atlas_h = ah, packer = cur_packer, pixels = cur_pixels },
-        quads = quads,
+            atlas = GlyphAtlasBuffer { atlas_w = aw, atlas_h = ah, packer = cur_packer, pixels = cur_pixels },
+            quads = quads,
     })
 }

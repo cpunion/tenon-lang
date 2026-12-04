@@ -37,7 +37,7 @@ pub record DeviceTensor {
 }
 
 pub pure fn device_tensor_zeros(rows types.Positive, cols types.Positive, backend DeviceBackend) DeviceTensor
-    ensures result.rows == rows && result.cols == cols && len(result.data) == rows * cols
+ensures result.rows == rows && result.cols == cols && len(result.data) == rows * cols
 {
     let buf = list_filled(rows * cols, 0.0)
     DeviceTensor {
@@ -49,15 +49,15 @@ pub pure fn device_tensor_zeros(rows types.Positive, cols types.Positive, backen
 }
 
 pub pure fn device_tensor_from(rows types.Positive, cols types.Positive, backend DeviceBackend, data List[Float]) DeviceTensor
-    requires len(data) == rows * cols
-    ensures result.rows == rows && result.cols == cols && len(result.data) == rows * cols
+requires len(data) == rows * cols
+ensures result.rows == rows && result.cols == cols && len(result.data) == rows * cols
 {
     DeviceTensor { rows = rows, cols = cols, backend = backend, data = data }
 }
 
 pub pure fn device_tensor_to_backend(t DeviceTensor, dst DeviceBackend) DeviceTensor
-    requires len(t.data) == t.rows * t.cols
-    ensures result.rows == t.rows && result.cols == t.cols && len(result.data) == t.rows * t.cols
+requires len(t.data) == t.rows * t.cols
+ensures result.rows == t.rows && result.cols == t.cols && len(result.data) == t.rows * t.cols
 {
     DeviceTensor { rows = t.rows, cols = t.cols, backend = dst, data = t.data }
 }
@@ -65,11 +65,11 @@ pub pure fn device_tensor_to_backend(t DeviceTensor, dst DeviceBackend) DeviceTe
 /// Live `DeviceTensor` matrix multiplication bridged seamlessly to `std/gpu/tensor.taut` `tg_matmul`
 /// (executes via Metal/CUDA/Vulkan/ROCm shader graph when dispatched on GPU or exact Float32 host ref on CPU).
 pub pure fn device_tensor_matmul(a DeviceTensor, b DeviceTensor) DeviceTensor
-    requires a.cols == b.rows &&
-        a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096 &&
-        len(a.data) == a.rows * a.cols &&
-        len(b.data) == b.rows * b.cols
-    ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
+requires a.cols == b.rows &&
+a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096 &&
+len(a.data) == a.rows * a.cols &&
+len(b.data) == b.rows * b.cols
+ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     let a_len = a.rows * a.cols
     var af = list_filled(a_len, 0.0 as Float32)
@@ -114,8 +114,8 @@ pub pure fn linear_forward(
     k types.Positive,
     n types.Positive,
 ) List[Float]
-    requires len(x) == m * k && len(w) == k * n && len(b) == n
-    ensures len(result) == m * n
+requires len(x) == m * k && len(w) == k * n && len(b) == n
+ensures len(result) == m * n
 {
     let total = m * n
     var out = list_filled(total, 0.0)
@@ -153,8 +153,8 @@ pub pure fn linear_backward(
     k types.Positive,
     n types.Positive,
 ) LinearGrads
-    requires len(x) == m * k && len(w) == k * n && len(dy) == m * n
-    ensures len(result.dx) == m * k && len(result.dw) == k * n && len(result.db) == n
+requires len(x) == m * k && len(w) == k * n && len(dy) == m * n
+ensures len(result.dx) == m * k && len(result.dw) == k * n && len(result.db) == n
 {
     let dx_len = m * k
     let dw_len = k * n
@@ -183,8 +183,8 @@ pub pure fn linear_backward(
 
 /// Verified analytical backward for tanh-approx GELU (`d/dx [0.5 * x * (1 + tanh(u))]`).
 pub pure fn gelu_backward(x List[Float], dy List[Float]) List[Float]
-    requires len(x) == len(dy)
-    ensures len(result) == len(x)
+requires len(x) == len(dy)
+ensures len(result) == len(x)
 {
     let n = len(x)
     var dx = list_filled(n, 0.0)
@@ -214,8 +214,8 @@ pub pure fn softmax_cross_entropy_loss_and_grad(
     logits List[Float],
     target types.NonNegative,
 ) LossAndGrad
-    requires len(logits) > 0 && target < len(logits)
-    ensures len(result.grad) == len(logits)
+requires len(logits) > 0 && target < len(logits)
+ensures len(result.grad) == len(logits)
 {
     let n = len(logits)
     var max_v = logits[0]
@@ -286,10 +286,10 @@ pub pure fn linear_classifier_train_step(
     target types.NonNegative,
     lr Float,
 ) LinearTrainStepResult
-    requires len(x) == in_dim && target < out_dim
-    requires len(w_state.param) == in_dim * out_dim && len(w_state.m) == in_dim * out_dim && len(w_state.v) == in_dim * out_dim
-    requires len(b_state.param) == out_dim && len(b_state.m) == out_dim && len(b_state.v) == out_dim
-    requires lr > 0.0
+requires len(x) == in_dim && target < out_dim
+requires len(w_state.param) == in_dim * out_dim && len(w_state.m) == in_dim * out_dim && len(w_state.v) == in_dim * out_dim
+requires len(b_state.param) == out_dim && len(b_state.m) == out_dim && len(b_state.v) == out_dim
+requires lr > 0.0
 {
     let w_p = w_state.param
     let b_p = b_state.param

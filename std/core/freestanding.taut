@@ -21,15 +21,15 @@ pub pure fn ring_is_pow2(cap Int) Bool {
 
 @mem.no_heap
 pub pure fn ring_mask(cap types.Positive) types.NonNegative
-    ensures result == cap - 1
+ensures result == cap - 1
 {
     cap - 1
 }
 
 @mem.no_heap
 pub pure fn ring_advance(idx types.NonNegative, cap types.Positive) types.NonNegative
-    requires idx < cap
-    ensures result < cap
+requires idx < cap
+ensures result < cap
 {
     let nxt = idx + 1
     if nxt == cap {
@@ -40,8 +40,8 @@ pub pure fn ring_advance(idx types.NonNegative, cap types.Positive) types.NonNeg
 
 @mem.no_heap
 pub pure fn ring_len(head types.NonNegative, tail types.NonNegative, cap types.Positive) types.NonNegative
-    requires head < cap && tail < cap
-    ensures result < cap
+requires head < cap && tail < cap
+ensures result < cap
 {
     if tail >= head {
         return tail - head
@@ -56,15 +56,15 @@ pub pure fn ring_is_empty(head types.NonNegative, tail types.NonNegative) Bool {
 
 @mem.no_heap
 pub pure fn ring_is_full(head types.NonNegative, tail types.NonNegative, cap types.Positive) Bool
-    requires head < cap && tail < cap
+requires head < cap && tail < cap
 {
     ring_advance(tail, cap) == head
 }
 
 @mem.no_heap
 pub pure fn ring_space(head types.NonNegative, tail types.NonNegative, cap types.Positive) types.NonNegative
-    requires head < cap && tail < cap
-    ensures result < cap
+requires head < cap && tail < cap
+ensures result < cap
 {
     let used = ring_len(head, tail, cap)
     (cap - 1) - used
@@ -74,8 +74,8 @@ pub pure fn ring_space(head types.NonNegative, tail types.NonNegative, cap types
 /// Returns `true` and advances `tail` if space was available, or `false` if full.
 @mem.no_heap
 pub fn ring_push_u8(buf MutPtr[UInt8], cap types.Positive, head types.NonNegative, inout tail types.NonNegative, val types.ByteVal) Bool
-    requires head < cap && tail < cap
-    ensures tail < cap
+requires head < cap && tail < cap
+ensures tail < cap
 {
     let next_tail = ring_advance(tail, cap)
     if next_tail == head {
@@ -92,8 +92,8 @@ pub fn ring_push_u8(buf MutPtr[UInt8], cap types.Positive, head types.NonNegativ
 /// Returns the popped byte (`0..=255`), or `-1` if the ring is empty.
 @mem.no_heap
 pub fn ring_pop_u8(buf Ptr[UInt8], cap types.Positive, inout head types.NonNegative, tail types.NonNegative) Int
-    requires head < cap && tail < cap
-    ensures head < cap && -1 <= result && result <= 255
+requires head < cap && tail < cap
+ensures head < cap && -1 <= result && result <= 255
 {
     if head == tail {
         return -1
@@ -109,7 +109,7 @@ pub fn ring_pop_u8(buf Ptr[UInt8], cap types.Positive, inout head types.NonNegat
 
 @mem.no_heap
 pub pure fn arena_align_up(offset types.NonNegative, align types.Positive) types.NonNegative
-    ensures result >= offset
+ensures result >= offset
 {
     let rem = offset % align
     if rem == 0 {
@@ -122,8 +122,8 @@ pub pure fn arena_align_up(offset types.NonNegative, align types.Positive) types
 /// On success, advances `cursor` and returns the aligned starting byte offset; returns `-1` on OOM.
 @mem.no_heap
 pub pure fn arena_alloc_offset(inout cursor types.NonNegative, capacity types.NonNegative, size types.NonNegative, align types.Positive) Int
-    requires cursor <= capacity
-    ensures cursor <= capacity && (result == -1 || (result >= 0 && result + size <= capacity))
+requires cursor <= capacity
+ensures cursor <= capacity && (result == -1 || (result >= 0 && result + size <= capacity))
 {
     let start = arena_align_up(cursor, align)
     if size > capacity || start > capacity - size {
@@ -135,8 +135,8 @@ pub pure fn arena_alloc_offset(inout cursor types.NonNegative, capacity types.No
 
 @mem.no_heap
 pub pure fn arena_remaining(cursor types.NonNegative, capacity types.NonNegative) types.NonNegative
-    requires cursor <= capacity
-    ensures result == capacity - cursor
+requires cursor <= capacity
+ensures result == capacity - cursor
 {
     capacity - cursor
 }
@@ -147,7 +147,7 @@ pub pure fn arena_remaining(cursor types.NonNegative, capacity types.NonNegative
 
 @mem.no_heap
 pub pure fn crc16_ccitt_byte(crc Int, byte_val types.ByteVal) Int
-    ensures 0 <= result && result <= 65535
+ensures 0 <= result && result <= 65535
 {
     var c = (crc ^ (byte_val << 8)) & 65535
     var bit = 0
@@ -164,7 +164,7 @@ pub pure fn crc16_ccitt_byte(crc Int, byte_val types.ByteVal) Int
 
 @mem.no_heap
 pub pure fn crc32_ieee_byte(crc Int, byte_val types.ByteVal) Int
-    ensures 0 <= result && result <= 4294967295
+ensures 0 <= result && result <= 4294967295
 {
     var c = (crc ^ byte_val) & 4294967295
     var bit = 0
@@ -181,7 +181,7 @@ pub pure fn crc32_ieee_byte(crc Int, byte_val types.ByteVal) Int
 
 @mem.no_heap
 pub fn crc32_ieee_ptr(buf Ptr[UInt8], count types.NonNegative) Int
-    ensures 0 <= result && result <= 4294967295
+ensures 0 <= result && result <= 4294967295
 {
     var c = 4294967295
     var i = 0
@@ -223,8 +223,8 @@ pub pure fn q16_div(a Int, b types.NonZero) Int {
 
 @mem.no_heap
 pub pure fn q16_clamp(x Int, lo Int, hi Int) Int
-    requires lo <= hi
-    ensures result >= lo && result <= hi
+requires lo <= hi
+ensures result >= lo && result <= hi
 {
     math.clamp(x, lo, hi)
 }

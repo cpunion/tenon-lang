@@ -36,12 +36,12 @@ fn write_all(fd Int, s Text) Bool {
 
 fn send_http(fd Int, status Int, reason Text, ctype Text, body Text) {
     let hdr = "HTTP/1.1 " ++ text.int_to_text(status) ++ " " ++ reason ++
-        "\r\nContent-Type: " ++ ctype ++
-        "\r\nAccess-Control-Allow-Origin: *" ++
-        "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS" ++
-        "\r\nAccess-Control-Allow-Headers: Content-Type, Authorization" ++
-        "\r\nContent-Length: " ++ text.int_to_text(len(body)) ++
-        "\r\nConnection: close\r\n\r\n"
+    "\r\nContent-Type: " ++ ctype ++
+    "\r\nAccess-Control-Allow-Origin: *" ++
+    "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS" ++
+    "\r\nAccess-Control-Allow-Headers: Content-Type, Authorization" ++
+    "\r\nContent-Length: " ++ text.int_to_text(len(body)) ++
+    "\r\nConnection: close\r\n\r\n"
     write_all(fd, hdr)
     if len(body) > 0 {
         write_all(fd, body)
@@ -188,18 +188,18 @@ pub fn main() Int {
                     send_http(cfd, 204, "No Content", "text/plain", "")
                 } else if req.method == "GET" && req.path == "/health" {
                     let body = "{\"status\":\"ok\",\"engine\":\"pure-taut-std-ai\",\"device\":\""
-                        ++ json_esc(model.device_name()) ++ "\",\"arch\":\"" ++ json_esc(model.arch())
-                        ++ "\",\"layers\":" ++ text.int_to_text(model.n_layers())
-                        ++ ",\"rss_mb\":" ++ text.int_to_text(model.rss_mb()) ++ "}"
+                    ++ json_esc(model.device_name()) ++ "\",\"arch\":\"" ++ json_esc(model.arch())
+                    ++ "\",\"layers\":" ++ text.int_to_text(model.n_layers())
+                    ++ ",\"rss_mb\":" ++ text.int_to_text(model.rss_mb()) ++ "}"
                     send_http(cfd, 200, "OK", "application/json", body)
                 } else if req.method == "GET" && req.path == "/v1/models" {
                     let body = "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ json_esc(model_path)
-                        ++ "\",\"object\":\"model\",\"owned_by\":\"taut-pure-ai\"}]}"
+                    ++ "\",\"object\":\"model\",\"owned_by\":\"taut-pure-ai\"}]}"
                     send_http(cfd, 200, "OK", "application/json", body)
                 } else if req.method == "GET" && req.path == "/metrics" {
                     let body = "taut_llm_requests_total " ++ text.int_to_text(req_count)
-                        ++ "\ntaut_llm_tokens_total " ++ text.int_to_text(total_toks)
-                        ++ "\ntaut_llm_last_tok_per_sec " ++ float_to_text(last_tps) ++ "\n"
+                    ++ "\ntaut_llm_tokens_total " ++ text.int_to_text(total_toks)
+                    ++ "\ntaut_llm_last_tok_per_sec " ++ float_to_text(last_tps) ++ "\n"
                     send_http(cfd, 200, "OK", "text/plain; charset=utf-8", body)
                 } else if req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions") {
                     let (prompt, raw_max, stream) = extract_prompt_and_opts(req.body)
@@ -220,7 +220,7 @@ pub fn main() Int {
                             } else {
                                 let piece = model.detokenize(tok)
                                 let chunk = "data: {\"id\":\"" ++ cid ++ "\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
-                                    ++ json_esc(piece) ++ "\"},\"finish_reason\":null}]}\n\n"
+                                ++ json_esc(piece) ++ "\"},\"finish_reason\":null}]}\n\n"
                                 if !write_all(cfd, chunk) { g = max_toks }
                                 else {
                                     total_toks += 1
@@ -241,10 +241,10 @@ pub fn main() Int {
                         total_toks += len(out.tokens)
                         last_tps = out.tok_per_sec
                         let resp = "{\"id\":\"" ++ cid ++ "\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-                            ++ json_esc(out.text) ++ "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":"
-                            ++ text.int_to_text(out.prompt_tokens) ++ ",\"completion_tokens\":" ++ text.int_to_text(len(out.tokens))
-                            ++ "},\"taut_metrics\":{\"ttft_ms\":" ++ float_to_text(out.ttft_ms)
-                            ++ ",\"tok_per_sec\":" ++ float_to_text(out.tok_per_sec) ++ "}}"
+                        ++ json_esc(out.text) ++ "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":"
+                        ++ text.int_to_text(out.prompt_tokens) ++ ",\"completion_tokens\":" ++ text.int_to_text(len(out.tokens))
+                        ++ "},\"taut_metrics\":{\"ttft_ms\":" ++ float_to_text(out.ttft_ms)
+                        ++ ",\"tok_per_sec\":" ++ float_to_text(out.tok_per_sec) ++ "}}"
                         send_http(cfd, 200, "OK", "application/json", resp)
                     }
                 } else {

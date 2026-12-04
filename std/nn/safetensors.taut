@@ -282,11 +282,11 @@ pub fn safetensors_parse(raw Bytes) Result[SafeTensorsFile, Text] {
             }
         }
         entries = push(entries, SafeTensorEntry {
-            name = tname,
-            dtype = dt,
-            shape = parsed_shape,
-            byte_start = bstart,
-            byte_end = bend,
+                name = tname,
+                dtype = dt,
+                shape = parsed_shape,
+                byte_start = bstart,
+                byte_end = bend,
         })
         pos = p2
     }

@@ -1,12 +1,11 @@
-# Source-built formula template for submission to `Homebrew/homebrew-core`
-# (Formula/t/taut.rb) on the next tagged release (e.g., v0.2.0).
+# Source-built formula template for `Homebrew/homebrew-core` (`Formula/t/taut.rb`).
 #
-# Before opening the PR against Homebrew/homebrew-core:
-#   1. Replace `url` with the final tagged release tarball URL and update `sha256`.
-#   2. Validate locally with:
-#        brew audit --new --strict --online Formula/t/taut.rb
-#        brew install --build-from-source Formula/t/taut.rb
-#        brew test taut
+# Validate locally with:
+#   brew style Formula/t/taut.rb
+#   HOMEBREW_NO_INSTALL_FROM_API=1 brew install --build-from-source taut
+#   brew test taut
+#   brew linkage --test taut
+#   brew audit --strict --new taut
 class Taut < Formula
   desc "Statically verified systems and AI language with zero-GC memory safety"
   homepage "https://taut-lang.github.io/"
@@ -18,12 +17,12 @@ class Taut < Formula
   depends_on "rust" => :build
   depends_on "z3"
 
-  uses_from_macos "curl"
-  uses_from_macos "sqlite"
+  deny_network_access!
 
-  on_linux do
-    depends_on "llvm"
-    depends_on "openssl@3"
+  def fetch
+    # Note: remove `cargo generate-lockfile` starting from v0.3.0+ once Cargo.lock is in release tarballs.
+    system "cargo", "generate-lockfile" unless (buildpath/"Cargo.lock").exist?
+    system "cargo", "fetch", *std_cargo_fetch_args
   end
 
   def install
@@ -31,7 +30,6 @@ class Taut < Formula
     system "cargo", "install", *std_cargo_args(path: "crates/taut-llm")
     system "cargo", "install", *std_cargo_args(path: "crates/taut-dist")
 
-    # Install Taut standard library into share/taut/std (auto-discovered by `taut` via ../share/taut/std)
     pkgshare.install "std"
   end
 
@@ -40,17 +38,16 @@ class Taut < Formula
 
     (testpath/"percent.taut").write <<~TAUT
       import std.core.types
-      import std.math
 
       pub type Percent = Int where 0 <= self && self <= 100
 
       pub pure fn remaining(used Percent) types.NonNegative {
-          math.min(100 - used, 100)
+        100 - used
       }
 
       pub fn main() Int {
-          print(remaining(42))
-          0
+        print(remaining(42))
+        0
       }
     TAUT
 

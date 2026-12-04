@@ -27,7 +27,7 @@ pub pure fn tui_blank_cell() TuiCell {
 }
 
 pub pure fn tui_buffer_new(w Int where 1 <= self && self <= 512, h Int where 1 <= self && self <= 256) TuiBuffer
-    ensures len(result.cells) == w * h
+ensures len(result.cells) == w * h
 {
     let total = w * h
     let cells = list_filled(total, tui_blank_cell())

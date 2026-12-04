@@ -71,9 +71,9 @@ impl[T] ConnPool[T] {
     pub fn acquire_guard(self) Option[PooledConn[T]] {
         match self.acquire() {
             Some(conn) => Some(PooledConn {
-                conn = conn
-                pool = self
-                returned = atomic_new(0)
+                    conn = conn
+                    pool = self
+                    returned = atomic_new(0)
             })
             None => None
         }
@@ -87,9 +87,9 @@ impl[T] ConnPool[T] {
                 Some(conn) => {
                     if is_healthy(conn) {
                         return Some(PooledConn {
-                            conn = conn
-                            pool = self
-                            returned = atomic_new(0)
+                                conn = conn
+                                pool = self
+                                returned = atomic_new(0)
                         })
                     }
                     // Stale connection discarded: decrement active counter without re-enqueuing.

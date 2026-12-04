@@ -267,10 +267,10 @@ pub pure fn ws_decode_frame(buf Bytes, start Int) Result[WsFrame, Text] {
         i += 1
     }
     Ok(WsFrame {
-        fin = fin
-        opcode = opcode
-        masked = masked
-        payload = bytes_to_text(out)
-        consumed = (pos + plen) - start
+            fin = fin
+            opcode = opcode
+            masked = masked
+            payload = bytes_to_text(out)
+            consumed = (pos + plen) - start
     })
 }

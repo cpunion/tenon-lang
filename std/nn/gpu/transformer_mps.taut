@@ -309,12 +309,12 @@ pub pure fn transformer_weights_init(cfg TransformerConfig, seed Int) Transforme
 pub pure fn transformer_param_count(cfg TransformerConfig) Int {
     let kv_dim = cfg.n_kv_heads * cfg.d_head
     let per_layer =
-        cfg.d_model +
-        cfg.d_model * cfg.d_model +
-        kv_dim * cfg.d_model * 2 +
-        cfg.d_model * cfg.d_model +
-        cfg.d_model +
-        cfg.d_ff * cfg.d_model * 3
+    cfg.d_model +
+    cfg.d_model * cfg.d_model +
+    kv_dim * cfg.d_model * 2 +
+    cfg.d_model * cfg.d_model +
+    cfg.d_model +
+    cfg.d_ff * cfg.d_model * 3
     cfg.vocab_size * cfg.d_model * 2 + cfg.d_model + cfg.n_layers * per_layer
 }
 
@@ -363,10 +363,10 @@ pub fn transformer_load_safetensors(cfg TransformerConfig, raw Bytes) Result[Tra
     let final_norm_w = safetensors.safetensors_get_f16(sf, "final_norm_w")?
     let lm_head_w = safetensors.safetensors_get_f16(sf, "lm_head_w")?
     Ok(TransformerWeightsF16 {
-        cfg = cfg,
-        tok_emb = tok_emb, norm1_w = norm1_w, wq = wq, wk = wk, wv = wv, wo = wo,
-        norm2_w = norm2_w, w_gate = w_gate, w_up = w_up, w_down = w_down,
-        final_norm_w = final_norm_w, lm_head_w = lm_head_w,
+            cfg = cfg,
+            tok_emb = tok_emb, norm1_w = norm1_w, wq = wq, wk = wk, wv = wv, wo = wo,
+            norm2_w = norm2_w, w_gate = w_gate, w_up = w_up, w_down = w_down,
+            final_norm_w = final_norm_w, lm_head_w = lm_head_w,
     })
 }
 

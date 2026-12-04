@@ -130,10 +130,10 @@ impl TpuBuffer {
         let rs = text.int_to_text(rows)
         let cs = text.int_to_text(cols)
         let mlir = "module @taut_s8_to_s4 {\n"
-            ++ "  func.func public @main(%w: tensor<" ++ rs ++ "x" ++ cs ++ "xi8>) -> tensor<" ++ rs ++ "x" ++ cs ++ "xi4> {\n"
-            ++ "    %q = stablehlo.convert %w : (tensor<" ++ rs ++ "x" ++ cs ++ "xi8>) -> tensor<" ++ rs ++ "x" ++ cs ++ "xi4>\n"
-            ++ "    return %q : tensor<" ++ rs ++ "x" ++ cs ++ "xi4>\n"
-            ++ "  }\n}\n"
+        ++ "  func.func public @main(%w: tensor<" ++ rs ++ "x" ++ cs ++ "xi8>) -> tensor<" ++ rs ++ "x" ++ cs ++ "xi4> {\n"
+        ++ "    %q = stablehlo.convert %w : (tensor<" ++ rs ++ "x" ++ cs ++ "xi8>) -> tensor<" ++ rs ++ "x" ++ cs ++ "xi4>\n"
+        ++ "    return %q : tensor<" ++ rs ++ "x" ++ cs ++ "xi4>\n"
+        ++ "  }\n}\n"
         var ex = TpuExecutable.compile_mlir(mlir)
         let out = ex.run_many([tmp_s8.handle], rows * cols, TPU_S4)
         tmp_s8.free()
@@ -155,10 +155,10 @@ impl TpuBuffer {
         let rs = text.int_to_text(rows)
         let cs = text.int_to_text(cols)
         let mlir = "module @taut_z_s4_2d {\n"
-            ++ "  func.func public @main() -> tensor<" ++ rs ++ "x" ++ cs ++ "xi4> {\n"
-            ++ "    %z = stablehlo.constant dense<0> : tensor<" ++ rs ++ "x" ++ cs ++ "xi4>\n"
-            ++ "    return %z : tensor<" ++ rs ++ "x" ++ cs ++ "xi4>\n"
-            ++ "  }\n}\n"
+        ++ "  func.func public @main() -> tensor<" ++ rs ++ "x" ++ cs ++ "xi4> {\n"
+        ++ "    %z = stablehlo.constant dense<0> : tensor<" ++ rs ++ "x" ++ cs ++ "xi4>\n"
+        ++ "    return %z : tensor<" ++ rs ++ "x" ++ cs ++ "xi4>\n"
+        ++ "  }\n}\n"
         var ex = TpuExecutable.compile_mlir(mlir)
         let empty List[Int] = []
         let out = ex.run_many(empty, rows * cols, TPU_S4)
@@ -191,10 +191,10 @@ impl TpuBuffer {
         let s1 = text.int_to_text(d1)
         let s2 = text.int_to_text(d2)
         let mlir = "module @taut_z_s4_3d {\n"
-            ++ "  func.func public @main() -> tensor<" ++ s0 ++ "x" ++ s1 ++ "x" ++ s2 ++ "xi4> {\n"
-            ++ "    %z = stablehlo.constant dense<0> : tensor<" ++ s0 ++ "x" ++ s1 ++ "x" ++ s2 ++ "xi4>\n"
-            ++ "    return %z : tensor<" ++ s0 ++ "x" ++ s1 ++ "x" ++ s2 ++ "xi4>\n"
-            ++ "  }\n}\n"
+        ++ "  func.func public @main() -> tensor<" ++ s0 ++ "x" ++ s1 ++ "x" ++ s2 ++ "xi4> {\n"
+        ++ "    %z = stablehlo.constant dense<0> : tensor<" ++ s0 ++ "x" ++ s1 ++ "x" ++ s2 ++ "xi4>\n"
+        ++ "    return %z : tensor<" ++ s0 ++ "x" ++ s1 ++ "x" ++ s2 ++ "xi4>\n"
+        ++ "  }\n}\n"
         var ex = TpuExecutable.compile_mlir(mlir)
         let empty List[Int] = []
         let out = ex.run_many(empty, d0 * d1 * d2, TPU_S4)

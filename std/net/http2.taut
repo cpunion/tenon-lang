@@ -96,11 +96,11 @@ pub pure fn h2_decode_frame(buf Bytes, offset types.NonNegative) Result[H2Frame,
         i += 1
     }
     Ok(H2Frame {
-        frame_type = ftype,
-        flags = flags,
-        stream_id = types.clamp_non_neg(sid),
-        payload = payload,
-        consumed = types.clamp_non_neg(9 + plen),
+            frame_type = ftype,
+            flags = flags,
+            stream_id = types.clamp_non_neg(sid),
+            payload = payload,
+            consumed = types.clamp_non_neg(9 + plen),
     })
 }
 
@@ -181,7 +181,7 @@ pub record H2Header {
 
 /// RFC 7541 §4.1 entry overhead = 32 octets + name + value byte lengths.
 pub pure fn hpack_entry_size(h H2Header) types.Positive
-    ensures result >= 32
+ensures result >= 32
 {
     len(h.name) + len(h.value) + 32
 }
@@ -714,12 +714,12 @@ pub pure fn h2_conn_process_frame(conn H2Connection, frame H2Frame) Result[H2Ste
                     return Err("http2: stream flow-control window overflow")
                 }
                 updated = push(updated, H2Stream {
-                    id = st.id,
-                    state = st.state,
-                    send_window = st.send_window + inc,
-                    recv_window = st.recv_window,
-                    headers = st.headers,
-                    body = st.body,
+                        id = st.id,
+                        state = st.state,
+                        send_window = st.send_window + inc,
+                        recv_window = st.recv_window,
+                        headers = st.headers,
+                        body = st.body,
                 })
             } else {
                 updated = push(updated, st)
@@ -799,12 +799,12 @@ pub pure fn h2_conn_process_frame(conn H2Connection, frame H2Frame) Result[H2Ste
                 }
                 let next_state = if end_stream { StreamHalfClosedRemote } else { st.state }
                 updated = push(updated, H2Stream {
-                    id = st.id,
-                    state = next_state,
-                    send_window = st.send_window,
-                    recv_window = st.recv_window - plen,
-                    headers = st.headers,
-                    body = h2_bytes_concat(st.body, frame.payload),
+                        id = st.id,
+                        state = next_state,
+                        send_window = st.send_window,
+                        recv_window = st.recv_window - plen,
+                        headers = st.headers,
+                        body = h2_bytes_concat(st.body, frame.payload),
                 })
             } else {
                 updated = push(updated, st)
@@ -844,12 +844,12 @@ pub pure fn h2_conn_process_frame(conn H2Connection, frame H2Frame) Result[H2Ste
             let st = conn.streams[i]
             if st.id == frame.stream_id {
                 updated = push(updated, H2Stream {
-                    id = st.id,
-                    state = StreamClosed,
-                    send_window = st.send_window,
-                    recv_window = st.recv_window,
-                    headers = st.headers,
-                    body = st.body,
+                        id = st.id,
+                        state = StreamClosed,
+                        send_window = st.send_window,
+                        recv_window = st.recv_window,
+                        headers = st.headers,
+                        body = st.body,
                 })
             } else {
                 updated = push(updated, st)
@@ -899,12 +899,12 @@ pub pure fn h2_conn_encode_response(
         let st = conn.streams[i]
         if st.id == stream_id {
             updated = push(updated, H2Stream {
-                id = st.id,
-                state = StreamClosed,
-                send_window = st.send_window - blen,
-                recv_window = st.recv_window,
-                headers = st.headers,
-                body = st.body,
+                    id = st.id,
+                    state = StreamClosed,
+                    send_window = st.send_window - blen,
+                    recv_window = st.recv_window,
+                    headers = st.headers,
+                    body = st.body,
             })
         } else {
             updated = push(updated, st)

@@ -643,39 +643,39 @@ impl LLM {
         }
 
         Ok(LLM {
-            ready      = true,
-            err_msg    = "",
-            mmap_buf   = mmap_buf,
-            pipes      = pipes,
-            meta       = meta,
-            embd_off   = embd_off,
-            embd_ty    = embd_ty,
-            lm_off     = lm_off,
-            lm_ty      = lm_ty,
-            all_q8_0   = all_mma,
-            out_norm   = out_norm,
-            rope_freqs = rope_freqs,
-            layers     = layers,
-            b_x        = hal.ai_buf_alloc(max_ctx * d * 4),
-            b_xn       = hal.ai_buf_alloc(max_ctx * d * 4),
-            b_q        = hal.ai_buf_alloc(max_ctx * d * 4),
-            b_k        = hal.ai_buf_alloc(max_ctx * kv_dim * 4),
-            b_v        = hal.ai_buf_alloc(max_ctx * kv_dim * 4),
-            b_qkv      = hal.ai_buf_alloc((d + kv_dim * 2) * 4),
-            b_attn     = hal.ai_buf_alloc(max_ctx * d * 4),
-            b_gate     = hal.ai_buf_alloc(max_ctx * meta.d_ff * 4),
-            b_up       = hal.ai_buf_alloc(max_ctx * meta.d_ff * 4),
-            b_logits   = hal.ai_buf_alloc(meta.vocab_size * 4),
-            b_pv       = hal.ai_buf_alloc(256 * 4),
-            b_pi       = hal.ai_buf_alloc(256 * 4),
-            b_tok      = hal.ai_buf_alloc(16),
-            b_kcache   = hal.ai_buf_alloc(kv_bytes),
-            b_vcache   = hal.ai_buf_alloc(kv_bytes),
-            b_pids     = hal.ai_buf_alloc(max_ctx * 4),
-            b_split    = hal.ai_buf_alloc(sk_elems * 4),
-            b_act_f16  = hal.ai_buf_alloc(max_ctx * meta.d_ff * 2),
-            b_rope_inv = b_rope_inv,
-            max_ctx    = max_ctx,
+                ready      = true,
+                err_msg    = "",
+                mmap_buf   = mmap_buf,
+                pipes      = pipes,
+                meta       = meta,
+                embd_off   = embd_off,
+                embd_ty    = embd_ty,
+                lm_off     = lm_off,
+                lm_ty      = lm_ty,
+                all_q8_0   = all_mma,
+                out_norm   = out_norm,
+                rope_freqs = rope_freqs,
+                layers     = layers,
+                b_x        = hal.ai_buf_alloc(max_ctx * d * 4),
+                b_xn       = hal.ai_buf_alloc(max_ctx * d * 4),
+                b_q        = hal.ai_buf_alloc(max_ctx * d * 4),
+                b_k        = hal.ai_buf_alloc(max_ctx * kv_dim * 4),
+                b_v        = hal.ai_buf_alloc(max_ctx * kv_dim * 4),
+                b_qkv      = hal.ai_buf_alloc((d + kv_dim * 2) * 4),
+                b_attn     = hal.ai_buf_alloc(max_ctx * d * 4),
+                b_gate     = hal.ai_buf_alloc(max_ctx * meta.d_ff * 4),
+                b_up       = hal.ai_buf_alloc(max_ctx * meta.d_ff * 4),
+                b_logits   = hal.ai_buf_alloc(meta.vocab_size * 4),
+                b_pv       = hal.ai_buf_alloc(256 * 4),
+                b_pi       = hal.ai_buf_alloc(256 * 4),
+                b_tok      = hal.ai_buf_alloc(16),
+                b_kcache   = hal.ai_buf_alloc(kv_bytes),
+                b_vcache   = hal.ai_buf_alloc(kv_bytes),
+                b_pids     = hal.ai_buf_alloc(max_ctx * 4),
+                b_split    = hal.ai_buf_alloc(sk_elems * 4),
+                b_act_f16  = hal.ai_buf_alloc(max_ctx * meta.d_ff * 2),
+                b_rope_inv = b_rope_inv,
+                max_ctx    = max_ctx,
         })
     }
 
@@ -931,12 +931,12 @@ impl MoECache {
     }
 
     pub fn acquire(inout self, eid types.NonNegative) types.NonNegative
-        ensures result >= 0 && result < self.n_slots
+    ensures result >= 0 && result < self.n_slots
     {
         let next_clk = self.clock + 1
         var i = 0
         while i < self.n_slots
-            invariant i >= 0
+        invariant i >= 0
         {
             if self.slot_eids[i] == eid {
                 self.slot_stamp[i] = next_clk

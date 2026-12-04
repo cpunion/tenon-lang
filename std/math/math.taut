@@ -111,7 +111,7 @@ pub pure fn div_floor(a Int, b Positive) Int {
 /// Euclidean remainder in `[0, b)` for positive divisor `b`.
 @mem.no_heap
 pub pure fn mod_euclid(a Int, b Positive) NonNegative
-    ensures result < b
+ensures result < b
 {
     let r = a % b
     if r >= 0 {
@@ -151,7 +151,7 @@ pub pure fn trailing_zeros(x Int) NonNegative {
 
 @mem.no_heap
 pub pure fn abs(n Int) Int
-    ensures result >= 0
+ensures result >= 0
 {
     if n < 0 {
         if n == -9223372036854775807 - 1 {
@@ -169,7 +169,7 @@ pub pure fn abs(x Float) Float {
 
 @mem.no_heap
 pub pure fn min(a Int, b Int) Int
-    ensures result <= a && result <= b
+ensures result <= a && result <= b
 {
     if a <= b { a } else { b }
 }
@@ -201,7 +201,7 @@ pub pure fn min(first Float, ...rest Float) Float {
 
 @mem.no_heap
 pub pure fn max(a Int, b Int) Int
-    ensures result >= a && result >= b
+ensures result >= a && result >= b
 {
     if a >= b { a } else { b }
 }
@@ -233,8 +233,8 @@ pub pure fn max(first Float, ...rest Float) Float {
 
 @mem.no_heap
 pub pure fn clamp(x Int, lo Int, hi Int) Int
-    requires lo <= hi
-    ensures result >= lo && result <= hi
+requires lo <= hi
+ensures result >= lo && result <= hi
 {
     if x < lo {
         return lo
@@ -247,7 +247,7 @@ pub pure fn clamp(x Int, lo Int, hi Int) Int
 
 @mem.no_heap
 pub pure fn clamp(x Float, lo Float, hi Float) Float
-    requires lo <= hi
+requires lo <= hi
 {
     if x < lo {
         lo

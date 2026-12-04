@@ -59,7 +59,7 @@ pub record Tensor2D[DType = Float32] {
 /// Const-Generic Dependent-Shape Matrix Type Alias (`Matrix[R, C]` / `Matrix[R, C, DType = Float16]`):
 /// Encodes exact row/column dimensions, backing length, and element DType right in the type signature!
 pub type Matrix[R Int, C Int, DType = Float32] =
-    Tensor2D[DType] where self.rows == R && self.cols == C && len(self.data) == R * C
+Tensor2D[DType] where self.rows == R && self.cols == C && len(self.data) == R * C
 
 /// General N-dimensional dense tensor parameterized by optional element `DType` (defaults to `Float32`).
 pub record NdTensor[DType = Float32] {
@@ -71,18 +71,18 @@ pub record NdTensor[DType = Float32] {
 /// Statically verifies rank (`len(self.shape) == len(Shape)`), exact element count
 /// (`len(self.data) == prod(Shape)`), and element `DType` at compile time!
 pub type Tensor[...Shape Int, DType = Float32] =
-    NdTensor[DType] where len(self.shape) == len(Shape) && len(self.data) == prod(Shape)
+NdTensor[DType] where len(self.shape) == len(Shape) && len(self.data) == prod(Shape)
 
 /// Variadic Dependent-Rank Shape descriptor (`Shape[4]`, `Shape[1, 1, 2, 3, 4]`).
 pub type Shape[...Dims Int] = List[types.Positive] where len(self) == len(Dims)
 
 /// 3D Batched Matrix / Sequence Tensor (`[B, M, N]`, optional `DType = Float32`).
 pub type Tensor3D[B Int, M Int, N Int, DType = Float32] =
-    NdTensor[DType] where len(self.shape) == 3 && len(self.data) == B * M * N
+NdTensor[DType] where len(self.shape) == 3 && len(self.data) == B * M * N
 
 /// 4D Multi-Head Attention Tensor (`[B, Heads, Seq, HeadDim]`, optional `DType = Float32`).
 pub type Tensor4D[B Int, H Int, S Int, D Int, DType = Float32] =
-    NdTensor[DType] where len(self.shape) == 4 && len(self.data) == B * H * S * D
+NdTensor[DType] where len(self.shape) == 4 && len(self.data) == B * H * S * D
 
 /// Compile-time verified 2D Matrix transpose (`[R, C]` -> `[C, R]`, preserves element count `R * C`).
 pub pure fn nd_transpose_2d[DType](
@@ -90,8 +90,8 @@ pub pure fn nd_transpose_2d[DType](
     rows Int where 1 <= self && self <= 4096,
     cols Int where 1 <= self && self <= 4096,
 ) NdTensor[DType]
-    requires len(t.shape) == 2 && len(t.data) == rows * cols
-    ensures len(result.shape) == 2 && len(result.data) == cols * rows
+requires len(t.shape) == 2 && len(t.data) == rows * cols
+ensures len(result.shape) == 2 && len(result.data) == cols * rows
 {
     let total = rows * cols
     var out List[DType] = list_filled(total, t.data[0])
@@ -118,9 +118,9 @@ pub pure fn nd_batch_matmul(
     k Int where 1 <= self && self <= 1024,
     n Int where 1 <= self && self <= 1024,
 ) NdTensor[Float32]
-    requires len(a.shape) == 3 && len(b.shape) == 3
-    requires len(a.data) == batch * m * k && len(b.data) == batch * k * n
-    ensures len(result.shape) == 3 && len(result.data) == batch * m * n
+requires len(a.shape) == 3 && len(b.shape) == 3
+requires len(a.data) == batch * m * k && len(b.data) == batch * k * n
+ensures len(result.shape) == 3 && len(result.data) == batch * m * n
 {
     let total = batch * m * n
     let zero Float32 = 0.0 as Float32
@@ -158,8 +158,8 @@ pub pure fn nd_broadcast_add_last(
     leading Int where 1 <= self && self <= 65536,
     dim Int where 1 <= self && self <= 8192,
 ) NdTensor[Float32]
-    requires len(x.data) == leading * dim && len(bias.data) == dim
-    ensures len(result.shape) == len(x.shape) && len(result.data) == leading * dim
+requires len(x.data) == leading * dim && len(bias.data) == dim
+ensures len(result.shape) == len(x.shape) && len(result.data) == leading * dim
 {
     let total = leading * dim
     let zero Float32 = 0.0 as Float32
@@ -181,7 +181,7 @@ pub pure fn tensor2d_zeros(
     r Int where 1 <= self && self <= 4096,
     c Int where 1 <= self && self <= 4096,
 ) Tensor2D
-    ensures result.rows == r && result.cols == c && len(result.data) == r * c
+ensures result.rows == r && result.cols == c && len(result.data) == r * c
 {
     let n = r * c
     let zero Float32 = 0.0 as Float32
@@ -194,8 +194,8 @@ pub pure fn tensor2d_from_data(
     c Int where 1 <= self && self <= 4096,
     data List[Float32],
 ) Tensor2D
-    requires len(data) == r * c
-    ensures result.rows == r && result.cols == c && len(result.data) == r * c
+requires len(data) == r * c
+ensures result.rows == r && result.cols == c && len(result.data) == r * c
 {
     Tensor2D { rows = r, cols = c, data = data }
 }
@@ -206,8 +206,8 @@ pub pure fn tensor2d_of[DType](
     c Int where 1 <= self && self <= 4096,
     data List[DType],
 ) Tensor2D[DType]
-    requires len(data) == r * c
-    ensures result.rows == r && result.cols == c && len(result.data) == r * c
+requires len(data) == r * c
+ensures result.rows == r && result.cols == c && len(result.data) == r * c
 {
     Tensor2D { rows = r, cols = c, data = data }
 }
@@ -216,7 +216,7 @@ pub pure fn tensor2d_zeros_f16(
     r Int where 1 <= self && self <= 4096,
     c Int where 1 <= self && self <= 4096,
 ) Tensor2D[DType = Float16]
-    ensures result.rows == r && result.cols == c && len(result.data) == r * c
+ensures result.rows == r && result.cols == c && len(result.data) == r * c
 {
     let n = r * c
     let zero Float16 = 0.0 as Float16
@@ -228,7 +228,7 @@ pub pure fn tensor2d_zeros_bf16(
     r Int where 1 <= self && self <= 4096,
     c Int where 1 <= self && self <= 4096,
 ) Tensor2D[DType = BFloat16]
-    ensures result.rows == r && result.cols == c && len(result.data) == r * c
+ensures result.rows == r && result.cols == c && len(result.data) == r * c
 {
     let n = r * c
     let zero BFloat16 = 0.0 as BFloat16
@@ -238,9 +238,9 @@ pub pure fn tensor2d_zeros_bf16(
 
 /// Converts a `Tensor2D[Float32]` to compact 2-byte `Tensor2D[Float16]` (half RAM/VRAM!).
 pub pure fn tensor2d_to_f16(a Tensor2D) Tensor2D[DType = Float16]
-    requires a.rows <= 4096 && a.cols <= 4096
-    requires len(a.data) == a.rows * a.cols
-    ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
+requires a.rows <= 4096 && a.cols <= 4096
+requires len(a.data) == a.rows * a.cols
+ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
     let total = a.rows * a.cols
     let z Float16 = 0.0 as Float16
@@ -255,9 +255,9 @@ pub pure fn tensor2d_to_f16(a Tensor2D) Tensor2D[DType = Float16]
 
 /// Upcasts a `Tensor2D[Float16]` back to `Tensor2D[Float32]`.
 pub pure fn tensor2d_f16_to_f32(a Tensor2D[DType = Float16]) Tensor2D
-    requires a.rows <= 4096 && a.cols <= 4096
-    requires len(a.data) == a.rows * a.cols
-    ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
+requires a.rows <= 4096 && a.cols <= 4096
+requires len(a.data) == a.rows * a.cols
+ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
     let total = a.rows * a.cols
     let z Float32 = 0.0 as Float32
@@ -275,7 +275,7 @@ pub pure fn nd_tensor_from_data[DType](
     shape List[types.Positive],
     data List[DType],
 ) NdTensor[DType]
-    ensures len(result.shape) == len(shape) && len(result.data) == len(data)
+ensures len(result.shape) == len(shape) && len(result.data) == len(data)
 {
     NdTensor { shape = shape, data = data }
 }
@@ -285,7 +285,7 @@ pub pure fn nd_tensor_zeros(
     shape List[types.Positive],
     total Int where 1 <= self && self <= 16777216,
 ) NdTensor
-    ensures len(result.shape) == len(shape) && len(result.data) == total
+ensures len(result.shape) == len(shape) && len(result.data) == total
 {
     let z Float32 = 0.0 as Float32
     let data List[Float32] = list_filled(total, z)
@@ -297,7 +297,7 @@ pub pure fn nd_tensor_zeros_f16(
     shape List[types.Positive],
     total Int where 1 <= self && self <= 16777216,
 ) NdTensor[DType = Float16]
-    ensures len(result.shape) == len(shape) && len(result.data) == total
+ensures len(result.shape) == len(shape) && len(result.data) == total
 {
     let z Float16 = 0.0 as Float16
     let data List[Float16] = list_filled(total, z)
@@ -311,7 +311,7 @@ pub pure fn nd_reshape[DType](
     t NdTensor[DType],
     new_shape List[types.Positive],
 ) NdTensor[DType]
-    ensures len(result.shape) == len(new_shape) && len(result.data) == len(t.data)
+ensures len(result.shape) == len(new_shape) && len(result.data) == len(t.data)
 {
     NdTensor { shape = new_shape, data = t.data }
 }
@@ -319,10 +319,10 @@ pub pure fn nd_reshape[DType](
 /// Verified Matrix Multiplication `C[M, N] = A[M, K] * B[K, N]`.
 /// Statically enforces `a.cols == b.rows` and proves every 2D index access in bounds!
 pub pure fn tensor2d_matmul(a Tensor2D, b Tensor2D) Tensor2D
-    requires a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096
-    requires a.cols == b.rows
-    requires len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
-    ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
+requires a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096
+requires a.cols == b.rows
+requires len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     let total = a.rows * b.cols
     let m = a.rows
@@ -352,10 +352,10 @@ pub pure fn tensor2d_matmul(a Tensor2D, b Tensor2D) Tensor2D
 
 /// Verified elementwise fused `ReLU(A + B)` with dense or one-row bias.
 pub pure fn tensor2d_add_relu(a Tensor2D, b Tensor2D) Tensor2D
-    requires a.rows <= 4096 && a.cols <= 4096
-    requires (b.rows == 1 || a.rows == b.rows) && a.cols == b.cols
-    requires len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
-    ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
+requires a.rows <= 4096 && a.cols <= 4096
+requires (b.rows == 1 || a.rows == b.rows) && a.cols == b.cols
+requires len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
     let total = a.rows * a.cols
     let zero Float32 = 0.0 as Float32
@@ -375,10 +375,10 @@ impl Tensor2D {
     /// Statically proves `self.cols == rhs.rows` (rejects mismatches with `E0440`)
     /// and propagates exact output shape `[self.rows, rhs.cols]` (`Matrix[R, C]`).
     pub pure fn matmul(self, rhs Tensor2D) Tensor2D
-        requires self.rows <= 4096 && self.cols <= 4096 && rhs.cols <= 4096
-        requires self.cols == rhs.rows
-        requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
-        ensures result.rows == self.rows && result.cols == rhs.cols && len(result.data) == self.rows * rhs.cols
+    requires self.rows <= 4096 && self.cols <= 4096 && rhs.cols <= 4096
+    requires self.cols == rhs.rows
+    requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
+    ensures result.rows == self.rows && result.cols == rhs.cols && len(result.data) == self.rows * rhs.cols
     {
         let c = tensor2d_matmul(self, rhs)
         Tensor2D { rows = self.rows, cols = rhs.cols, data = c.data }
@@ -386,10 +386,10 @@ impl Tensor2D {
 
     /// Compile-time shape-verified elementwise addition (`a + b`, supporting `[R, C] + [R, C]` and `[R, C] + [1, C]` broadcast).
     pub pure fn add(self, rhs Tensor2D) Tensor2D
-        requires self.rows <= 4096 && self.cols <= 4096
-        requires (rhs.rows == 1 || self.rows == rhs.rows) && self.cols == rhs.cols
-        requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
-        ensures result.rows == self.rows && result.cols == self.cols && len(result.data) == self.rows * self.cols
+    requires self.rows <= 4096 && self.cols <= 4096
+    requires (rhs.rows == 1 || self.rows == rhs.rows) && self.cols == rhs.cols
+    requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
+    ensures result.rows == self.rows && result.cols == self.cols && len(result.data) == self.rows * self.cols
     {
         let total = self.rows * self.cols
         let zero Float32 = 0.0 as Float32
@@ -405,10 +405,10 @@ impl Tensor2D {
 
     /// Compile-time shape-verified elementwise subtraction (`a - b`, supporting `[R, C] - [R, C]` and `[R, C] - [1, C]` broadcast).
     pub pure fn sub(self, rhs Tensor2D) Tensor2D
-        requires self.rows <= 4096 && self.cols <= 4096
-        requires (rhs.rows == 1 || self.rows == rhs.rows) && self.cols == rhs.cols
-        requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
-        ensures result.rows == self.rows && result.cols == self.cols && len(result.data) == self.rows * self.cols
+    requires self.rows <= 4096 && self.cols <= 4096
+    requires (rhs.rows == 1 || self.rows == rhs.rows) && self.cols == rhs.cols
+    requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
+    ensures result.rows == self.rows && result.cols == self.cols && len(result.data) == self.rows * self.cols
     {
         let total = self.rows * self.cols
         let zero Float32 = 0.0 as Float32
@@ -424,10 +424,10 @@ impl Tensor2D {
 
     /// Compile-time shape-verified elementwise Hadamard product (`a * b`, supporting `[R, C] * [R, C]` and `[R, C] * [1, C]` broadcast).
     pub pure fn mul(self, rhs Tensor2D) Tensor2D
-        requires self.rows <= 4096 && self.cols <= 4096
-        requires (rhs.rows == 1 || self.rows == rhs.rows) && self.cols == rhs.cols
-        requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
-        ensures result.rows == self.rows && result.cols == self.cols && len(result.data) == self.rows * self.cols
+    requires self.rows <= 4096 && self.cols <= 4096
+    requires (rhs.rows == 1 || self.rows == rhs.rows) && self.cols == rhs.cols
+    requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
+    ensures result.rows == self.rows && result.cols == self.cols && len(result.data) == self.rows * self.cols
     {
         let total = self.rows * self.cols
         let zero Float32 = 0.0 as Float32
@@ -502,9 +502,9 @@ pure fn _tg_cos_f64(x Float) Float {
 }
 
 pure fn _tg_gqa_attention_impl[DType](q Tensor2D[DType], k Tensor2D[DType], v Tensor2D[DType]) Tensor2D[DType]
-    requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
-    requires len(q.data) == q.rows * q.cols
-    ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
+requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
+requires len(q.data) == q.rows * q.cols
+ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
 {
     let s = q.rows
     let dq = q.cols
@@ -575,8 +575,8 @@ pure fn _tg_gqa_attention_impl[DType](q Tensor2D[DType], k Tensor2D[DType], v Te
 /// Row-wise weighted RMS normalization with epsilon 1e-5. Accumulate narrow
 /// floating-point inputs in Float32 and Float64 inputs in Float64.
 pub pure fn tg_rmsnorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DType]
-    requires nw.rows == 1 && nw.cols == x.cols && len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
+requires nw.rows == 1 && nw.cols == x.cols && len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
     let count = x.rows * x.cols
     var out List[DType] = list_filled(count, x.data[0])
@@ -628,8 +628,8 @@ pub pure fn tg_rmsnorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DT
 /// [Host CPU: Implemented for Float32 / Float / Float64 / Float16 / BFloat16; non-float fails explicitly]
 /// Exact dense 2D matrix multiplication `C[M, N] = A[M, K] @ B[K, N]` (FP64 accumulation -> `DType`).
 pub pure fn tg_matmul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
-    requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
-    ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
+requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     let m = a.rows
     let k = a.cols
@@ -664,8 +664,8 @@ pub pure fn tg_matmul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DTyp
 /// Dense floating-point / integer weights execute via exact CPU host reference; packed GPU-only
 /// superblocks (`Q4_0`, `Int4`) fail explicitly via `tg_host_unsupported("tg_qmatmul")` on CPU.
 pub pure fn tg_qmatmul[ActDType, WeightDType](a Tensor2D[ActDType], b Tensor2D[WeightDType]) Tensor2D[ActDType]
-    requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
-    ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
+requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     let m = a.rows
     let k = a.cols
@@ -699,8 +699,8 @@ pub pure fn tg_qmatmul[ActDType, WeightDType](a Tensor2D[ActDType], b Tensor2D[W
 
 /// Declarative Rotary Position Embedding (RoPE) with exact CPU reference matching Metal/IREE shaders.
 pub pure fn tg_rope[DType](x Tensor2D[DType]) Tensor2D[DType]
-    requires len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
+requires len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
     let rows = x.rows
     let cols = x.cols
@@ -740,17 +740,17 @@ pub pure fn tg_rope[DType](x Tensor2D[DType]) Tensor2D[DType]
 
 /// Declarative Grouped-Query Attention (GQA) with exact causal CPU reference matching GPU shaders.
 pub pure fn tg_gqa_attention[DType](q Tensor2D[DType], k Tensor2D[DType], v Tensor2D[DType]) Tensor2D[DType]
-    requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
-    requires len(q.data) == q.rows * q.cols
-    ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
+requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
+requires len(q.data) == q.rows * q.cols
+ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
 {
     _tg_gqa_attention_impl(q, k, v)
 }
 
 /// Dense floating-point CPU reference for SwiGLU (`SiLU(gate) * up`).
 pub pure fn tg_swiglu[DType](gate Tensor2D[DType], up Tensor2D[DType]) Tensor2D[DType]
-    requires gate.rows == up.rows && gate.cols == up.cols && len(gate.data) == gate.rows * gate.cols
-    ensures result.rows == gate.rows && result.cols == gate.cols && len(result.data) == gate.rows * gate.cols
+requires gate.rows == up.rows && gate.cols == up.cols && len(gate.data) == gate.rows * gate.cols
+ensures result.rows == gate.rows && result.cols == gate.cols && len(result.data) == gate.rows * gate.cols
 {
     let count = gate.rows * gate.cols
     var out List[DType] = list_filled(count, gate.data[0])
@@ -772,8 +772,8 @@ pub pure fn tg_swiglu[DType](gate Tensor2D[DType], up Tensor2D[DType]) Tensor2D[
 
 /// Dense floating-point CPU reference.
 pub pure fn tg_add[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
-    requires (a.rows == b.rows || b.rows == 1) && a.cols == b.cols && len(a.data) == a.rows * a.cols
-    ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
+requires (a.rows == b.rows || b.rows == 1) && a.cols == b.cols && len(a.data) == a.rows * a.cols
+ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
     let count = a.rows * a.cols
     var data List[DType] = list_filled(count, a.data[0])
@@ -794,8 +794,8 @@ pub pure fn tg_add[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
 
 /// Dense floating-point CPU reference for elementwise multiplication.
 pub pure fn tg_mul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
-    requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
-    ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
+requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
+ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
     let count = a.rows * a.cols
     var data List[DType] = list_filled(count, a.data[0])
@@ -815,8 +815,8 @@ pub pure fn tg_mul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
 
 /// Dense floating-point CPU reference for SiLU (`x / (1 + exp(-x))`).
 pub pure fn tg_silu[DType](x Tensor2D[DType]) Tensor2D[DType]
-    requires len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
+requires len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
     let count = x.rows * x.cols
     var data List[DType] = list_filled(count, x.data[0])
@@ -833,8 +833,8 @@ pub pure fn tg_silu[DType](x Tensor2D[DType]) Tensor2D[DType]
 
 /// Dense floating-point CPU reference.
 pub pure fn tg_relu[DType](x Tensor2D[DType]) Tensor2D[DType]
-    requires len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
+requires len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
     let count = x.rows * x.cols
     var data List[DType] = list_filled(count, x.data[0])
@@ -851,8 +851,8 @@ pub pure fn tg_relu[DType](x Tensor2D[DType]) Tensor2D[DType]
 
 /// Dense floating-point CPU reference for tanh-approx GELU.
 pub pure fn tg_gelu[DType](x Tensor2D[DType]) Tensor2D[DType]
-    requires len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
+requires len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
     let count = x.rows * x.cols
     var data List[DType] = list_filled(count, x.data[0])
@@ -872,8 +872,8 @@ pub pure fn tg_gelu[DType](x Tensor2D[DType]) Tensor2D[DType]
 
 /// Dense floating-point CPU reference for elementwise subtraction.
 pub pure fn tg_sub[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
-    requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
-    ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
+requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
+ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
     let count = a.rows * a.cols
     var data List[DType] = list_filled(count, a.data[0])
@@ -894,8 +894,8 @@ pub pure fn tg_sub[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
 /// Dense floating-point CPU reference for elementwise scaling. Float64 tensors retain the full scalar precision.
 /// For narrower tensors, the factor uses the Float32 representation carried by Tile-IR.
 pub pure fn tg_scale[DType](x Tensor2D[DType], factor Float) Tensor2D[DType]
-    requires len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
+requires len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
     let count = x.rows * x.cols
     var data List[DType] = list_filled(count, x.data[0])
@@ -920,8 +920,8 @@ pub pure fn tg_scale[DType](x Tensor2D[DType], factor Float) Tensor2D[DType]
 
 /// Dense floating-point CPU reference for row-wise weighted LayerNorm (`eps = 1e-5`).
 pub pure fn tg_layernorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DType]
-    requires nw.rows == 1 && nw.cols == x.cols && len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
+requires nw.rows == 1 && nw.cols == x.cols && len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
     let count = x.rows * x.cols
     var out List[DType] = list_filled(count, x.data[0])
@@ -962,8 +962,8 @@ pub pure fn tg_layernorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[
 
 /// Dense floating-point CPU reference for numerically stable row-wise Softmax.
 pub pure fn tg_softmax[DType](x Tensor2D[DType]) Tensor2D[DType]
-    requires len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
+requires len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
     let count = x.rows * x.cols
     var out List[DType] = list_filled(count, x.data[0])
@@ -999,8 +999,8 @@ pub pure fn tg_softmax[DType](x Tensor2D[DType]) Tensor2D[DType]
 
 /// Dense CPU reference for 2D Matrix Transpose (`[R, C] -> [C, R]`).
 pub pure fn tg_transpose[DType](x Tensor2D[DType]) Tensor2D[DType]
-    requires len(x.data) == x.rows * x.cols
-    ensures result.rows == x.cols && result.cols == x.rows && len(result.data) == x.rows * x.cols
+requires len(x.data) == x.rows * x.cols
+ensures result.rows == x.cols && result.cols == x.rows && len(result.data) == x.rows * x.cols
 {
     let count = x.rows * x.cols
     var out List[DType] = list_filled(count, x.data[0])
@@ -1018,16 +1018,16 @@ pub pure fn tg_transpose[DType](x Tensor2D[DType]) Tensor2D[DType]
 
 /// Dense floating-point CPU reference for 1x1 / im2col Conv2d (`x @ w`).
 pub pure fn tg_conv2d[DType](x Tensor2D[DType], w Tensor2D[DType]) Tensor2D[DType]
-    requires x.cols == w.rows && len(x.data) == x.rows * x.cols && len(w.data) == w.rows * w.cols
-    ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
+requires x.cols == w.rows && len(x.data) == x.rows * x.cols && len(w.data) == w.rows * w.cols
+ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
 {
     tg_matmul(x, w)
 }
 
 /// Dense floating-point CPU reference for Ragged-Batch MatMul (`valid_pct` packed tokens).
 pub pure fn tg_ragged_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], valid_pct Int) Tensor2D[DType]
-    requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
-    ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
+requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     valid_pct
     tg_matmul(a, b)
@@ -1035,8 +1035,8 @@ pub pure fn tg_ragged_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], valid_
 
 /// Dense floating-point CPU reference for Structured Block-Sparse MatMul.
 pub pure fn tg_block_sparse_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], density_pct Int, block_size Int) Tensor2D[DType]
-    requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
-    ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
+requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     density_pct
     block_size
@@ -1045,9 +1045,9 @@ pub pure fn tg_block_sparse_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], 
 
 /// Dense floating-point CPU reference for Paged KV-Cache Attention (exact equivalence to GQA).
 pub pure fn tg_paged_attention[DType](q Tensor2D[DType], k Tensor2D[DType], v Tensor2D[DType]) Tensor2D[DType]
-    requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
-    requires len(q.data) == q.rows * q.cols
-    ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
+requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
+requires len(q.data) == q.rows * q.cols
+ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
 {
     _tg_gqa_attention_impl(q, k, v)
 }
@@ -1059,10 +1059,10 @@ pub pure fn tg_qkv_proj[DType](
     wk Tensor2D[DType],
     wv Tensor2D[DType],
 ) Tensor2D[DType]
-    requires x.cols == wq.rows && x.cols == wk.rows && x.cols == wv.rows
-    requires wq.cols == wk.cols && wk.cols == wv.cols
-    requires len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == wq.cols * 3 && len(result.data) == x.rows * wq.cols * 3
+requires x.cols == wq.rows && x.cols == wk.rows && x.cols == wv.rows
+requires wq.cols == wk.cols && wk.cols == wv.cols
+requires len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == wq.cols * 3 && len(result.data) == x.rows * wq.cols * 3
 {
     let m = x.rows
     let k = x.cols
@@ -1108,11 +1108,11 @@ pub pure fn tg_adamw_step[DType](
     m Tensor2D[DType],
     v Tensor2D[DType],
 ) Tensor2D[DType]
-    requires param.rows == grad.rows && param.cols == grad.cols
-    requires param.rows == m.rows && param.cols == m.cols
-    requires param.rows == v.rows && param.cols == v.cols
-    requires len(param.data) == param.rows * param.cols
-    ensures result.rows == param.rows && result.cols == param.cols && len(result.data) == param.rows * param.cols
+requires param.rows == grad.rows && param.cols == grad.cols
+requires param.rows == m.rows && param.cols == m.cols
+requires param.rows == v.rows && param.cols == v.cols
+requires len(param.data) == param.rows * param.cols
+ensures result.rows == param.rows && result.cols == param.cols && len(result.data) == param.rows * param.cols
 {
     let count = param.rows * param.cols
     var out List[DType] = list_filled(count, param.data[0])
@@ -1140,8 +1140,8 @@ pub pure fn tg_cross_entropy[DType](
     logits Tensor2D[DType],
     targets Tensor2D[DType],
 ) Tensor2D[DType]
-    requires logits.rows == targets.rows && targets.cols == 1 && len(logits.data) == logits.rows * logits.cols
-    ensures result.rows == logits.rows && result.cols == logits.cols && len(result.data) == logits.rows * logits.cols
+requires logits.rows == targets.rows && targets.cols == 1 && len(logits.data) == logits.rows * logits.cols
+ensures result.rows == logits.rows && result.cols == logits.cols && len(result.data) == logits.rows * logits.cols
 {
     let probs = tg_softmax(logits)
     let count = logits.rows * logits.cols
@@ -1174,9 +1174,9 @@ pub pure fn tg_amp_matmul[DType](
     nw Tensor2D[DType],
     w Tensor2D[DType],
 ) Tensor2D[DType]
-    requires nw.rows == 1 && nw.cols == x.cols && x.cols == w.rows
-    requires len(x.data) == x.rows * x.cols && len(w.data) == w.rows * w.cols
-    ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
+requires nw.rows == 1 && nw.cols == x.cols && x.cols == w.rows
+requires len(x.data) == x.rows * x.cols && len(w.data) == w.rows * w.cols
+ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
 {
     let norm = tg_rmsnorm(x, nw)
     tg_matmul(norm, w)
@@ -1184,8 +1184,8 @@ pub pure fn tg_amp_matmul[DType](
 
 /// Dense floating-point CPU reference for dynamic-shape MatMul (delegates to exact `tg_matmul`).
 pub pure fn tg_dyn_matmul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
-    requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
-    ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
+requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     tg_matmul(a, b)
 }
@@ -1198,8 +1198,8 @@ pub pure fn tg_conv2d_3x3[DType](
     in_h Int,
     in_w Int,
 ) Tensor2D[DType]
-    requires x.rows == in_h * in_w && w.rows == x.cols * 9 && len(x.data) == x.rows * x.cols
-    ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
+requires x.rows == in_h * in_w && w.rows == x.cols * 9 && len(x.data) == x.rows * x.cols
+ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
 {
     let cin = x.cols
     let cout = w.cols
@@ -1253,8 +1253,8 @@ pub pure fn tg_conv2d_3x3[DType](
 
 /// Dense floating-point CPU reference for Associative Scan (`h_t = a_t * h_{t-1} + b_t` along columns per row).
 pub pure fn tg_scan[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
-    requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
-    ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
+requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
+ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
     let count = a.rows * a.cols
     var out List[DType] = list_filled(count, a.data[0])

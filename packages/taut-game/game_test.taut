@@ -81,12 +81,12 @@ fn test_game_math_no_heap_alloc_ecs_and_collisions() {
 
     // 6. Contiguous SoA Archetype ECS batch physics integration
     let tbl0 = ArchetypePhysicsTable.new()
-        .spawn(0.0, 10.0, 0.0, 2.0, 0.0, 0.0, 1.0, 0.5)
-        .spawn(5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    .spawn(0.0, 10.0, 0.0, 2.0, 0.0, 0.0, 1.0, 0.5)
+    .spawn(5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     assert tbl0.count() == 2
     if len(tbl0.px) == 2 && len(tbl0.py) == 2 && len(tbl0.pz) == 2 &&
-        len(tbl0.vx) == 2 && len(tbl0.vy) == 2 && len(tbl0.vz) == 2 &&
-        len(tbl0.inv_mass) == 2 && len(tbl0.radius) == 2 {
+    len(tbl0.vx) == 2 && len(tbl0.vy) == 2 && len(tbl0.vz) == 2 &&
+    len(tbl0.inv_mass) == 2 && len(tbl0.radius) == 2 {
         let tbl1 = tbl0.integrate_all(0.5, -10.0)
         // Dynamic entity 0: vy = -5.0, py = 10.0 + (-5.0)*0.5 = 7.5, px = 1.0; static entity 1 unchanged
         assert math.abs(tbl1.px[0] - 1.0) < 0.001 && math.abs(tbl1.py[0] - 7.5) < 0.001
@@ -148,8 +148,8 @@ fn test_game_math_no_heap_alloc_ecs_and_collisions() {
     }
     let scene_phys = ArchetypePhysicsTable.new().spawn(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.2)
     if len(scene_phys.px) == 1 && len(scene_phys.py) == 1 && len(scene_phys.pz) == 1 &&
-        len(scene_phys.vx) == 1 && len(scene_phys.vy) == 1 && len(scene_phys.vz) == 1 &&
-        len(scene_phys.inv_mass) == 1 && len(scene_phys.radius) == 1 {
+    len(scene_phys.vx) == 1 && len(scene_phys.vy) == 1 && len(scene_phys.vz) == 1 &&
+    len(scene_phys.inv_mass) == 1 && len(scene_phys.radius) == 1 {
         match render_verified_pbr_frame(16, 16, mat, sun, scene_phys, 0.016) {
             Ok(frame) => {
                 assert frame.width == 16 && frame.height == 16

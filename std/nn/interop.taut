@@ -119,16 +119,16 @@ pub record OnnxNodeDesc {
 
 pure fn onnx_op_supported(op Text) Bool {
     op == "MatMul" ||
-        op == "Gemm" ||
-        op == "Add" ||
-        op == "Mul" ||
-        op == "Relu" ||
-        op == "Gelu" ||
-        op == "Softmax" ||
-        op == "LayerNormalization" ||
-        op == "RMSNormalization" ||
-        op == "QuantizeLinear" ||
-        op == "DequantizeLinear"
+    op == "Gemm" ||
+    op == "Add" ||
+    op == "Mul" ||
+    op == "Relu" ||
+    op == "Gelu" ||
+    op == "Softmax" ||
+    op == "LayerNormalization" ||
+    op == "RMSNormalization" ||
+    op == "QuantizeLinear" ||
+    op == "DequantizeLinear"
 }
 
 /// Validates an ONNX graph against Taut's supported opset window and quantization metadata contract.

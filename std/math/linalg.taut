@@ -210,10 +210,10 @@ pub pure fn lu_solve(a List[Float], b List[Float], n types.Positive) Result[Solv
 
     let (scaled, max_abs) = solve_scaled_residual(a, x, b, n)
     Ok(SolveResult {
-        x = x,
-        scaled_residual = scaled,
-        max_abs_residual = max_abs,
-        min_pivot = min_piv,
+            x = x,
+            scaled_residual = scaled,
+            max_abs_residual = max_abs,
+            min_pivot = min_piv,
     })
 }
 
@@ -280,9 +280,9 @@ pub pure fn cholesky_solve(a List[Float], b List[Float], n types.Positive) Resul
     }
     let (scaled, max_abs) = solve_scaled_residual(a, x, b, n)
     Ok(SolveResult {
-        x = x,
-        scaled_residual = scaled,
-        max_abs_residual = max_abs,
-        min_pivot = min_piv,
+            x = x,
+            scaled_residual = scaled,
+            max_abs_residual = max_abs,
+            min_pivot = min_piv,
     })
 }

@@ -67,9 +67,9 @@ pub pure fn sse_parse_stream(raw Text) List[SseEvent] {
             if len(line) == 0 {
                 if has_data {
                     out = push(out, SseEvent {
-                        event = cur_event
-                        id = cur_id
-                        data = cur_data
+                            event = cur_event
+                            id = cur_id
+                            data = cur_data
                     })
                     cur_event = ""
                     cur_id = ""
@@ -95,9 +95,9 @@ pub pure fn sse_parse_stream(raw Text) List[SseEvent] {
     }
     if has_data {
         out = push(out, SseEvent {
-            event = cur_event
-            id = cur_id
-            data = cur_data
+                event = cur_event
+                id = cur_id
+                data = cur_data
         })
     }
     out
