@@ -177,7 +177,18 @@ int64_t tn_gpu_lib_compile(int64_t msl_cstr) {
         if (!g_dev || !msl_cstr) return 0;
         NSString* src = [NSString stringWithUTF8String:(const char*)(uintptr_t)msl_cstr];
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeFast;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+        }
+#else
         opts.fastMathEnabled = YES;
+#endif
         NSError* err = nil;
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:opts error:&err];
         if (!lib) {
