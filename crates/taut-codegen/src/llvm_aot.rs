@@ -430,6 +430,101 @@ pub fn compile_to_native_binary(
     compile_with_options(program, output_path, &opts)
 }
 
+fn runtime_c_templates_digest() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| {
+        sha256_hex_parts(&[
+            env!("CARGO_PKG_VERSION").as_bytes(),
+            TAUT_AOT_RUNTIME_C.as_bytes(),
+            TAUT_AOT_SYSTEMS_CORE_C.as_bytes(),
+            TAUT_AOT_SYNC_C.as_bytes(),
+            TAUT_AOT_NET_C.as_bytes(),
+            TAUT_AOT_OS_C.as_bytes(),
+            TAUT_AOT_HTTP_C.as_bytes(),
+            TAUT_AOT_MAIN_CLI_C.as_bytes(),
+            TAUT_AOT_MAIN_STATS_C.as_bytes(),
+        ])
+    })
+}
+
+fn compute_fast_whole_build_key(program: &Program, opts: &BuildOptions, opt_flag: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"fastbin-v1\x00");
+    h.update(runtime_c_templates_digest().as_bytes());
+    h.update(b"\x00");
+    h.update(taut_verify::program_full_hash(program).as_bytes());
+    h.update(b"\x00");
+    let opts_sig = format!(
+        "opt={}|kind={:?}|dbg={}|size={}|strip={}|chk_ov={}|triple={:?}|rt={:?}|sysroot={:?}|linker={:?}|L={:?}|l={:?}|safe={:?}|noov={:?}|nesc={:?}|stack={:?}|lum={:?}",
+        opt_flag,
+        opts.output_kind,
+        opts.debug_info,
+        opts.optimize_size,
+        opts.strip_symbols,
+        opts.checked_overflow,
+        opts.target_triple,
+        opts.resolved_target,
+        opts.sysroot,
+        opts.linker,
+        opts.link_dirs,
+        opts.link_libs,
+        opts.proved_safe_indices,
+        opts.proved_no_overflow,
+        opts.non_escaping_vars,
+        opts.stack_promotable_vars,
+        opts.last_use_move_spans,
+    );
+    h.update(opts_sig.as_bytes());
+    h.update(b"\x00");
+
+    // Hash contents of every companion C/ObjC source file (`@ffi.c_src` and `extra_c_sources`)
+    let target_os_tag = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    };
+    let mut c_sources: Vec<PathBuf> = Vec::new();
+    for item in &program.items {
+        let (attrs_opt, span_fid) = match item {
+            Item::ExternFn(e) => (Some(&e.attrs), e.span.file_id),
+            Item::Fn(f) => (Some(&f.attrs), f.span.file_id),
+            Item::Record(r) => (Some(&r.attrs), r.span.file_id),
+            _ => (None, 0),
+        };
+        if let Some(attrs) = attrs_opt {
+            let src_dir = program
+                .source_files
+                .get(span_fid as usize)
+                .and_then(|sf| Path::new(sf).parent().map(|p| p.to_path_buf()));
+            for rel in taut_syntax::layout::extract_c_sources_for_os(attrs, target_os_tag) {
+                let candidate = if let Some(dir) = &src_dir {
+                    let p = dir.join(&rel);
+                    if p.exists() { p } else { PathBuf::from(&rel) }
+                } else {
+                    PathBuf::from(&rel)
+                };
+                let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
+                if !c_sources.contains(&canon) {
+                    c_sources.push(canon);
+                }
+            }
+        }
+    }
+    for csrc in &opts.extra_c_sources {
+        let canon = fs::canonicalize(csrc).unwrap_or_else(|_| csrc.clone());
+        if !c_sources.contains(&canon) {
+            c_sources.push(canon);
+        }
+    }
+    let mut visited = BTreeSet::new();
+    for csrc in &c_sources {
+        hash_c_source_tree(csrc, &mut visited, &mut h);
+    }
+    format!("{:x}", h.finalize())
+}
+
 pub fn compile_with_options(
     program: &Program,
     output_path: &Path,
@@ -468,6 +563,65 @@ pub fn compile_with_options(
         && opts.emit_ll_path.is_none()
         && opts.pgo_gen.is_none()
         && opts.pgo_use.is_none();
+
+    let fast_opt_flag = if opts.optimize_size {
+        "-Oz"
+    } else {
+        match opts.opt_level.as_str() {
+            "O0" | "-O0" => "-O0",
+            "O1" | "-O1" => "-O1",
+            "O2" | "-O2" => "-O2",
+            "Os" | "-Os" => "-Os",
+            "Oz" | "-Oz" => "-Oz",
+            _ => "-O3",
+        }
+    };
+
+    // Whole-build fast-path cache: when program AST, MIR hints, build flags & companion C sources
+    // are 100% unchanged, skip `lower_interfaces`, LLVM IR emission, `clang -c`, and linking!
+    let fast_bin_paths: Option<(PathBuf, PathBuf)> = if split_by_package {
+        resolve_build_cache_dir(opts).map(|cd| {
+            let _ = fs::create_dir_all(&cd);
+            let fkey = compute_fast_whole_build_key(program, opts, fast_opt_flag);
+            (
+                cd.join(format!("fastbin_v1_{}.out", &fkey[..24])),
+                cd.join(format!("fastbin_v1_{}.meta", &fkey[..24])),
+            )
+        })
+    } else {
+        None
+    };
+    if let Some((ref fbin, ref fmeta)) = fast_bin_paths
+        && fbin.is_file()
+        && fmeta.is_file()
+    {
+        if let Ok(meta_txt) = fs::read_to_string(fmeta) {
+            let mut parts = meta_txt.split_whitespace();
+            if let (Some(ir_s), Some(units_s)) = (parts.next(), parts.next())
+                && let (Ok(ir_bytes), Ok(total_units)) =
+                    (ir_s.parse::<usize>(), units_s.parse::<usize>())
+            {
+                if let Some(parent) = output_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::copy(fbin, output_path).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(output_path, fs::Permissions::from_mode(0o755));
+                }
+                let binary_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+                return Ok(BuildArtifact {
+                    output_path: output_path.display().to_string(),
+                    llvm_ir_bytes: ir_bytes,
+                    binary_bytes,
+                    opt_level: fast_opt_flag.to_string(),
+                    cached_objects: total_units.max(1),
+                    compiled_objects: 0,
+                });
+            }
+        }
+    }
 
     let ir_units = emit_llvm_ir_units_with_build_options(program, opts, split_by_package)?;
     let total_ir_bytes: usize = ir_units.iter().map(|(_, u)| u.len()).sum();
@@ -1306,6 +1460,18 @@ pub fn compile_with_options(
         let _ = fs::remove_file(p);
     }
     res?;
+
+    if let Some((ref fbin, ref fmeta)) = fast_bin_paths {
+        let total_units = (cached_objects + compiled_objects).max(1);
+        let tmp_fb = fbin.with_extension(format!("{}.{}.tmp", pid, seq));
+        if fs::copy(output_path, &tmp_fb).is_ok() {
+            let _ = fs::rename(&tmp_fb, fbin);
+            let tmp_fm = fmeta.with_extension(format!("{}.{}.tmp", pid, seq));
+            if fs::write(&tmp_fm, format!("{} {}", total_ir_bytes, total_units)).is_ok() {
+                let _ = fs::rename(&tmp_fm, fmeta);
+            }
+        }
+    }
 
     let binary_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     Ok(BuildArtifact {
