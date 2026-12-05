@@ -21,9 +21,7 @@ fn is_fresh_alloc_expr(
 ) -> bool {
     match &e.kind {
         ExprKind::List(_) => true,
-        ExprKind::RecordLit { name, .. } => {
-            records.get(name).is_some_and(|l| l.c_layout.is_none())
-        }
+        ExprKind::RecordLit { name, .. } => records.contains_key(name),
         ExprKind::Call { callee, .. } => matches!(
             &callee.kind,
             ExprKind::Ident(f)

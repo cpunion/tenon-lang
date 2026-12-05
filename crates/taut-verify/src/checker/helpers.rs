@@ -2287,6 +2287,11 @@ impl CheckerCtx {
         // `inout` escape, soundly synthesize `v >= lo` (e.g. `var p = 2; while p*p <= limit { ...; p += 1 }`
         // -> `p >= 2`, and `var m = p*p; while m <= limit { flags[m] = 0; m += p }` -> `m >= 0`)!
         self.synthesize_monotonic_step_invariants(body, mutated, pre_env, cond.span, &mut out);
+        // Monotonic countdown loop invariant synthesis (zero-annotation reverse loops):
+        // For any mutated variable `v` whose ONLY updates inside `body` are `v -= step` (or
+        // `v = v - step`) with loop-invariant non-negative `step >= 0` and no `inout` escape,
+        // soundly preserve every entry upper bound (`v <= hi`, `v < n`, `v < len(xs)`, `v <= len(xs)`).
+        self.synthesize_monotonic_dec_invariants(body, mutated, pre_env, cond.span, &mut out);
         out
     }
 
@@ -2471,6 +2476,245 @@ impl CheckerCtx {
                 span: sp,
             };
             out.push(inv_ge);
+        }
+    }
+
+    fn synthesize_monotonic_dec_invariants(
+        &self,
+        body: &Block,
+        mutated: &BTreeSet<String>,
+        pre_env: &L0Env,
+        sp: Span,
+        out: &mut Vec<Expr>,
+    ) {
+        fn check_block_dec(
+            blk: &Block,
+            v: &str,
+            mutated: &BTreeSet<String>,
+            pre_env: &L0Env,
+            saw_dec: &mut bool,
+        ) -> bool {
+            for s in &blk.stmts {
+                match s {
+                    Stmt::Assign { target, op, value, .. } => {
+                        if let ExprKind::Ident(lhs) = &target.kind {
+                            if lhs == v {
+                                match op {
+                                    AssignOp::SubSet => {
+                                        if mutated.iter().any(|m| expr_mentions_ident(value, m)) {
+                                            return false;
+                                        }
+                                        if pre_env.eval_abs_int(value, None).interval.min < 0 {
+                                            return false;
+                                        }
+                                        *saw_dec = true;
+                                    }
+                                    AssignOp::Set => {
+                                        if let ExprKind::Binary { op: BinOp::Sub, left, right } = &value.kind {
+                                            if !matches!(&left.kind, ExprKind::Ident(s) if s == v) {
+                                                return false;
+                                            }
+                                            if mutated.iter().any(|m| expr_mentions_ident(right, m)) {
+                                                return false;
+                                            }
+                                            if pre_env.eval_abs_int(right, None).interval.min < 0 {
+                                                return false;
+                                            }
+                                            *saw_dec = true;
+                                        } else {
+                                            return false;
+                                        }
+                                    }
+                                    _ => return false,
+                                }
+                            }
+                        }
+                        if !check_expr_no_escape_dec(value, v, mutated, pre_env, saw_dec) {
+                            return false;
+                        }
+                    }
+                    Stmt::Let { value, .. } => {
+                        if !check_expr_no_escape_dec(value, v, mutated, pre_env, saw_dec) {
+                            return false;
+                        }
+                    }
+                    Stmt::Expr { expr, .. } => {
+                        if !check_expr_no_escape_dec(expr, v, mutated, pre_env, saw_dec) {
+                            return false;
+                        }
+                    }
+                    Stmt::While { cond, body: wb, .. } => {
+                        if !check_expr_no_escape_dec(cond, v, mutated, pre_env, saw_dec)
+                            || !check_block_dec(wb, v, mutated, pre_env, saw_dec)
+                        {
+                            return false;
+                        }
+                    }
+                    Stmt::For { iter, body: fb, .. } => {
+                        if !check_expr_no_escape_dec(iter, v, mutated, pre_env, saw_dec)
+                            || !check_block_dec(fb, v, mutated, pre_env, saw_dec)
+                        {
+                            return false;
+                        }
+                    }
+                    Stmt::Mutate { target, body: mb, .. } => {
+                        if target == v || !check_block_dec(mb, v, mutated, pre_env, saw_dec) {
+                            return false;
+                        }
+                    }
+                    Stmt::Phase { body: pb, .. } => {
+                        if !check_block_dec(pb, v, mutated, pre_env, saw_dec) {
+                            return false;
+                        }
+                    }
+                    Stmt::Return { value: Some(e), .. } => {
+                        if !check_expr_no_escape_dec(e, v, mutated, pre_env, saw_dec) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(tail) = &blk.tail {
+                if !check_expr_no_escape_dec(tail, v, mutated, pre_env, saw_dec) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn check_expr_no_escape_dec(
+            e: &Expr,
+            v: &str,
+            mutated: &BTreeSet<String>,
+            pre_env: &L0Env,
+            saw_dec: &mut bool,
+        ) -> bool {
+            match &e.kind {
+                ExprKind::If { cond, then_block, else_branch } => {
+                    check_expr_no_escape_dec(cond, v, mutated, pre_env, saw_dec)
+                        && check_block_dec(then_block, v, mutated, pre_env, saw_dec)
+                        && else_branch
+                            .as_deref()
+                            .is_none_or(|eb| check_expr_no_escape_dec(eb, v, mutated, pre_env, saw_dec))
+                }
+                ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                    check_block_dec(b, v, mutated, pre_env, saw_dec)
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    check_expr_no_escape_dec(scrutinee, v, mutated, pre_env, saw_dec)
+                        && arms
+                            .iter()
+                            .all(|a| check_expr_no_escape_dec(&a.body, v, mutated, pre_env, saw_dec))
+                }
+                ExprKind::Call { callee, args } => {
+                    if args.iter().any(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == v)) {
+                        let safe_builtin = matches!(
+                            &callee.kind,
+                            ExprKind::Ident(fnm)
+                                if matches!(fnm.as_str(), "len" | "print" | "wrapping_add" | "wrapping_sub" | "wrapping_mul")
+                        );
+                        if !safe_builtin {
+                            return false;
+                        }
+                    }
+                    check_expr_no_escape_dec(callee, v, mutated, pre_env, saw_dec)
+                        && args
+                            .iter()
+                            .all(|a| check_expr_no_escape_dec(&a.value, v, mutated, pre_env, saw_dec))
+                }
+                _ => true,
+            }
+        }
+
+        for v in mutated {
+            if v.contains('.') || v.starts_with("__") {
+                continue;
+            }
+            let mut saw_dec = false;
+            if !check_block_dec(body, v, mutated, pre_env, &mut saw_dec) || !saw_dec {
+                continue;
+            }
+            let v_expr = Expr {
+                kind: ExprKind::Ident(v.clone()),
+                span: sp,
+            };
+            let init_max = pre_env.eval_abs_int(&v_expr, None).interval.max;
+            if (i64::MIN as i128..=i64::MAX as i128).contains(&init_max) && init_max < i64::MAX as i128 {
+                out.push(Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Le,
+                        left: Box::new(v_expr.clone()),
+                        right: Box::new(Expr { kind: ExprKind::Int(init_max as i64), span: sp }),
+                    },
+                    span: sp,
+                });
+            }
+            for ((a, b), &d) in &pre_env.diffs {
+                if a != v || d > 0 {
+                    continue;
+                }
+                let upper_opt: Option<Expr> = if let Some(arr) = b.strip_prefix("__len__") {
+                    if !arr.contains("__") && !mutated.contains(arr) {
+                        Some(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr { kind: ExprKind::Ident("len".into()), span: sp }),
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: Expr { kind: ExprKind::Ident(arr.to_string()), span: sp },
+                                }],
+                            },
+                            span: sp,
+                        })
+                    } else {
+                        None
+                    }
+                } else if !b.starts_with("__") && !b.contains('.') && !mutated.contains(b) {
+                    Some(Expr { kind: ExprKind::Ident(b.clone()), span: sp })
+                } else {
+                    None
+                };
+                if let Some(ub) = upper_opt {
+                    let inv = if d == 0 {
+                        Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Le,
+                                left: Box::new(v_expr.clone()),
+                                right: Box::new(ub),
+                            },
+                            span: sp,
+                        }
+                    } else if d == -1 {
+                        Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Lt,
+                                left: Box::new(v_expr.clone()),
+                                right: Box::new(ub),
+                            },
+                            span: sp,
+                        }
+                    } else if d > -(1_000_000_i128) {
+                        Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Le,
+                                left: Box::new(v_expr.clone()),
+                                right: Box::new(Expr {
+                                    kind: ExprKind::Binary {
+                                        op: BinOp::Sub,
+                                        left: Box::new(ub),
+                                        right: Box::new(Expr { kind: ExprKind::Int((-d) as i64), span: sp }),
+                                    },
+                                    span: sp,
+                                }),
+                            },
+                            span: sp,
+                        }
+                    } else {
+                        continue;
+                    };
+                    out.push(inv);
+                }
+            }
         }
     }
 

@@ -9,7 +9,7 @@ pub use taut_prove::{ghost, l0, mir_verify, modelcheck, proof_kernel, smt, sync_
 
 pub use checker::{
     CastVerdict, CheckReport, Diagnostic, ProofRecord, ProofTier, ScopedBindingDef, ScopedVarTypes,
-    SemanticIndex, check_program,
+    SemanticIndex, VerificationSummary, check_program,
     check_type_subsumption, emit_repro_test_from_diagnostics,
 };
 pub use checker_builtins::{BuiltinTier, builtin_tier, core_builtin_names};

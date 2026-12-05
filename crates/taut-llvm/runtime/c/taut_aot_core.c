@@ -447,7 +447,7 @@ int64_t taut_flat_pod_list_filled(int64_t len, int64_t elem_bytes, const void* i
     int64_t words = (total_bytes + 7) / 8;
     if (words < 4) words = 4;
     TautObj* fresh = taut_rc_alloc_raw(21, n, words);
-    uint8_t* dst = (uint8_t*)fresh->fields;
+    uint8_t* dst = (uint8_t*)(fresh->fields + 3);
     if (init_ptr == NULL) {
         if (total_bytes > 0) memset(dst, 0, (size_t)total_bytes);
     } else {
@@ -479,7 +479,7 @@ int64_t taut_flat_pod_list_push(int64_t ptr, int64_t elem_bytes, const void* val
 #endif
     if (!shared && old_len < cap_elems) {
         g_reuse++;
-        memcpy((uint8_t*)obj->fields + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
+        memcpy((uint8_t*)(obj->fields + 3) + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
         obj->len = old_len + 1;
         return ptr;
     }
@@ -488,19 +488,19 @@ int64_t taut_flat_pod_list_push(int64_t ptr, int64_t elem_bytes, const void* val
     if (new_elems < 4) new_elems = 4;
     int64_t new_words = (new_elems * elem_bytes + 7) / 8;
     if (can_realloc) {
-        TautObj* grown = (TautObj*)realloc(obj, sizeof(TautObj) + (size_t)new_words * sizeof(int64_t));
+        TautObj* grown = (TautObj*)realloc(obj, sizeof(TautObj) + (size_t)(new_words + 3) * sizeof(int64_t));
         if (!grown) abort();
         grown->cap = new_words;
-        memcpy((uint8_t*)grown->fields + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
+        memcpy((uint8_t*)(grown->fields + 3) + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
         grown->len = old_len + 1;
         g_reuse++;
         return (int64_t)(uintptr_t)grown;
     }
     TautObj* fresh = taut_rc_alloc_raw(21, old_len + 1, new_words);
     if (old_len > 0) {
-        memcpy(fresh->fields, obj->fields, (size_t)(old_len * elem_bytes));
+        memcpy(fresh->fields + 3, obj->fields + 3, (size_t)(old_len * elem_bytes));
     }
-    memcpy((uint8_t*)fresh->fields + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
+    memcpy((uint8_t*)(fresh->fields + 3) + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
     if (shared) g_cow++; else g_reuse++;
     taut_rc_dec(ptr);
     return (int64_t)(uintptr_t)fresh;

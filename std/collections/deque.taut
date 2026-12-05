@@ -185,7 +185,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_front(inout self) Option[T] {
-        if self.count == 0 {
+        if self.count <= 0 {
             return None
         }
         let item = self.buf[self.head]
@@ -200,7 +200,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_back(inout self) Option[T] {
-        if self.count == 0 {
+        if self.count <= 0 {
             return None
         }
         let back_idx = (self.head + self.count - 1) & self.mask
@@ -214,7 +214,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_front_or(inout self, fallback T) T {
-        if self.count == 0 {
+        if self.count <= 0 {
             return fallback
         }
         let item = self.buf[self.head]
@@ -229,7 +229,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_back_or(inout self, fallback T) T {
-        if self.count == 0 {
+        if self.count <= 0 {
             return fallback
         }
         let back_idx = (self.head + self.count - 1) & self.mask
@@ -243,7 +243,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn front_or(self, fallback T) T {
-        if self.count == 0 {
+        if self.count <= 0 {
             return fallback
         }
         self.buf[self.head]
@@ -251,7 +251,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn back_or(self, fallback T) T {
-        if self.count == 0 {
+        if self.count <= 0 {
             return fallback
         }
         let idx = (self.head + self.count - 1) & self.mask

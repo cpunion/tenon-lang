@@ -807,6 +807,36 @@ impl CheckerCtx {
                         });
                     } else if idx_abs.interval.min >= 0 && idx_abs.interval.max < len as i128 {
                         self.proved_safe_indices.insert(expr.span.start);
+                        if idx_abs.interval.max <= i64::MAX as i128 && (len as i128) <= i64::MAX as i128 {
+                            let lo = idx_abs.interval.min.min(i64::MAX as i128) as i64;
+                            let hi = idx_abs.interval.max as i64;
+                            let n = len as i64;
+                            let ok_lo = taut_prove::proof_kernel::verify_kernel_rule(
+                                &taut_prove::proof_kernel::KernelRule::FarkasUnsat {
+                                    constraints: vec![
+                                        taut_prove::proof_kernel::FarkasLinearLe { terms: vec![("idx".into(), -1)], rhs: -lo },
+                                        taut_prove::proof_kernel::FarkasLinearLe { terms: vec![("idx".into(), 1)], rhs: -1 },
+                                    ],
+                                    multipliers: vec![1, 1],
+                                },
+                                None,
+                            )
+                            .is_ok();
+                            let ok_hi = taut_prove::proof_kernel::verify_kernel_rule(
+                                &taut_prove::proof_kernel::KernelRule::FarkasUnsat {
+                                    constraints: vec![
+                                        taut_prove::proof_kernel::FarkasLinearLe { terms: vec![("idx".into(), 1)], rhs: hi },
+                                        taut_prove::proof_kernel::FarkasLinearLe { terms: vec![("idx".into(), -1)], rhs: -n },
+                                    ],
+                                    multipliers: vec![1, 1],
+                                },
+                                None,
+                            )
+                            .is_ok();
+                            if ok_lo && ok_hi {
+                                self.farkas_kernel_audited += 1;
+                            }
+                        }
                         self.proofs.push(ProofRecord {
                             obligation: format!("array index in bounds 0..{} (elided)", len),
                             tier: ProofTier::L0Fast,
@@ -823,6 +853,9 @@ impl CheckerCtx {
                             smt_premises,
                         ) {
                             self.proved_safe_indices.insert(expr.span.start);
+                            if self.try_audit_list_bounds_farkas(&lpath, index, env) {
+                                self.farkas_kernel_audited += 1;
+                            }
                             self.proofs.push(ProofRecord {
                                 obligation: format!(
                                     "list index `{}[...]` proved in bounds `0 <= idx < len({})` (bounds-check elided)",

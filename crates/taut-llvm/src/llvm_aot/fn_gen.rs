@@ -81,6 +81,7 @@ impl<'a> LlvmFnGen<'a> {
             pending_inout_unique_hoists: BTreeMap::new(),
             stack_promoted_locals: BTreeSet::new(),
             stack_record_allocas: BTreeMap::new(),
+            stack_cstruct_allocas: BTreeMap::new(),
             interproc_uniqueness: &EMPTY_INTERPROC_UNIQUENESS,
             cur_stack_promotable: BTreeSet::new(),
             cur_last_use_move_spans: BTreeSet::new(),
@@ -133,6 +134,7 @@ impl<'a> LlvmFnGen<'a> {
             owned_rc_vars: self.owned_rc_vars.clone(),
             borrowed_rc_vars: self.borrowed_rc_vars.clone(),
             stack_record_allocas: self.stack_record_allocas.clone(),
+            stack_cstruct_allocas: self.stack_cstruct_allocas.clone(),
         }
     }
 
@@ -142,6 +144,7 @@ impl<'a> LlvmFnGen<'a> {
         self.owned_rc_vars = saved.owned_rc_vars;
         self.borrowed_rc_vars = saved.borrowed_rc_vars;
         self.stack_record_allocas = saved.stack_record_allocas;
+        self.stack_cstruct_allocas = saved.stack_cstruct_allocas;
     }
 
     pub(super) fn fresh_tmp(&mut self) -> String {
@@ -161,6 +164,7 @@ impl<'a> LlvmFnGen<'a> {
             .push_str(&format!("  {} = alloca i64\n  store i64 0, ptr {}\n", slot, slot));
         self.var_ptrs.insert(name.to_string(), slot.clone());
         self.stack_record_allocas.remove(name);
+        self.stack_cstruct_allocas.remove(name);
         slot
     }
 
@@ -396,24 +400,21 @@ impl<'a> LlvmFnGen<'a> {
         }
     }
 
-    pub(super) fn emit_mem_load(
+    pub(super) fn emit_mem_load_ptr(
         &mut self,
-        base_ptr_i64: &str,
+        base_ptr: &str,
         byte_off: i64,
         ty: &TypeExpr,
         volatile: bool,
     ) -> Result<String, String> {
         let resolved = resolve_alias_ty(ty, self.alias_bases);
-        let bp = self.fresh_tmp();
-        self.code
-            .push_str(&format!("  {} = inttoptr i64 {} to ptr\n", bp, base_ptr_i64));
         let ptr = if byte_off == 0 {
-            bp
+            base_ptr.to_string()
         } else {
             let gp = self.fresh_tmp();
             self.code.push_str(&format!(
                 "  {} = getelementptr inbounds i8, ptr {}, i64 {}\n",
-                gp, bp, byte_off
+                gp, base_ptr, byte_off
             ));
             gp
         };
@@ -459,25 +460,35 @@ impl<'a> LlvmFnGen<'a> {
         }
     }
 
-    pub(super) fn emit_mem_store(
+    pub(super) fn emit_mem_load(
         &mut self,
         base_ptr_i64: &str,
+        byte_off: i64,
+        ty: &TypeExpr,
+        volatile: bool,
+    ) -> Result<String, String> {
+        let bp = self.fresh_tmp();
+        self.code
+            .push_str(&format!("  {} = inttoptr i64 {} to ptr\n", bp, base_ptr_i64));
+        self.emit_mem_load_ptr(&bp, byte_off, ty, volatile)
+    }
+
+    pub(super) fn emit_mem_store_ptr(
+        &mut self,
+        base_ptr: &str,
         byte_off: i64,
         val_i64: &str,
         ty: &TypeExpr,
         volatile: bool,
     ) -> Result<(), String> {
         let resolved = resolve_alias_ty(ty, self.alias_bases);
-        let bp = self.fresh_tmp();
-        self.code
-            .push_str(&format!("  {} = inttoptr i64 {} to ptr\n", bp, base_ptr_i64));
         let ptr = if byte_off == 0 {
-            bp
+            base_ptr.to_string()
         } else {
             let gp = self.fresh_tmp();
             self.code.push_str(&format!(
                 "  {} = getelementptr inbounds i8, ptr {}, i64 {}\n",
-                gp, bp, byte_off
+                gp, base_ptr, byte_off
             ));
             gp
         };
@@ -513,6 +524,20 @@ impl<'a> LlvmFnGen<'a> {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn emit_mem_store(
+        &mut self,
+        base_ptr_i64: &str,
+        byte_off: i64,
+        val_i64: &str,
+        ty: &TypeExpr,
+        volatile: bool,
+    ) -> Result<(), String> {
+        let bp = self.fresh_tmp();
+        self.code
+            .push_str(&format!("  {} = inttoptr i64 {} to ptr\n", bp, base_ptr_i64));
+        self.emit_mem_store_ptr(&bp, byte_off, val_i64, ty, volatile)
     }
 
     pub(super) fn emit_f16_to_float(&mut self, val_i64: &str) -> String {
@@ -1340,7 +1365,7 @@ impl<'a> LlvmFnGen<'a> {
             let data = self.fresh_tmp();
             let elem_ptr = self.fresh_tmp();
             self.code.push_str(&format!(
-                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 {}\n",
+                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 {}\n",
                 base, list_val, data, base, elem_ptr, nfields, data, idx_val
             ));
             for fi in 0..nfields {
@@ -1365,7 +1390,7 @@ impl<'a> LlvmFnGen<'a> {
             let data = self.fresh_tmp();
             let elem_ptr = self.fresh_tmp();
             self.code.push_str(&format!(
-                "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 {}\n",
+                "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 {}\n",
                 nz, list_val, nz, chk_l, oob_l,
                 chk_l, base, list_val, lp, base, len_v, lp, in_b, idx_val, len_v, in_b, ok_l, oob_l,
                 ok_l, data, base, elem_ptr, nfields, data, idx_val
@@ -1423,7 +1448,7 @@ impl<'a> LlvmFnGen<'a> {
             let data = self.fresh_tmp();
             let elem_off = self.fresh_tmp();
             self.code.push_str(&format!(
-                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n  {} = mul i64 {}, {}\n",
                 base, list_val, data, base, elem_off, idx_val, nfields
             ));
             let widx = if fidx == 0 {
@@ -1458,7 +1483,7 @@ impl<'a> LlvmFnGen<'a> {
             let data = self.fresh_tmp();
             let elem_off = self.fresh_tmp();
             self.code.push_str(&format!(
-                "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n  {} = mul i64 {}, {}\n",
                 nz, list_val, nz, chk_l, oob_l,
                 chk_l, base, list_val, lp, base, len_v, lp, in_b, idx_val, len_v, in_b, ok_l, oob_l,
                 ok_l, data, base, elem_off, idx_val, nfields
@@ -1497,7 +1522,7 @@ impl<'a> LlvmFnGen<'a> {
         let elem_ptr = self.fresh_tmp();
         if is_safe {
             self.code.push_str(&format!(
-                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 {}\n",
+                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 {}\n",
                 base, list_val, data, base, elem_ptr, nfields, data, idx_val
             ));
             for fi in 0..nfields {
@@ -1516,7 +1541,7 @@ impl<'a> LlvmFnGen<'a> {
             let len_v = self.fresh_tmp();
             let in_b = self.fresh_tmp();
             self.code.push_str(&format!(
-                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 {}\n",
+                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 {}\n",
                 base, list_val, lp, base, len_v, lp, in_b, idx_val, len_v, in_b, ok_l, end_l,
                 ok_l, data, base, elem_ptr, nfields, data, idx_val
             ));
@@ -1729,6 +1754,104 @@ impl<'a> LlvmFnGen<'a> {
                 Ok((out_t, out_v))
             }
         }
+    }
+
+    pub(super) fn stmts_allow_stack_cstruct(
+        stmts: &[Stmt],
+        tail: Option<&Expr>,
+        name: &str,
+    ) -> bool {
+        fn expr_ok(e: &Expr, name: &str) -> bool {
+            match &e.kind {
+                ExprKind::Ident(v) => v != name,
+                ExprKind::Field { target, .. } => {
+                    if matches!(&target.kind, ExprKind::Ident(v) if v == name) {
+                        true
+                    } else {
+                        expr_ok(target, name)
+                    }
+                }
+                ExprKind::Binary { left, right, .. } => expr_ok(left, name) && expr_ok(right, name),
+                ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => expr_ok(expr, name),
+                ExprKind::Call { callee, args } => {
+                    let is_method_on_name = matches!(
+                        &callee.kind,
+                        ExprKind::Field { target, .. } if matches!(&target.kind, ExprKind::Ident(v) if v == name)
+                    );
+                    !is_method_on_name
+                        && expr_ok(callee, name)
+                        && args.iter().all(|a| expr_ok(&a.value, name))
+                }
+                ExprKind::Index { target, index } => expr_ok(target, name) && expr_ok(index, name),
+                ExprKind::List(xs) => xs.iter().all(|x| expr_ok(x, name)),
+                ExprKind::RecordLit { fields, .. } => fields.iter().all(|(_, f)| expr_ok(f, name)),
+                ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                    LlvmFnGen::stmts_allow_stack_cstruct(&b.stmts, b.tail.as_deref(), name)
+                }
+                ExprKind::If { cond, then_block, else_branch } => {
+                    expr_ok(cond, name)
+                        && LlvmFnGen::stmts_allow_stack_cstruct(&then_block.stmts, then_block.tail.as_deref(), name)
+                        && else_branch.as_deref().is_none_or(|eb| expr_ok(eb, name))
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    expr_ok(scrutinee, name) && arms.iter().all(|a| expr_ok(&a.body, name))
+                }
+                _ => true,
+            }
+        }
+        for s in stmts {
+            match s {
+                Stmt::Let { value, .. } => {
+                    if !expr_ok(value, name) {
+                        return false;
+                    }
+                }
+                Stmt::Assign { target, value, .. } => {
+                    let target_ok = match &target.kind {
+                        ExprKind::Field { target: obj, .. }
+                            if matches!(&obj.kind, ExprKind::Ident(v) if v == name) =>
+                        {
+                            true
+                        }
+                        _ => expr_ok(target, name),
+                    };
+                    if !target_ok || !expr_ok(value, name) {
+                        return false;
+                    }
+                }
+                Stmt::Expr { expr, .. } => {
+                    if !expr_ok(expr, name) {
+                        return false;
+                    }
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    if !expr_ok(v, name) {
+                        return false;
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    if !expr_ok(cond, name)
+                        || !Self::stmts_allow_stack_cstruct(&body.stmts, body.tail.as_deref(), name)
+                    {
+                        return false;
+                    }
+                }
+                Stmt::For { iter, body, .. } => {
+                    if !expr_ok(iter, name)
+                        || !Self::stmts_allow_stack_cstruct(&body.stmts, body.tail.as_deref(), name)
+                    {
+                        return false;
+                    }
+                }
+                Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
+                    if !Self::stmts_allow_stack_cstruct(&body.stmts, body.tail.as_deref(), name) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        tail.is_none_or(|t| expr_ok(t, name))
     }
 
     fn block_rebinds_whole_var(blk: &Block, name: &str) -> bool {
@@ -3966,6 +4089,18 @@ impl<'a> LlvmFnGen<'a> {
         is_float: bool,
         sk: Option<ScalarKind>,
     ) -> String {
+        self.emit_compound_op_nsw(cur, rhs, op, is_float, sk, false)
+    }
+
+    pub(super) fn emit_compound_op_nsw(
+        &mut self,
+        cur: &str,
+        rhs: &str,
+        op: AssignOp,
+        is_float: bool,
+        sk: Option<ScalarKind>,
+        nsw: bool,
+    ) -> String {
         if matches!(sk, Some(ScalarKind::F16 | ScalarKind::BF16)) {
             let fop = match op {
                 AssignOp::AddSet => "fadd",
@@ -4022,11 +4157,12 @@ impl<'a> LlvmFnGen<'a> {
         }
         let is_unsigned = sk.is_some_and(|k| k.is_unsigned());
         let is_signed_narrow = matches!(sk, Some(ScalarKind::I8 | ScalarKind::I16 | ScalarKind::I32));
+        let use_nsw = nsw && matches!(sk, None | Some(ScalarKind::I64));
         let iop = match op {
             AssignOp::Set => return rhs.to_string(),
-            AssignOp::AddSet => "add",
-            AssignOp::SubSet => "sub",
-            AssignOp::MulSet => "mul",
+            AssignOp::AddSet => if use_nsw { "add nsw" } else { "add" },
+            AssignOp::SubSet => if use_nsw { "sub nsw" } else { "sub" },
+            AssignOp::MulSet => if use_nsw { "mul nsw" } else { "mul" },
             AssignOp::DivSet => if is_unsigned { "udiv" } else { "sdiv" },
             AssignOp::BitAndSet => "and",
             AssignOp::BitOrSet => "or",
@@ -4105,6 +4241,7 @@ impl<'a> LlvmFnGen<'a> {
         self.pending_inout_unique_hoists.clear();
         self.stack_promoted_locals.clear();
         self.stack_record_allocas.clear();
+        self.stack_cstruct_allocas.clear();
         // Hoist a single `@__tn_rc_ensure_unique` + `@__tn_assume_unique` for non-escaping
         // index-mutated `inout List/Bytes` parameters right after leading pure early-return guards.
         for (pidx, p) in f.params.iter().enumerate() {
@@ -4281,6 +4418,7 @@ impl<'a> LlvmFnGen<'a> {
         self.pending_inout_unique_hoists.clear();
         self.stack_promoted_locals.clear();
         self.stack_record_allocas.clear();
+        self.stack_cstruct_allocas.clear();
         if let Some(ne) = self.non_escaping_vars.get(&f.name) {
             self.always_unique_vars.extend(ne.iter().cloned());
         }
@@ -4366,6 +4504,7 @@ impl<'a> LlvmFnGen<'a> {
         self.pending_inout_unique_hoists.clear();
         self.stack_promoted_locals.clear();
         self.stack_record_allocas.clear();
+        self.stack_cstruct_allocas.clear();
         if let Some(ne) = self.non_escaping_vars.get(&f.name) {
             self.always_unique_vars.extend(ne.iter().cloned());
         }
