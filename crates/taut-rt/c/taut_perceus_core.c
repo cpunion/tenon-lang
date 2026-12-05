@@ -357,11 +357,12 @@ static inline TautMtCache* taut_mt_get_cache(void) {
 }
 
 static inline int taut_rc_is_unique_mt(TautObj* obj) {
-    int64_t r = obj->rc;
+    int64_t r = __atomic_load_n(&obj->rc, __ATOMIC_RELAXED);
     if (TAUT_LIKELY((uint32_t)((uint64_t)r >> 32) == taut_tls_owner_tid)) {
         return ((uint32_t)r) == 1u;
     }
-    return ((uint32_t)__atomic_load_n(&obj->rc, __ATOMIC_ACQUIRE)) == 1u;
+    int64_t ra = __atomic_load_n(&obj->rc, __ATOMIC_ACQUIRE);
+    return ra > 0 && ((uint32_t)ra) == 1u;
 }
 
 void taut_rc_mark_shared(int64_t ptr) {
@@ -397,10 +398,11 @@ void taut_rc_mark_shared(int64_t ptr) {
 static void taut_mt_central_push(int cap, TautObj* head, int count) {
     TautCentralBin* bin = &g_mt_central[cap];
     pthread_mutex_lock(&bin->mu);
-    if (bin->n_batches < TAUT_MT_CENTRAL_MAX) {
-        int idx = bin->n_batches++;
-        bin->batches[idx] = head;
-        bin->counts[idx] = count;
+    int cur = __atomic_load_n(&bin->n_batches, __ATOMIC_RELAXED);
+    if (cur < TAUT_MT_CENTRAL_MAX) {
+        bin->batches[cur] = head;
+        bin->counts[cur] = count;
+        __atomic_store_n(&bin->n_batches, cur + 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&bin->mu);
         return;
     }
@@ -416,13 +418,15 @@ static int taut_mt_central_pop(int cap, TautObj** out_head) {
     TautCentralBin* bin = &g_mt_central[cap];
     if (__atomic_load_n(&bin->n_batches, __ATOMIC_RELAXED) <= 0) return 0;
     pthread_mutex_lock(&bin->mu);
-    if (bin->n_batches <= 0) {
+    int cur = __atomic_load_n(&bin->n_batches, __ATOMIC_RELAXED);
+    if (cur <= 0) {
         pthread_mutex_unlock(&bin->mu);
         return 0;
     }
-    int idx = --bin->n_batches;
+    int idx = cur - 1;
     *out_head = bin->batches[idx];
     int cnt = bin->counts[idx];
+    __atomic_store_n(&bin->n_batches, idx, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&bin->mu);
     return cnt;
 }
@@ -662,12 +666,12 @@ int64_t taut_rc_inc(int64_t ptr) {
         TAUT_ATOMIC_ADD64(&obj->rc, 1);
     }
 #elif defined(TAUT_THREAD_SAFE)
-    int64_t r = obj->rc;
+    int64_t r = __atomic_load_n(&obj->rc, __ATOMIC_RELAXED);
     if (TAUT_LIKELY((uint32_t)((uint64_t)r >> 32) == taut_tls_owner_tid)) {
-        obj->rc = r + 1;
+        __atomic_store_n(&obj->rc, r + 1, __ATOMIC_RELAXED);
         return ptr;
     }
-    if (TAUT_LIKELY(__atomic_load_n(&obj->rc, __ATOMIC_RELAXED) > 0)) {
+    if (TAUT_LIKELY(r > 0)) {
         __atomic_add_fetch(&obj->rc, 1, __ATOMIC_RELAXED);
     }
 #else
@@ -1033,12 +1037,12 @@ void taut_rc_dec(int64_t ptr) {
         taut_rc_free_slow(obj);
     }
 #elif defined(TAUT_THREAD_SAFE)
-    int64_t r = obj->rc;
+    int64_t r = __atomic_load_n(&obj->rc, __ATOMIC_RELAXED);
     if (TAUT_LIKELY((uint32_t)((uint64_t)r >> 32) == taut_tls_owner_tid)) {
         if (TAUT_LIKELY(((uint32_t)r) <= 1u)) {
             taut_rc_free_slow(obj);
         } else {
-            obj->rc = r - 1;
+            __atomic_store_n(&obj->rc, r - 1, __ATOMIC_RELAXED);
         }
         return;
     }
@@ -1155,7 +1159,7 @@ int64_t taut_rc_drop_reuse(int64_t ptr, int64_t tag, int64_t len, int64_t rc_mas
     if (TAUT_LIKELY(ptr != 0)) {
         TautObj* obj = (TautObj*)(uintptr_t)ptr;
 #if defined(TAUT_JIT_RUNTIME) || defined(TAUT_THREAD_SAFE)
-        int uniq = (obj->rc > 0 && taut_rc_is_unique_mt(obj));
+        int uniq = taut_rc_is_unique_mt(obj);
 #else
         int uniq = (obj->rc == 1);
 #endif
@@ -1286,7 +1290,7 @@ int64_t taut_list_push(int64_t ptr, int64_t val) {
 #elif defined(TAUT_THREAD_SAFE)
     int is_uniq = taut_rc_is_unique_mt(obj);
     int shared = !is_uniq;
-    int can_realloc = (obj->rc > 0 && is_uniq);
+    int can_realloc = is_uniq;
 #else
     int shared = obj->rc > 1;
     int can_realloc = (obj->rc == 1);
@@ -1357,10 +1361,10 @@ int64_t taut_list_filled(int64_t len, int64_t init_val, int64_t elem_is_rc) {
 #ifdef TAUT_JIT_RUNTIME
             if (TAUT_ATOMIC_LOAD64(&iv->rc) > 0) TAUT_ATOMIC_ADD64(&iv->rc, n);
 #elif defined(TAUT_THREAD_SAFE)
-            int64_t ir = iv->rc;
+            int64_t ir = __atomic_load_n(&iv->rc, __ATOMIC_RELAXED);
             if ((uint32_t)((uint64_t)ir >> 32) == taut_tls_owner_tid) {
-                iv->rc = ir + n;
-            } else if (__atomic_load_n(&iv->rc, __ATOMIC_RELAXED) > 0) {
+                __atomic_store_n(&iv->rc, ir + n, __ATOMIC_RELAXED);
+            } else if (ir > 0) {
                 __atomic_add_fetch(&iv->rc, n, __ATOMIC_RELAXED);
             }
 #else

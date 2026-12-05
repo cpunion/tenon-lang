@@ -87,3 +87,60 @@ fn bounded_channel_backpressure_and_try_send() {
         None => { assert false }
     }
 }
+
+@test
+fn multi_channel_select2_and_high_concurrency_backpressure() {
+    let ch_a = chan_bounded[Int](2)
+    let ch_b = chan_bounded[Text](2)
+
+    // Non-blocking immediate timeout when both channels empty
+    match sync.select2_recv_timeout(ch_a, ch_b, 10) {
+        None => {}
+        Some(_) => { assert false }
+    }
+
+    let pa = sync.thread_start(|| {
+            var i = 0
+            while i < 16 {
+                assert ch_a.send(100 + i)
+                i += 1
+            }
+            ch_a.close()
+            1
+    })
+    let pb = sync.thread_start(|| {
+            var i = 0
+            while i < 16 {
+                assert ch_b.send("msg")
+                i += 1
+            }
+            ch_b.close()
+            1
+    })
+
+    var got_a = 0
+    var got_b = 0
+    var sum_a = 0
+    while got_a + got_b < 32 {
+        match sync.select2_recv_timeout(ch_a, ch_b, 2000) {
+            Some(res) => {
+                match res {
+                    Ok(v) => {
+                        sum_a = sum_a + v
+                        got_a += 1
+                    }
+                    Err(s) => {
+                        assert s == "msg"
+                        got_b += 1
+                    }
+                }
+            }
+            None => { assert false }
+        }
+    }
+    assert pa.join() == 1
+    assert pb.join() == 1
+    assert got_a == 16
+    assert got_b == 16
+    assert sum_a == 16 * 100 + (16 * 15) / 2
+}

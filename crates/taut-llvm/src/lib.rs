@@ -100,6 +100,59 @@ mod rt_asan_tests {
     }
 
     #[test]
+    fn c_runtime_tsan_concurrency_and_reactor() {
+        let clang = Command::new("clang").arg("--version").output();
+        if !matches!(clang, Ok(ref o) if o.status.success()) {
+            return;
+        }
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let test_c = manifest_dir.join("runtime/c/test_rt_tsan.c");
+        let out_bin = std::env::temp_dir().join(format!(
+            "taut_rt_tsan_{}",
+            std::process::id()
+        ));
+        let compile = Command::new("clang")
+            .args([
+                "-std=c11",
+                "-O1",
+                "-g",
+                "-fsanitize=thread",
+                "-fno-omit-frame-pointer",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unused-function",
+                "-Wno-unused-parameter",
+                "-lpthread",
+            ])
+            .arg(&test_c)
+            .arg("-o")
+            .arg(&out_bin)
+            .output()
+            .expect("failed to invoke clang for TSan test");
+        if !compile.status.success() {
+            let stderr = String::from_utf8_lossy(&compile.stderr);
+            if stderr.contains("cannot find -ltsan")
+                || stderr.contains("libclang_rt.tsan")
+                || stderr.contains("unsupported option '-fsanitize")
+            {
+                return;
+            }
+            panic!("clang TSan compile failed:\n{stderr}");
+        }
+        let res = Command::new(&out_bin)
+            .output()
+            .expect("failed to run TSan C runtime harness");
+        let _ = std::fs::remove_file(&out_bin);
+        assert!(
+            res.status.success(),
+            "TSan C runtime concurrency/reactor test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    #[test]
     fn c_runtime_freestanding_and_wasm32_clang_wall_clean() {
         let clang = Command::new("clang").arg("--version").output();
         if !matches!(clang, Ok(ref o) if o.status.success()) {

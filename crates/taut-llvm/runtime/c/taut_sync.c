@@ -75,6 +75,7 @@ static inline int pthread_setspecific(pthread_key_t k, const void* val) {
 static inline int sched_yield(void) { SwitchToThread(); return 0; }
 #  endif
 #else
+#  include <errno.h>
 #  include <pthread.h>
 #  include <time.h>
 #  include <unistd.h>
@@ -266,16 +267,56 @@ typedef struct TautChanNode {
     struct TautChanNode* next;
 } TautChanNode;
 
+/* Kernel-parked multi-channel select waiter node (lock order: ALWAYS ch->mu BEFORE waiter->mu!). */
+typedef struct TautChanWaiter {
+    pthread_mutex_t* mu;
+    pthread_cond_t* cv;
+    int* signaled;
+    struct TautChanWaiter* next;
+} TautChanWaiter;
+
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv_not_empty;
     pthread_cond_t cv_not_full;
     TautChanNode* head;
     TautChanNode* tail;
+    TautChanWaiter* waiters;
     int64_t len;
     int64_t cap; /* 0 = unbounded, >0 = bounded backpressure capacity */
     int closed;
 } TautChanInner;
+
+static inline void taut_chan_notify_waiters_locked(TautChanInner* ch) {
+    TautChanWaiter* w = ch->waiters;
+    while (w) {
+        pthread_mutex_lock(w->mu);
+        *w->signaled = 1;
+        pthread_cond_signal(w->cv);
+        pthread_mutex_unlock(w->mu);
+        w = w->next;
+    }
+}
+
+static inline void taut_chan_add_waiter(TautChanInner* ch, TautChanWaiter* w) {
+    pthread_mutex_lock(&ch->mu);
+    w->next = ch->waiters;
+    ch->waiters = w;
+    pthread_mutex_unlock(&ch->mu);
+}
+
+static inline void taut_chan_remove_waiter(TautChanInner* ch, TautChanWaiter* w) {
+    pthread_mutex_lock(&ch->mu);
+    TautChanWaiter** pp = &ch->waiters;
+    while (*pp) {
+        if (*pp == w) {
+            *pp = w->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&ch->mu);
+}
 
 void taut_drop_channel_handle(int64_t raw, int is_rc) {
     if (raw == 0) return;
@@ -336,6 +377,7 @@ int64_t taut_chan_send(int64_t ch_ptr, int64_t val) {
     ch->tail = node;
     ch->len += 1;
     pthread_cond_signal(&ch->cv_not_empty);
+    taut_chan_notify_waiters_locked(ch);
     pthread_mutex_unlock(&ch->mu);
     return 1;
 }
@@ -359,6 +401,7 @@ int64_t taut_chan_try_send(int64_t ch_ptr, int64_t val) {
     ch->tail = node;
     ch->len += 1;
     pthread_cond_signal(&ch->cv_not_empty);
+    taut_chan_notify_waiters_locked(ch);
     pthread_mutex_unlock(&ch->mu);
     return 1;
 }
@@ -426,8 +469,125 @@ int64_t taut_chan_close(int64_t ch_ptr) {
     ch->closed = 1;
     pthread_cond_broadcast(&ch->cv_not_empty);
     pthread_cond_broadcast(&ch->cv_not_full);
+    taut_chan_notify_waiters_locked(ch);
     pthread_mutex_unlock(&ch->mu);
     return 0;
+}
+
+/* Internal non-blocking pop helper returning: 1=got item (*out_val), 0=empty open, -1=closed & empty */
+static int taut_chan_pop_status(TautChanInner* ch, int64_t* out_val) {
+    pthread_mutex_lock(&ch->mu);
+    if (ch->head) {
+        TautChanNode* n = ch->head;
+        ch->head = n->next;
+        if (!ch->head) ch->tail = NULL;
+        ch->len -= 1;
+        *out_val = n->val;
+        free(n);
+        if (ch->cap > 0) pthread_cond_signal(&ch->cv_not_full);
+        pthread_mutex_unlock(&ch->mu);
+        return 1;
+    }
+    int is_closed = ch->closed;
+    pthread_mutex_unlock(&ch->mu);
+    return is_closed ? -1 : 0;
+}
+
+static volatile uint64_t g_chan_select_rr = 0;
+
+/* Kernel-parked zero-busy-spin multi-channel select across 2 channels with optional timeout (ms < 0 = infinite).
+ * Returns:
+ *   1  -> received item from ch_a (stored in *out_val)
+ *   2  -> received item from ch_b (stored in *out_val)
+ *  -1  -> both channels closed & empty
+ *   0  -> timed out
+ */
+int64_t taut_chan_select2_timeout(int64_t ch_a_ptr, int64_t ch_b_ptr, int64_t timeout_ms, int64_t* out_val) {
+    if (out_val) *out_val = 0;
+    if (ch_a_ptr == 0 || ch_b_ptr == 0) return -1;
+    TautChanInner* ca = (TautChanInner*)(uintptr_t)((TautObj*)(uintptr_t)ch_a_ptr)->fields[0];
+    TautChanInner* cb = (TautChanInner*)(uintptr_t)((TautObj*)(uintptr_t)ch_b_ptr)->fields[0];
+
+    int prefer_b = (int)(__atomic_fetch_add(&g_chan_select_rr, 1, __ATOMIC_RELAXED) & 1u);
+    int64_t v = 0;
+    int sa = prefer_b ? taut_chan_pop_status(cb, &v) : taut_chan_pop_status(ca, &v);
+    if (sa == 1) { if (out_val) *out_val = v; return prefer_b ? 2 : 1; }
+    int sb = prefer_b ? taut_chan_pop_status(ca, &v) : taut_chan_pop_status(cb, &v);
+    if (sb == 1) { if (out_val) *out_val = v; return prefer_b ? 1 : 2; }
+    if (sa == -1 && sb == -1) return -1;
+    if (timeout_ms == 0) return 0;
+
+    pthread_mutex_t sel_mu;
+    pthread_cond_t sel_cv;
+    pthread_mutex_init(&sel_mu, NULL);
+    pthread_cond_init(&sel_cv, NULL);
+    int signaled = 0;
+    TautChanWaiter wa = { &sel_mu, &sel_cv, &signaled, NULL };
+    TautChanWaiter wb = { &sel_mu, &sel_cv, &signaled, NULL };
+
+    taut_chan_add_waiter(ca, &wa);
+    if (cb != ca) taut_chan_add_waiter(cb, &wb);
+
+#if !defined(_WIN32)
+    struct timespec abs_dl;
+    if (timeout_ms > 0) {
+        clock_gettime(CLOCK_REALTIME, &abs_dl);
+        abs_dl.tv_sec += (time_t)(timeout_ms / 1000);
+        abs_dl.tv_nsec += (long)((timeout_ms % 1000) * 1000000L);
+        if (abs_dl.tv_nsec >= 1000000000L) {
+            abs_dl.tv_sec += 1;
+            abs_dl.tv_nsec -= 1000000000L;
+        }
+    }
+#else
+    ULONGLONG win_dl = timeout_ms > 0 ? (GetTickCount64() + (ULONGLONG)timeout_ms) : 0;
+#endif
+
+    int64_t ret = 0;
+    for (;;) {
+        int r1 = prefer_b ? taut_chan_pop_status(cb, &v) : taut_chan_pop_status(ca, &v);
+        if (r1 == 1) { if (out_val) *out_val = v; ret = prefer_b ? 2 : 1; break; }
+        int r2 = prefer_b ? taut_chan_pop_status(ca, &v) : taut_chan_pop_status(cb, &v);
+        if (r2 == 1) { if (out_val) *out_val = v; ret = prefer_b ? 1 : 2; break; }
+        if (r1 == -1 && r2 == -1) { ret = -1; break; }
+
+        pthread_mutex_lock(&sel_mu);
+        if (!signaled) {
+            if (timeout_ms < 0) {
+                pthread_cond_wait(&sel_cv, &sel_mu);
+            } else {
+#if defined(_WIN32)
+                ULONGLONG now = GetTickCount64();
+                if (now >= win_dl) {
+                    pthread_mutex_unlock(&sel_mu);
+                    ret = 0;
+                    break;
+                }
+                BOOL ok = SleepConditionVariableSRW(&sel_cv, &sel_mu, (DWORD)(win_dl - now), 0);
+                if (!ok && GetLastError() == ERROR_TIMEOUT) {
+                    pthread_mutex_unlock(&sel_mu);
+                    ret = 0;
+                    break;
+                }
+#else
+                int rc = pthread_cond_timedwait(&sel_cv, &sel_mu, &abs_dl);
+                if (rc == ETIMEDOUT) {
+                    pthread_mutex_unlock(&sel_mu);
+                    ret = 0;
+                    break;
+                }
+#endif
+            }
+        }
+        signaled = 0;
+        pthread_mutex_unlock(&sel_mu);
+    }
+
+    taut_chan_remove_waiter(ca, &wa);
+    if (cb != ca) taut_chan_remove_waiter(cb, &wb);
+    pthread_cond_destroy(&sel_cv);
+    pthread_mutex_destroy(&sel_mu);
+    return ret;
 }
 
 /* ===== Taut Lock-Free P-Core SPMC Batch-Stealing M:N Preemptive Scheduler (Zero cgo Overhead!) ===== */
@@ -572,7 +732,7 @@ static inline int tn_deque_push_owner(TautWorker* w, TautTask* t) {
         w->cached_head = __atomic_load_n(&w->head, __ATOMIC_ACQUIRE);
         if (b - w->cached_head >= TN_DEQUE_CAP - 64) return 0;
     }
-    w->ring[b & TN_DEQUE_MASK] = t;
+    __atomic_store_n(&w->ring[b & TN_DEQUE_MASK], t, __ATOMIC_RELAXED);
     __atomic_store_n(&w->tail, b + 1, __ATOMIC_RELEASE);
     return 1;
 }
@@ -600,7 +760,7 @@ static inline TautTask* tn_ring_take_batch(TautWorker* src, TautWorker* dst, int
         }
         TautTask* buf[TN_STEAL_BATCH];
         for (int64_t i = 0; i < take; i++) {
-            buf[i] = src->ring[(top + i) & TN_DEQUE_MASK];
+            buf[i] = __atomic_load_n(&src->ring[(top + i) & TN_DEQUE_MASK], __ATOMIC_RELAXED);
         }
         if (__atomic_compare_exchange_n(&src->head, &top, top + take, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             if (dst != NULL && take > 1) {
@@ -609,7 +769,7 @@ static inline TautTask* tn_ring_take_batch(TautWorker* src, TautWorker* dst, int
                 }
             }
             if (is_steal) {
-                if (dst != NULL) dst->local_steals += take;
+                if (dst != NULL) __atomic_fetch_add(&dst->local_steals, take, __ATOMIC_RELAXED);
                 else __atomic_fetch_add(&g_workers[g_num_workers + TN_INJ_SHARDS].local_steals, take, __ATOMIC_RELAXED);
             }
             return buf[0];
@@ -676,7 +836,7 @@ static TautTask* tn_sched_find_work(int my_id) {
 
 static void tn_sched_run_task(TautTask* t, int wid) {
     if (wid >= 0 && wid < g_num_workers) {
-        __atomic_store_n(&g_workers[wid].task_epoch, g_workers[wid].task_epoch + 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_workers[wid].task_epoch, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&g_workers[wid].busy, 1, __ATOMIC_RELEASE);
     }
     int64_t cl = t->closure;
@@ -691,7 +851,7 @@ static void tn_sched_run_task(TautTask* t, int wid) {
     t->result = res;
     __atomic_store_n(&t->done, 1, __ATOMIC_RELEASE);
     if (wid >= 0 && wid <= g_num_workers) {
-        g_workers[wid].local_completed++;
+        __atomic_fetch_add(&g_workers[wid].local_completed, 1, __ATOMIC_RELAXED);
         if (wid < g_num_workers) {
             __atomic_store_n(&g_workers[wid].busy, 0, __ATOMIC_RELEASE);
         }
