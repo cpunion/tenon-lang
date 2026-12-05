@@ -1,40 +1,1092 @@
 use super::*;
 
-pub(super) fn collect_always_unique_locals(body: &Block) -> BTreeSet<String> {
-    let mut candidates: Vec<(usize, String)> = Vec::new();
-    for (idx, stmt) in body.stmts.iter().enumerate() {
-        if let Stmt::Let { name, value, .. } = stmt {
-            let is_fresh_unique = match &value.kind {
-                ExprKind::List(_) | ExprKind::RecordLit { .. } => true,
-                ExprKind::Call { callee, .. } => matches!(&callee.kind, ExprKind::Ident(f) if f == "list_filled"),
-                _ => false,
-            };
-            if is_fresh_unique {
-                candidates.push((idx, name.clone()));
+#[derive(Default)]
+pub(super) struct InterprocUniqueness {
+    /// Functions whose return value is ALWAYS a fresh heap Perceus object (`rc == 1`, non-null).
+    pub fresh_unique_fns: BTreeSet<String>,
+    /// For functions in `fresh_unique_fns` returning a record, RC fields initialized to fresh
+    /// unique heap objects (`rc == 1`, non-null upon return).
+    pub fresh_unique_fields: BTreeMap<String, BTreeSet<String>>,
+    /// `(fn_name, param_idx)` where the function NEVER aliases/escapes `param_idx`.
+    pub non_escaping_params: BTreeSet<(String, usize)>,
+    /// `(fn_name, param_idx, field_name)` where the function NEVER aliases/escapes `param.field`
+    /// and any reassignment of `param.field` installs a fresh unique object (`rc == 1`, non-null).
+    pub non_escaping_record_fields: BTreeSet<(String, usize, String)>,
+}
+
+fn is_fresh_alloc_expr(
+    e: &Expr,
+    fresh_unique_fns: &BTreeSet<String>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> bool {
+    match &e.kind {
+        ExprKind::List(_) => true,
+        ExprKind::RecordLit { name, .. } => {
+            records.get(name).is_some_and(|l| l.c_layout.is_none())
+        }
+        ExprKind::Call { callee, .. } => matches!(
+            &callee.kind,
+            ExprKind::Ident(f)
+                if f == "list_filled"
+                    || f == "bytes_filled"
+                    || f == "bytes_new"
+                    || fresh_unique_fns.contains(f)
+        ),
+        _ => false,
+    }
+}
+
+fn count_ident_occurrences_expr(e: &Expr, name: &str) -> usize {
+    match &e.kind {
+        ExprKind::Ident(s) => usize::from(s == name),
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => 0,
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TryCast { expr: inner, .. }
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::Await(inner)
+        | ExprKind::Field { target: inner, .. }
+        | ExprKind::TupleIndex { target: inner, .. } => count_ident_occurrences_expr(inner, name),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index { target: left, index: right } => {
+            count_ident_occurrences_expr(left, name) + count_ident_occurrences_expr(right, name)
+        }
+        ExprKind::Call { callee, args } => {
+            count_ident_occurrences_expr(callee, name)
+                + args
+                    .iter()
+                    .map(|a| count_ident_occurrences_expr(&a.value, name))
+                    .sum::<usize>()
+        }
+        ExprKind::RecordLit { fields, .. } => fields
+            .iter()
+            .map(|(_, v)| count_ident_occurrences_expr(v, name))
+            .sum(),
+        ExprKind::List(es) | ExprKind::Tuple(es) => es
+            .iter()
+            .map(|v| count_ident_occurrences_expr(v, name))
+            .sum(),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            count_ident_occurrences_expr(cond, name)
+                + count_ident_occurrences_block(then_block, name)
+                + else_branch
+                    .as_deref()
+                    .map_or(0, |eb| count_ident_occurrences_expr(eb, name))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            count_ident_occurrences_expr(scrutinee, name)
+                + arms
+                    .iter()
+                    .map(|a| {
+                        a.guard
+                            .as_ref()
+                            .map_or(0, |g| count_ident_occurrences_expr(g, name))
+                            + count_ident_occurrences_expr(&a.body, name)
+                    })
+                    .sum::<usize>()
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => count_ident_occurrences_block(b, name),
+        _ => 1,
+    }
+}
+
+fn count_ident_occurrences_block(blk: &Block, name: &str) -> usize {
+    let mut n = 0;
+    for s in &blk.stmts {
+        n += match s {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Expr { expr: value, .. }
+            | Stmt::Assert { cond: value, .. } => count_ident_occurrences_expr(value, name),
+            Stmt::Assign { target, value, .. } => {
+                count_ident_occurrences_expr(target, name) + count_ident_occurrences_expr(value, name)
+            }
+            Stmt::Return { value: Some(v), .. } => count_ident_occurrences_expr(v, name),
+            Stmt::While { cond, body, .. } => {
+                count_ident_occurrences_expr(cond, name) + count_ident_occurrences_block(body, name)
+            }
+            Stmt::For { iter, body, .. } => {
+                count_ident_occurrences_expr(iter, name) + count_ident_occurrences_block(body, name)
+            }
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => count_ident_occurrences_block(body, name),
+            _ => 0,
+        };
+    }
+    if let Some(t) = &blk.tail {
+        n += count_ident_occurrences_expr(t, name);
+    }
+    n
+}
+
+/// Collects local vars in `body` that are initialized to a fresh unique allocation and ONLY
+/// mutated in place (never copied/aliased) before the single point where they are consumed
+/// (either returned or stored into a record field).
+fn collect_fresh_single_consume_locals(
+    body: &Block,
+    fresh_unique_fns: &BTreeSet<String>,
+    non_escaping_params: &BTreeSet<(String, usize)>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (idx, s) in body.stmts.iter().enumerate() {
+        if let Stmt::Let { name, value, .. } = s {
+            if !is_fresh_alloc_expr(value, fresh_unique_fns, records) {
+                continue;
+            }
+            // Allow `name` to be consumed once (by `return` / tail `RecordLit` / `self.field = name`),
+            // while all other statements keep `name` strictly unique!
+            let mut consumes = 0usize;
+            let mut ok = true;
+            for st in &body.stmts[(idx + 1)..] {
+                if stmt_keeps_unique_with_callees(st, name, non_escaping_params) {
+                    continue;
+                }
+                // Check if `st` is a single direct move into a record field (`x.f = name`),
+                // including inside a `mutate x { x.f = name; ... }` block.
+                let is_single_field_store = match st {
+                    Stmt::Assign {
+                        target,
+                        op: AssignOp::Set,
+                        value: rhs,
+                        ..
+                    } if matches!(&target.kind, ExprKind::Field { .. })
+                        && matches!(&rhs.kind, ExprKind::Ident(v) if v == name) =>
+                    {
+                        true
+                    }
+                    Stmt::Mutate { body: mb, .. } => {
+                        let mut m_consumes = 0usize;
+                        let mut m_ok = true;
+                        for ms in &mb.stmts {
+                            if stmt_keeps_unique_with_callees(ms, name, non_escaping_params) {
+                                continue;
+                            }
+                            if matches!(
+                                ms,
+                                Stmt::Assign {
+                                    target,
+                                    op: AssignOp::Set,
+                                    value: rhs,
+                                    ..
+                                } if matches!(&target.kind, ExprKind::Field { .. })
+                                    && matches!(&rhs.kind, ExprKind::Ident(v) if v == name)
+                            ) {
+                                m_consumes += 1;
+                            } else {
+                                m_ok = false;
+                                break;
+                            }
+                        }
+                        m_ok && m_consumes == 1 && mb.tail.is_none()
+                    }
+                    _ => false,
+                };
+                if is_single_field_store {
+                    consumes += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if let Some(tail) = &body.tail {
+                    if !expr_keeps_unique_with_callees(tail, name, non_escaping_params) {
+                        // Allow moving `name` ONCE as the direct tail return value or into a tail `RecordLit` field.
+                        if matches!(&tail.kind, ExprKind::Ident(v) if v == name) {
+                            consumes += 1;
+                        } else if let ExprKind::RecordLit { fields, .. } = &tail.kind {
+                            let direct_moves = fields
+                                .iter()
+                                .filter(|(_, fe)| matches!(&fe.kind, ExprKind::Ident(v) if v == name))
+                                .count();
+                            let total_refs = count_ident_occurrences_expr(tail, name);
+                            if direct_moves == 1 && total_refs == 1 {
+                                consumes += 1;
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            if ok && consumes <= 1 {
+                out.insert(name.clone());
             }
         }
     }
-    let mut result = BTreeSet::new();
-    for (decl_idx, name) in candidates {
+    out
+}
+
+fn collect_fn_return_exprs<'a>(blk: &'a Block, out: &mut Vec<Option<&'a Expr>>) {
+    for s in &blk.stmts {
+        match s {
+            Stmt::Return { value, .. } => out.push(value.as_ref()),
+            Stmt::While { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. } => collect_fn_return_exprs(body, out),
+            Stmt::Expr { expr, .. } => collect_expr_return_exprs(expr, out),
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_expr_return_exprs(t, out);
+    }
+}
+
+fn collect_expr_return_exprs<'a>(e: &'a Expr, out: &mut Vec<Option<&'a Expr>>) {
+    match &e.kind {
+        ExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            collect_fn_return_exprs(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_expr_return_exprs(eb, out);
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for a in arms {
+                collect_expr_return_exprs(&a.body, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => collect_fn_return_exprs(b, out),
+        _ => {}
+    }
+}
+
+pub(super) fn fn_returns_only_record_lit_or_sret(
+    f: &FnDecl,
+    tag: i64,
+    nfields: usize,
+    sret_fns: &BTreeMap<String, LlvmRecordLayout>,
+) -> bool {
+    let mut rets: Vec<Option<&Expr>> = Vec::new();
+    collect_fn_return_exprs(&f.body, &mut rets);
+    if let Some(tail) = &f.body.tail {
+        if !matches!(&tail.kind, ExprKind::If { .. } | ExprKind::Match { .. }) {
+            rets.push(Some(tail));
+        }
+    }
+    !rets.is_empty()
+        && rets.iter().all(|r| {
+            let Some(e) = r else {
+                return false;
+            };
+            match &e.kind {
+                ExprKind::RecordLit { .. } => true,
+                ExprKind::Call { callee, .. } => matches!(
+                    &callee.kind,
+                    ExprKind::Ident(g)
+                        if sret_fns.get(g).is_some_and(|l| l.tag == tag && l.fields.len() == nfields)
+                ),
+                _ => false,
+            }
+        })
+}
+
+pub(super) fn compute_interproc_uniqueness(
+    sync_fns: &[&FnDecl],
+    records: &BTreeMap<String, LlvmRecordLayout>,
+    alias_bases: &BTreeMap<String, TypeExpr>,
+) -> InterprocUniqueness {
+    let mut res = InterprocUniqueness::default();
+
+    // Pass 1: Fixed-point `non_escaping_params` (least fixed point, sound even with recursion).
+    loop {
+        let mut changed = false;
+        for f in sync_fns {
+            if !f.type_params.is_empty() {
+                continue;
+            }
+            for (pidx, p) in f.params.iter().enumerate() {
+                let key = (f.name.clone(), pidx);
+                if res.non_escaping_params.contains(&key) {
+                    continue;
+                }
+                if block_keeps_unique_with_callees(&f.body, &p.name, &res.non_escaping_params) {
+                    res.non_escaping_params.insert(key);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Pass 2: Fixed-point `fresh_unique_fns` & `fresh_unique_fields`.
+    loop {
+        let mut changed = false;
+        for f in sync_fns {
+            if !f.type_params.is_empty() || res.fresh_unique_fns.contains(&f.name) {
+                continue;
+            }
+            let Some(rt) = &f.ret_ty else {
+                continue;
+            };
+            let rt_base = resolve_alias_ty(rt, alias_bases);
+            let ret_is_heap_record_or_list = match &rt_base {
+                TypeExpr::Named { name, .. } if name == "List" || name == "Bytes" => true,
+                TypeExpr::Named { name, .. } => {
+                    records.get(name).is_some_and(|l| l.c_layout.is_none())
+                }
+                _ => false,
+            };
+            if !ret_is_heap_record_or_list {
+                continue;
+            }
+            let mut rets: Vec<Option<&Expr>> = Vec::new();
+            collect_fn_return_exprs(&f.body, &mut rets);
+            if let Some(tail) = &f.body.tail {
+                // Only add tail if it is a direct value expression (not an `if`/`match` whose returns are already gathered).
+                if !matches!(&tail.kind, ExprKind::If { .. } | ExprKind::Match { .. }) {
+                    rets.push(Some(tail));
+                }
+            }
+            if rets.is_empty() || rets.iter().any(|r| r.is_none()) {
+                continue;
+            }
+            let fresh_locals = collect_fresh_single_consume_locals(
+                &f.body,
+                &res.fresh_unique_fns,
+                &res.non_escaping_params,
+                records,
+            );
+            let all_fresh = rets.iter().all(|r| {
+                let e = r.unwrap();
+                is_fresh_alloc_expr(e, &res.fresh_unique_fns, records)
+                    || matches!(&e.kind, ExprKind::Ident(v) if fresh_locals.contains(v))
+            });
+            if !all_fresh {
+                continue;
+            }
+            res.fresh_unique_fns.insert(f.name.clone());
+            changed = true;
+
+            // Compute `fresh_unique_fields` for record constructors (intersection across all return paths).
+            let mut common_fields: Option<BTreeSet<String>> = None;
+            for r in &rets {
+                let e = r.unwrap();
+                let mut fset = BTreeSet::new();
+                match &e.kind {
+                    ExprKind::RecordLit { fields, .. } => {
+                        for (fname, fexpr) in fields {
+                            let is_fresh_fld =
+                                is_fresh_alloc_expr(fexpr, &res.fresh_unique_fns, records)
+                                    || matches!(&fexpr.kind, ExprKind::Ident(v) if fresh_locals.contains(v));
+                            if is_fresh_fld {
+                                fset.insert(fname.clone());
+                            }
+                        }
+                    }
+                    ExprKind::Call { callee, .. } => {
+                        if let ExprKind::Ident(g) = &callee.kind {
+                            if let Some(gf) = res.fresh_unique_fields.get(g) {
+                                fset.extend(gf.iter().cloned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                common_fields = Some(match common_fields {
+                    None => fset,
+                    Some(prev) => prev.intersection(&fset).cloned().collect(),
+                });
+            }
+            if let Some(cf) = common_fields {
+                if !cf.is_empty() {
+                    res.fresh_unique_fields.insert(f.name.clone(), cf);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Pass 3: Fixed-point `non_escaping_record_fields`.
+    loop {
+        let mut changed = false;
+        for f in sync_fns {
+            if !f.type_params.is_empty() {
+                continue;
+            }
+            let fresh_locals = collect_fresh_single_consume_locals(
+                &f.body,
+                &res.fresh_unique_fns,
+                &res.non_escaping_params,
+                records,
+            );
+            for (pidx, p) in f.params.iter().enumerate() {
+                if !res.non_escaping_params.contains(&(f.name.clone(), pidx)) {
+                    continue;
+                }
+                let p_base = resolve_alias_ty(&p.ty, alias_bases);
+                let TypeExpr::Named { name: rname, .. } = &p_base else {
+                    continue;
+                };
+                let Some(layout) = records.get(rname) else {
+                    continue;
+                };
+                if layout.c_layout.is_some() {
+                    continue;
+                }
+                for fl in &layout.fields {
+                    let key = (f.name.clone(), pidx, fl.name.clone());
+                    if res.non_escaping_record_fields.contains(&key) {
+                        continue;
+                    }
+                    if field_keeps_unique_interproc_block(
+                        &f.body,
+                        &p.name,
+                        &fl.name,
+                        &fresh_locals,
+                        &res,
+                        records,
+                    ) {
+                        res.non_escaping_record_fields.insert(key);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    res
+}
+
+pub(super) fn collect_always_unique_locals_interproc(
+    body: &Block,
+    interproc: &InterprocUniqueness,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> (BTreeSet<String>, BTreeSet<(String, String)>) {
+    let mut candidates: Vec<(usize, String, Option<BTreeSet<String>>)> = Vec::new();
+    for (idx, stmt) in body.stmts.iter().enumerate() {
+        if let Stmt::Let { name, value, .. } = stmt {
+            if is_fresh_alloc_expr(value, &interproc.fresh_unique_fns, records) {
+                let init_fields = match &value.kind {
+                    ExprKind::Call { callee, .. } => {
+                        if let ExprKind::Ident(g) = &callee.kind {
+                            interproc.fresh_unique_fields.get(g).cloned()
+                        } else {
+                            None
+                        }
+                    }
+                    ExprKind::RecordLit { fields, .. } => {
+                        let mut fs = BTreeSet::new();
+                        for (fname, fexpr) in fields {
+                            if is_fresh_alloc_expr(fexpr, &interproc.fresh_unique_fns, records) {
+                                fs.insert(fname.clone());
+                            }
+                        }
+                        if fs.is_empty() { None } else { Some(fs) }
+                    }
+                    _ => None,
+                };
+                candidates.push((idx, name.clone(), init_fields));
+            }
+        }
+    }
+    let fresh_locals = collect_fresh_single_consume_locals(
+        body,
+        &interproc.fresh_unique_fns,
+        &interproc.non_escaping_params,
+        records,
+    );
+    let mut result_vars = BTreeSet::new();
+    let mut result_fields = BTreeSet::new();
+    for (decl_idx, name, init_fields) in candidates {
         let mut ok = true;
         for stmt in &body.stmts[(decl_idx + 1)..] {
-            if !stmt_keeps_unique(stmt, &name) {
+            if !stmt_keeps_unique_with_callees(stmt, &name, &interproc.non_escaping_params) {
                 ok = false;
                 break;
             }
         }
         if ok {
             if let Some(tail) = &body.tail {
-                if !expr_keeps_unique(tail, &name) {
+                if !expr_keeps_unique_with_callees(tail, &name, &interproc.non_escaping_params) {
                     ok = false;
                 }
             }
         }
         if ok {
-            result.insert(name);
+            result_vars.insert(name.clone());
+            if let Some(fnames) = init_fields {
+                for fname in fnames {
+                    let mut fok = true;
+                    for stmt in &body.stmts[(decl_idx + 1)..] {
+                        if !field_keeps_unique_interproc_stmt(
+                            stmt,
+                            &name,
+                            &fname,
+                            &fresh_locals,
+                            interproc,
+                            records,
+                        ) {
+                            fok = false;
+                            break;
+                        }
+                    }
+                    if fok {
+                        if let Some(tail) = &body.tail {
+                            if !field_keeps_unique_interproc_expr(
+                                tail,
+                                &name,
+                                &fname,
+                                &fresh_locals,
+                                interproc,
+                                records,
+                            ) {
+                                fok = false;
+                            }
+                        }
+                    }
+                    if fok {
+                        result_fields.insert((name.clone(), fname));
+                    }
+                }
+            }
         }
     }
-    result
+    (result_vars, result_fields)
+}
+
+fn block_keeps_unique_with_callees(
+    blk: &Block,
+    name: &str,
+    non_escaping_params: &BTreeSet<(String, usize)>,
+) -> bool {
+    blk.stmts
+        .iter()
+        .all(|s| stmt_keeps_unique_with_callees(s, name, non_escaping_params))
+        && blk
+            .tail
+            .as_deref()
+            .is_none_or(|t| expr_keeps_unique_with_callees(t, name, non_escaping_params))
+}
+
+fn stmt_keeps_unique_with_callees(
+    stmt: &Stmt,
+    name: &str,
+    non_escaping_params: &BTreeSet<(String, usize)>,
+) -> bool {
+    match stmt {
+        Stmt::Let { name: ln, value, .. } => {
+            ln != name && expr_keeps_unique_with_callees(value, name, non_escaping_params)
+        }
+        Stmt::Assign { target, op, value, .. } => match &target.kind {
+            ExprKind::Ident(vn) if vn == name => {
+                if *op != AssignOp::Set {
+                    return false;
+                }
+                match &value.kind {
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
+                            && args.len() == 2
+                            && matches!(&args[0].value.kind, ExprKind::Ident(s) if s == name) =>
+                    {
+                        expr_keeps_unique_with_callees(&args[1].value, name, non_escaping_params)
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "list_pop_shrink")
+                            && args.len() == 1
+                            && matches!(&args[0].value.kind, ExprKind::Ident(s) if s == name) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            ExprKind::Index { target: lt, index } => {
+                let t_ok = matches!(&lt.kind, ExprKind::Ident(s) if s == name)
+                    || expr_keeps_unique_with_callees(lt, name, non_escaping_params);
+                t_ok && expr_keeps_unique_with_callees(index, name, non_escaping_params)
+                    && expr_keeps_unique_with_callees(value, name, non_escaping_params)
+            }
+            ExprKind::Field { target: ot, .. } => {
+                let t_ok = matches!(&ot.kind, ExprKind::Ident(s) if s == name)
+                    || expr_keeps_unique_with_callees(ot, name, non_escaping_params);
+                t_ok && expr_keeps_unique_with_callees(value, name, non_escaping_params)
+            }
+            _ => {
+                expr_keeps_unique_with_callees(target, name, non_escaping_params)
+                    && expr_keeps_unique_with_callees(value, name, non_escaping_params)
+            }
+        },
+        Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
+            block_keeps_unique_with_callees(body, name, non_escaping_params)
+        }
+        Stmt::Return { value, .. } => value
+            .as_ref()
+            .is_none_or(|e| expr_keeps_unique_with_callees(e, name, non_escaping_params)),
+        Stmt::Assert { cond, .. } => {
+            expr_keeps_unique_with_callees(cond, name, non_escaping_params)
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_keeps_unique_with_callees(cond, name, non_escaping_params)
+                && block_keeps_unique_with_callees(body, name, non_escaping_params)
+        }
+        Stmt::Expr { expr, .. } => expr_keeps_unique_with_callees(expr, name, non_escaping_params),
+        Stmt::Break { .. } | Stmt::Continue { .. } => true,
+        Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            block_keeps_unique_with_callees(body, name, non_escaping_params)
+        }
+        Stmt::LetTuple { .. } | Stmt::For { .. } => false,
+    }
+}
+
+fn expr_keeps_unique_with_callees(
+    expr: &Expr,
+    name: &str,
+    non_escaping_params: &BTreeSet<(String, usize)>,
+) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(s) => s != name,
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => true,
+        ExprKind::Index { target, index } => {
+            let t_ok = matches!(&target.kind, ExprKind::Ident(s) if s == name)
+                || expr_keeps_unique_with_callees(target, name, non_escaping_params);
+            t_ok && expr_keeps_unique_with_callees(index, name, non_escaping_params)
+        }
+        ExprKind::Field { target, .. } | ExprKind::TupleIndex { target, .. } => {
+            matches!(&target.kind, ExprKind::Ident(s) if s == name)
+                || expr_keeps_unique_with_callees(target, name, non_escaping_params)
+        }
+        ExprKind::Call { callee, args } => {
+            if matches!(&callee.kind, ExprKind::Ident(f) if f == "len")
+                && args.len() == 1
+                && matches!(&args[0].value.kind, ExprKind::Ident(s) if s == name)
+            {
+                return true;
+            }
+            let callee_name = match &callee.kind {
+                ExprKind::Ident(f) => Some(f.as_str()),
+                _ => None,
+            };
+            if !expr_keeps_unique_with_callees(callee, name, non_escaping_params) {
+                return false;
+            }
+            let mut direct_pass_count = 0usize;
+            for (idx, a) in args.iter().enumerate() {
+                if matches!(&a.value.kind, ExprKind::Ident(s) if s == name) {
+                    if let Some(fnm) = callee_name {
+                        if non_escaping_params.contains(&(fnm.to_string(), idx)) {
+                            direct_pass_count += 1;
+                            if direct_pass_count > 1 {
+                                return false;
+                            }
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                if !expr_keeps_unique_with_callees(&a.value, name, non_escaping_params) {
+                    return false;
+                }
+            }
+            true
+        }
+        ExprKind::Unary { expr: inner, .. } => {
+            expr_keeps_unique_with_callees(inner, name, non_escaping_params)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr_keeps_unique_with_callees(left, name, non_escaping_params)
+                && expr_keeps_unique_with_callees(right, name, non_escaping_params)
+        }
+        ExprKind::RecordLit { fields, .. } => fields
+            .iter()
+            .all(|(_, e)| expr_keeps_unique_with_callees(e, name, non_escaping_params)),
+        ExprKind::List(es) | ExprKind::Tuple(es) => es
+            .iter()
+            .all(|e| expr_keeps_unique_with_callees(e, name, non_escaping_params)),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_keeps_unique_with_callees(cond, name, non_escaping_params)
+                && block_keeps_unique_with_callees(then_block, name, non_escaping_params)
+                && else_branch
+                    .as_deref()
+                    .is_none_or(|e| expr_keeps_unique_with_callees(e, name, non_escaping_params))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            if !expr_keeps_unique_with_callees(scrutinee, name, non_escaping_params) {
+                return false;
+            }
+            arms.iter().all(|a| {
+                let shadows = a.patterns.iter().any(|p| pattern_mentions_name(p, name));
+                !shadows
+                    && a.guard
+                        .as_ref()
+                        .is_none_or(|g| expr_keeps_unique_with_callees(g, name, non_escaping_params))
+                    && expr_keeps_unique_with_callees(&a.body, name, non_escaping_params)
+            })
+        }
+        ExprKind::Block(blk) | ExprKind::Unsafe(blk) => {
+            block_keeps_unique_with_callees(blk, name, non_escaping_params)
+        }
+        ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Await(e) => expr_keeps_unique_with_callees(e, name, non_escaping_params),
+        _ => false,
+    }
+}
+
+fn field_keeps_unique_interproc_block(
+    blk: &Block,
+    owner: &str,
+    field: &str,
+    fresh_locals: &BTreeSet<String>,
+    interproc: &InterprocUniqueness,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> bool {
+    blk.stmts.iter().all(|s| {
+        field_keeps_unique_interproc_stmt(s, owner, field, fresh_locals, interproc, records)
+    }) && blk.tail.as_deref().is_none_or(|t| {
+        field_keeps_unique_interproc_expr(t, owner, field, fresh_locals, interproc, records)
+    })
+}
+
+fn field_keeps_unique_interproc_stmt(
+    stmt: &Stmt,
+    owner: &str,
+    field: &str,
+    fresh_locals: &BTreeSet<String>,
+    interproc: &InterprocUniqueness,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> bool {
+    match stmt {
+        Stmt::Let { name, value, .. } => {
+            name != owner
+                && field_keeps_unique_interproc_expr(
+                    value,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                )
+        }
+        Stmt::Assign { target, op, value, .. } => {
+            if is_owner_field_expr(target, owner, field) {
+                if *op != AssignOp::Set {
+                    return false;
+                }
+                // Allow replacing `owner.field` with `push(owner.field, v)`, `list_pop_shrink(owner.field)`,
+                // a fresh unique allocation, or a single-consume fresh local var!
+                match &value.kind {
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
+                            && args.len() == 2
+                            && is_owner_field_expr(&args[0].value, owner, field) =>
+                    {
+                        return field_keeps_unique_interproc_expr(
+                            &args[1].value,
+                            owner,
+                            field,
+                            fresh_locals,
+                            interproc,
+                            records,
+                        );
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "list_pop_shrink")
+                            && args.len() == 1
+                            && is_owner_field_expr(&args[0].value, owner, field) =>
+                    {
+                        return true;
+                    }
+                    ExprKind::Ident(v) if fresh_locals.contains(v) => return true,
+                    _ if is_fresh_alloc_expr(value, &interproc.fresh_unique_fns, records) => {
+                        return field_keeps_unique_interproc_expr(
+                            value,
+                            owner,
+                            field,
+                            fresh_locals,
+                            interproc,
+                            records,
+                        );
+                    }
+                    _ => return false,
+                }
+            }
+            let target_ok = match &target.kind {
+                ExprKind::Index { target: lt, index } => {
+                    (is_owner_field_expr(lt, owner, field)
+                        || field_keeps_unique_interproc_expr(
+                            lt,
+                            owner,
+                            field,
+                            fresh_locals,
+                            interproc,
+                            records,
+                        ))
+                        && field_keeps_unique_interproc_expr(
+                            index,
+                            owner,
+                            field,
+                            fresh_locals,
+                            interproc,
+                            records,
+                        )
+                }
+                _ => field_keeps_unique_interproc_expr(
+                    target,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                ),
+            };
+            target_ok
+                && field_keeps_unique_interproc_expr(
+                    value,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                )
+        }
+        Stmt::Mutate { body, .. }
+        | Stmt::Phase { body, .. }
+        | Stmt::Defer { body, .. }
+        | Stmt::Ghost { body, .. } => field_keeps_unique_interproc_block(
+            body,
+            owner,
+            field,
+            fresh_locals,
+            interproc,
+            records,
+        ),
+        Stmt::While { cond, body, .. } => {
+            field_keeps_unique_interproc_expr(cond, owner, field, fresh_locals, interproc, records)
+                && field_keeps_unique_interproc_block(
+                    body,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                )
+        }
+        Stmt::Return { value, .. } => value.as_ref().is_none_or(|e| {
+            field_keeps_unique_interproc_expr(e, owner, field, fresh_locals, interproc, records)
+        }),
+        Stmt::Assert { cond, .. } => {
+            field_keeps_unique_interproc_expr(cond, owner, field, fresh_locals, interproc, records)
+        }
+        Stmt::Expr { expr, .. } => {
+            field_keeps_unique_interproc_expr(expr, owner, field, fresh_locals, interproc, records)
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => true,
+        Stmt::LetTuple { .. } | Stmt::For { .. } => false,
+    }
+}
+
+fn field_keeps_unique_interproc_expr(
+    expr: &Expr,
+    owner: &str,
+    field: &str,
+    fresh_locals: &BTreeSet<String>,
+    interproc: &InterprocUniqueness,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> bool {
+    if is_owner_field_expr(expr, owner, field) {
+        return false;
+    }
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => true,
+        ExprKind::Ident(s) => s != owner,
+        ExprKind::Index { target, index } => {
+            (is_owner_field_expr(target, owner, field)
+                || field_keeps_unique_interproc_expr(
+                    target,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                ))
+                && field_keeps_unique_interproc_expr(
+                    index,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                )
+        }
+        ExprKind::Field { target, .. } | ExprKind::TupleIndex { target, .. } => {
+            // Accessing a DIFFERENT field of `owner` (`owner.head`, `owner.count`) does not touch `owner.field`!
+            matches!(&target.kind, ExprKind::Ident(s) if s == owner)
+                || field_keeps_unique_interproc_expr(
+                    target,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                )
+        }
+        ExprKind::Call { callee, args } => {
+            if matches!(&callee.kind, ExprKind::Ident(f) if f == "len")
+                && args.len() == 1
+                && is_owner_field_expr(&args[0].value, owner, field)
+            {
+                return true;
+            }
+            let callee_name = match &callee.kind {
+                ExprKind::Ident(f) => Some(f.as_str()),
+                _ => None,
+            };
+            if !field_keeps_unique_interproc_expr(
+                callee,
+                owner,
+                field,
+                fresh_locals,
+                interproc,
+                records,
+            ) {
+                return false;
+            }
+            for (idx, a) in args.iter().enumerate() {
+                if is_owner_field_expr(&a.value, owner, field) {
+                    if let Some(fnm) = callee_name {
+                        if interproc.non_escaping_params.contains(&(fnm.to_string(), idx)) {
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                if matches!(&a.value.kind, ExprKind::Ident(s) if s == owner) {
+                    if let Some(fnm) = callee_name {
+                        if interproc.non_escaping_record_fields.contains(&(
+                            fnm.to_string(),
+                            idx,
+                            field.to_string(),
+                        )) {
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                if !field_keeps_unique_interproc_expr(
+                    &a.value,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                ) {
+                    return false;
+                }
+            }
+            true
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Await(e) => {
+            field_keeps_unique_interproc_expr(e, owner, field, fresh_locals, interproc, records)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            field_keeps_unique_interproc_expr(left, owner, field, fresh_locals, interproc, records)
+                && field_keeps_unique_interproc_expr(
+                    right,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                )
+        }
+        ExprKind::RecordLit { fields, .. } => fields.iter().all(|(_, e)| {
+            field_keeps_unique_interproc_expr(e, owner, field, fresh_locals, interproc, records)
+        }),
+        ExprKind::List(es) | ExprKind::Tuple(es) => es.iter().all(|e| {
+            field_keeps_unique_interproc_expr(e, owner, field, fresh_locals, interproc, records)
+        }),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            field_keeps_unique_interproc_expr(cond, owner, field, fresh_locals, interproc, records)
+                && field_keeps_unique_interproc_block(
+                    then_block,
+                    owner,
+                    field,
+                    fresh_locals,
+                    interproc,
+                    records,
+                )
+                && else_branch.as_deref().is_none_or(|e| {
+                    field_keeps_unique_interproc_expr(
+                        e,
+                        owner,
+                        field,
+                        fresh_locals,
+                        interproc,
+                        records,
+                    )
+                })
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            field_keeps_unique_interproc_expr(
+                scrutinee,
+                owner,
+                field,
+                fresh_locals,
+                interproc,
+                records,
+            ) && arms.iter().all(|a| {
+                !a.patterns.iter().any(|p| pattern_mentions_name(p, owner))
+                    && a.guard.as_ref().is_none_or(|g| {
+                        field_keeps_unique_interproc_expr(
+                            g,
+                            owner,
+                            field,
+                            fresh_locals,
+                            interproc,
+                            records,
+                        )
+                    })
+                    && field_keeps_unique_interproc_expr(
+                        &a.body,
+                        owner,
+                        field,
+                        fresh_locals,
+                        interproc,
+                        records,
+                    )
+            })
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+            field_keeps_unique_interproc_block(b, owner, field, fresh_locals, interproc, records)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn block_keeps_unique(blk: &Block, name: &str) -> bool {

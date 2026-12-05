@@ -14,11 +14,13 @@ pub record Rng {
 
 impl Rng {
     /// Creates a deterministic PRNG stream initialized with `seed`.
+    @inline
     pub pure fn from_seed(seed Int) Rng {
         Rng { state = seed }
     }
 
     /// Advances SplitMix64 state and returns the next 64-bit pseudo-random integer.
+    @inline
     @mem.no_heap
     pub pure fn next_int(inout self) Int {
         let s = wrapping_add(self.state, -7046029254386353131)

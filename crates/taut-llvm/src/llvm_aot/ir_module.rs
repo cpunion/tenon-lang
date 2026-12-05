@@ -263,6 +263,52 @@ fn emit_llvm_ir_units_inner(
         }
     }
 
+    let interproc_uniqueness = compute_interproc_uniqueness(&sync_fns, &records, &alias_bases);
+
+    // Also allow zero-alloc `__sret` for `fresh_unique_fns` returning small records WITH RC fields
+    // (e.g., `Deque.new`, `MinHeap.new`, `Map.new`, `OrderedMap.new`, `CyclicGraph.new`) so callers
+    // holding a provably non-escaping local container can stack-promote the outer header record into
+    // CPU registers via LLVM SROA while still Perceus-freeing all RC fields on scope exit!
+    loop {
+        let mut added = false;
+        for f in &sync_fns {
+            if f.name == "main"
+                || !f.type_params.is_empty()
+                || sret_pod_fns.contains_key(&f.name)
+                || !interproc_uniqueness.fresh_unique_fns.contains(&f.name)
+                || extract_export_name(&f.attrs, &f.name).is_some()
+                || f.attrs.iter().any(|a| a.name == "mem.arena")
+            {
+                continue;
+            }
+            let Some(rt) = &f.ret_ty else {
+                continue;
+            };
+            let rt_base = resolve_alias_ty(rt, &alias_bases);
+            let TypeExpr::Named { name: rname, .. } = &rt_base else {
+                continue;
+            };
+            let Some(lay) = records.get(rname) else {
+                continue;
+            };
+            if lay.c_layout.is_some()
+                || lay.has_drop
+                || lay.fields.is_empty()
+                || lay.fields.len() > 8
+                || lay.rc_mask == (RC_MASK_ALL as i64)
+            {
+                continue;
+            }
+            if fn_returns_only_record_lit_or_sret(f, lay.tag, lay.fields.len(), &sret_pod_fns) {
+                sret_pod_fns.insert(f.name.clone(), lay.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
     struct IrUnitAcc {
         fn_defs: String,
         string_globals: Vec<(String, String)>,
@@ -399,6 +445,7 @@ fn emit_llvm_ir_units_inner(
         cg.cross_unit_linkage = multi_unit;
         cg.string_prefix = spfx.clone();
         cg.enable_trace = enable_trace_flag;
+        cg.interproc_uniqueness = &interproc_uniqueness;
         let is_user_pub_method = f.is_pub
             && f.name.starts_with("__m__")
             && (f.span.file_id == 0
@@ -446,6 +493,7 @@ fn emit_llvm_ir_units_inner(
             cg_sret.c_abi_arch = c_abi_arch;
             cg_sret.cross_unit_linkage = multi_unit;
             cg_sret.string_prefix = spfx.clone();
+            cg_sret.interproc_uniqueness = &interproc_uniqueness;
             acc.fn_defs.push_str(&cg_sret.emit_sret_pod_fn(f, &sret_lay)?);
             acc.fn_defs.push('\n');
         }
@@ -486,6 +534,7 @@ fn emit_llvm_ir_units_inner(
             cg_opt.c_abi_arch = c_abi_arch;
             cg_opt.cross_unit_linkage = multi_unit;
             cg_opt.string_prefix = spfx.clone();
+            cg_opt.interproc_uniqueness = &interproc_uniqueness;
             acc.fn_defs.push_str(&cg_opt.emit_opt_unboxed_fn(f)?);
             acc.fn_defs.push('\n');
         }

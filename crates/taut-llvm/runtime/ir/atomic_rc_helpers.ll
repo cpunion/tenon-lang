@@ -94,6 +94,13 @@ ret0:
   ret i64 0
 }
 
+define internal void @__tn_assume_unique(i64 %p) alwaysinline {
+entry:
+  %nz = icmp ne i64 %p, 0
+  call void @llvm.assume(i1 %nz)
+  ret void
+}
+
 define internal i64 @__tn_list_push(i64 %p, i64 %val) alwaysinline {
 entry:
   %nz = icmp ne i64 %p, 0
@@ -122,7 +129,7 @@ chk_cap:
 fast:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %fp = getelementptr inbounds i64, ptr %base, i64 %len
-  store i64 %val, ptr %fp, align 8, !tbaa !10
+  store i64 %val, ptr %fp, align 8, !tbaa !16
   %nlen = add nsw i64 %len, 1
   store i64 %nlen, ptr %lp, align 8, !tbaa !8
   ret i64 %p

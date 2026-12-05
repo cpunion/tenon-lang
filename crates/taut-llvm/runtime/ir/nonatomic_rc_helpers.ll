@@ -47,12 +47,24 @@ chk:
   %uniq = icmp eq i64 %rc, 1
   br i1 %uniq, label %retp, label %slow
 slow:
-  %cow = tail call i64 @taut_rc_ensure_unique(i64 %p)
+  %cow = call i64 @taut_rc_ensure_unique(i64 %p)
+  call void @__tn_assume_unique(i64 %cow)
   ret i64 %cow
 retp:
   ret i64 %p
 ret0:
   ret i64 0
+}
+
+define internal void @__tn_assume_unique(i64 %p) alwaysinline {
+entry:
+  %nz = icmp ne i64 %p, 0
+  call void @llvm.assume(i1 %nz)
+  %obj = inttoptr i64 %p to ptr
+  %rc = load i64, ptr %obj, align 8, !tbaa !6
+  %u1 = icmp eq i64 %rc, 1
+  call void @llvm.assume(i1 %u1)
+  ret void
 }
 
 define internal i64 @__tn_list_push(i64 %p, i64 %val) alwaysinline {
@@ -74,12 +86,13 @@ chk_cap:
 fast:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %fp = getelementptr inbounds i64, ptr %base, i64 %len
-  store i64 %val, ptr %fp, align 8, !tbaa !10
+  store i64 %val, ptr %fp, align 8, !tbaa !16
   %nlen = add nsw i64 %len, 1
   store i64 %nlen, ptr %lp, align 8, !tbaa !8
   ret i64 %p
 slow:
-  %res = tail call i64 @taut_list_push(i64 %p, i64 %val)
+  %res = call i64 @taut_list_push(i64 %p, i64 %val)
+  call void @__tn_assume_unique(i64 %res)
   ret i64 %res
 }
 
@@ -115,7 +128,8 @@ fast:
   store i64 %nlen, ptr %lp, align 8, !tbaa !8
   ret i64 %p
 slow:
-  %res = tail call i64 @taut_flat_list_push(i64 %p, i64 %eb, ptr %vp)
+  %res = call i64 @taut_flat_list_push(i64 %p, i64 %eb, ptr %vp)
+  call void @__tn_assume_unique(i64 %res)
   ret i64 %res
 }
 
@@ -151,7 +165,8 @@ fast:
   store i64 %nlen, ptr %lp, align 8, !tbaa !8
   ret i64 %p
 slow:
-  %res = tail call i64 @taut_flat_pod_list_push(i64 %p, i64 %eb, ptr %vp)
+  %res = call i64 @taut_flat_pod_list_push(i64 %p, i64 %eb, ptr %vp)
+  call void @__tn_assume_unique(i64 %res)
   ret i64 %res
 }
 
@@ -179,7 +194,8 @@ fast:
   store i64 %nlen, ptr %lp, align 8, !tbaa !8
   ret i64 %p
 slow:
-  %res = tail call i64 @taut_list_pop_shrink(i64 %p)
+  %res = call i64 @taut_list_pop_shrink(i64 %p)
+  call void @__tn_assume_unique(i64 %res)
   ret i64 %res
 retp:
   ret i64 %p

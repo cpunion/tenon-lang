@@ -575,11 +575,15 @@ struct LlvmFnGen<'a> {
     owned_rc_vars: BTreeSet<String>,
     borrowed_rc_vars: BTreeSet<String>,
     always_unique_vars: BTreeSet<String>,
+    fresh_heap_unique_vars: BTreeSet<String>,
     always_unique_fields: BTreeSet<(String, String)>,
+    stack_promoted_locals: BTreeSet<String>,
+    interproc_uniqueness: &'a InterprocUniqueness,
     cur_stack_promotable: BTreeSet<String>,
     cur_last_use_move_spans: BTreeSet<usize>,
     active_arena_mark: Option<String>,
     rc_scopes: Vec<Vec<(String, String)>>,
+    stack_rc_scopes: Vec<Vec<(String, LlvmRecordLayout)>>,
     temp_rc_scopes: Vec<Vec<String>>,
     loop_stack: Vec<LlvmLoopCtx>,
     fn_returns_rc: bool,
@@ -600,6 +604,12 @@ struct LlvmFnGen<'a> {
 }
 
 static EMPTY_DROP_TAGS: BTreeSet<i64> = BTreeSet::new();
+static EMPTY_INTERPROC_UNIQUENESS: InterprocUniqueness = InterprocUniqueness {
+    fresh_unique_fns: BTreeSet::new(),
+    fresh_unique_fields: BTreeMap::new(),
+    non_escaping_params: BTreeSet::new(),
+    non_escaping_record_fields: BTreeSet::new(),
+};
 
 #[derive(Clone, Copy)]
 enum DirectCallMode<'a> {
