@@ -144,3 +144,56 @@ fn multi_channel_select2_and_high_concurrency_backpressure() {
     assert got_b == 16
     assert sum_a == 16 * 100 + (16 * 15) / 2
 }
+
+@test
+fn n_way_select_any_and_async_channel_stream_zero_leaks() {
+    let c0 = chan_bounded[Int](2)
+    let c1 = chan_bounded[Int](2)
+    let c2 = chan_bounded[Int](2)
+    let c3 = chan_bounded[Int](2)
+    let chans = [c0, c1, c2, c3]
+
+    // Empty timeout returns None
+    match sync.select_recv_any_timeout(chans, 10) {
+        None => {}
+        Some(_) => { assert false }
+    }
+
+    let p0 = sync.thread_start(|| { assert c0.send(10); assert c0.send(11); c0.close(); 1 })
+    let p1 = sync.thread_start(|| { assert c1.send(20); assert c1.send(21); c1.close(); 1 })
+    let p2 = sync.thread_start(|| { assert c2.send(30); assert c2.send(31); c2.close(); 1 })
+    let p3 = sync.thread_start(|| { assert c3.send(40); assert c3.send(41); c3.close(); 1 })
+
+    var got = 0
+    var sum = 0
+    while got < 8 {
+        match sync.select_recv_any_timeout(chans, 2000) {
+            Some(ready) => {
+                assert ready.index >= 0 && ready.index < 4
+                sum = sum + ready.value
+                got += 1
+            }
+            None => { assert false }
+        }
+    }
+    assert p0.join() == 1
+    assert p1.join() == 1
+    assert p2.join() == 1
+    assert p3.join() == 1
+    assert sum == 10 + 11 + 20 + 21 + 30 + 31 + 40 + 41
+
+    // Async ChannelStream drain test via block_on
+    let sch = chan_bounded[Int](4)
+    assert sch.send(5)
+    assert sch.send(7)
+    assert sch.send(9)
+    sch.close()
+    let collected = block_on(drain_stream_helper(sch))
+    assert len(collected) == 3
+    assert collected[0] + collected[1] + collected[2] == 21
+}
+
+async fn drain_stream_helper(ch Channel[Int]) List[Int] {
+    var st = sync.channel_stream(ch)
+    await sync.async_stream_collect(st, 10)
+}

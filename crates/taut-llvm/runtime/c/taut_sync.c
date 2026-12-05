@@ -590,6 +590,144 @@ int64_t taut_chan_select2_timeout(int64_t ch_a_ptr, int64_t ch_b_ptr, int64_t ti
     return ret;
 }
 
+/* Kernel-parked zero-busy-spin N-way channel select with fair round-robin start offset.
+ * Returns:
+ *   0..n-1 -> received item from chans[idx] (stored in *out_val)
+ *  -1      -> all channels closed & empty (or n <= 0)
+ *  -2      -> timed out
+ */
+int64_t taut_chan_select_n_timeout(const int64_t* chans, int64_t n, int64_t timeout_ms, int64_t* out_val) {
+    if (out_val) *out_val = 0;
+    if (!chans || n <= 0) return -1;
+
+    int64_t start = (int64_t)(__atomic_fetch_add(&g_chan_select_rr, 1, __ATOMIC_RELAXED) % (uint64_t)n);
+    int64_t v = 0;
+    int all_closed = 1;
+    for (int64_t k = 0; k < n; k++) {
+        int64_t idx = (start + k) % n;
+        int64_t cp = chans[idx];
+        if (cp == 0) continue;
+        TautChanInner* ch = (TautChanInner*)(uintptr_t)((TautObj*)(uintptr_t)cp)->fields[0];
+        int st = taut_chan_pop_status(ch, &v);
+        if (st == 1) {
+            if (out_val) *out_val = v;
+            return idx;
+        }
+        if (st == 0) all_closed = 0;
+    }
+    if (all_closed) return -1;
+    if (timeout_ms == 0) return -2;
+
+    pthread_mutex_t sel_mu;
+    pthread_cond_t sel_cv;
+    pthread_mutex_init(&sel_mu, NULL);
+    pthread_cond_init(&sel_cv, NULL);
+    int signaled = 0;
+
+    TautChanWaiter stack_waiters[64];
+    TautChanInner* stack_inners[64];
+    TautChanWaiter* waiters = (n <= 64) ? stack_waiters : (TautChanWaiter*)malloc((size_t)n * sizeof(TautChanWaiter));
+    TautChanInner** inners = (n <= 64) ? stack_inners : (TautChanInner**)malloc((size_t)n * sizeof(TautChanInner*));
+    int64_t n_unique = 0;
+
+    for (int64_t i = 0; i < n; i++) {
+        int64_t cp = chans[i];
+        if (cp == 0) continue;
+        TautChanInner* ch = (TautChanInner*)(uintptr_t)((TautObj*)(uintptr_t)cp)->fields[0];
+        int dup = 0;
+        for (int64_t j = 0; j < n_unique; j++) {
+            if (inners[j] == ch) { dup = 1; break; }
+        }
+        if (dup) continue;
+        inners[n_unique] = ch;
+        waiters[n_unique].mu = &sel_mu;
+        waiters[n_unique].cv = &sel_cv;
+        waiters[n_unique].signaled = &signaled;
+        waiters[n_unique].next = NULL;
+        taut_chan_add_waiter(ch, &waiters[n_unique]);
+        n_unique++;
+    }
+
+#if !defined(_WIN32)
+    struct timespec abs_dl;
+    if (timeout_ms > 0) {
+        clock_gettime(CLOCK_REALTIME, &abs_dl);
+        abs_dl.tv_sec += (time_t)(timeout_ms / 1000);
+        abs_dl.tv_nsec += (long)((timeout_ms % 1000) * 1000000L);
+        if (abs_dl.tv_nsec >= 1000000000L) {
+            abs_dl.tv_sec += 1;
+            abs_dl.tv_nsec -= 1000000000L;
+        }
+    }
+#else
+    ULONGLONG win_dl = timeout_ms > 0 ? (GetTickCount64() + (ULONGLONG)timeout_ms) : 0;
+#endif
+
+    int64_t ret = -2;
+    for (;;) {
+        all_closed = 1;
+        int found = 0;
+        for (int64_t k = 0; k < n; k++) {
+            int64_t idx = (start + k) % n;
+            int64_t cp = chans[idx];
+            if (cp == 0) continue;
+            TautChanInner* ch = (TautChanInner*)(uintptr_t)((TautObj*)(uintptr_t)cp)->fields[0];
+            int st = taut_chan_pop_status(ch, &v);
+            if (st == 1) {
+                if (out_val) *out_val = v;
+                ret = idx;
+                found = 1;
+                break;
+            }
+            if (st == 0) all_closed = 0;
+        }
+        if (found) break;
+        if (all_closed) { ret = -1; break; }
+
+        pthread_mutex_lock(&sel_mu);
+        if (!signaled) {
+            if (timeout_ms < 0) {
+                pthread_cond_wait(&sel_cv, &sel_mu);
+            } else {
+#if defined(_WIN32)
+                ULONGLONG now = GetTickCount64();
+                if (now >= win_dl) {
+                    pthread_mutex_unlock(&sel_mu);
+                    ret = -2;
+                    break;
+                }
+                BOOL ok = SleepConditionVariableSRW(&sel_cv, &sel_mu, (DWORD)(win_dl - now), 0);
+                if (!ok && GetLastError() == ERROR_TIMEOUT) {
+                    pthread_mutex_unlock(&sel_mu);
+                    ret = -2;
+                    break;
+                }
+#else
+                int rc = pthread_cond_timedwait(&sel_cv, &sel_mu, &abs_dl);
+                if (rc == ETIMEDOUT) {
+                    pthread_mutex_unlock(&sel_mu);
+                    ret = -2;
+                    break;
+                }
+#endif
+            }
+        }
+        signaled = 0;
+        pthread_mutex_unlock(&sel_mu);
+    }
+
+    for (int64_t j = 0; j < n_unique; j++) {
+        taut_chan_remove_waiter(inners[j], &waiters[j]);
+    }
+    if (n > 64) {
+        free(waiters);
+        free(inners);
+    }
+    pthread_cond_destroy(&sel_cv);
+    pthread_mutex_destroy(&sel_mu);
+    return ret;
+}
+
 /* ===== Taut Lock-Free P-Core SPMC Batch-Stealing M:N Preemptive Scheduler (Zero cgo Overhead!) ===== */
 #if !defined(_WIN32)
 #  include <sched.h>

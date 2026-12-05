@@ -18,6 +18,7 @@ pub const TAG_ERR: i64 = 0;
 pub const TAG_OK: i64 = 1;
 pub const TAG_NONE: i64 = 2;
 pub const TAG_SOME: i64 = 3;
+pub const TAG_TUPLE: i64 = 9;
 pub const TAG_CSTRUCT: i64 = 12;
 pub const TAG_ENUM_BASE: i64 = 100;
 pub const TAG_RECORD_BASE: i64 = 10_000;
