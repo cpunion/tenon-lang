@@ -1383,7 +1383,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "taut-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "taut-codegen",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "taut-codegen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "taut-dist"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "taut-evolve"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "taut-gpu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "naga",
  "serde",
@@ -1458,7 +1458,7 @@ dependencies = [
 
 [[package]]
 name = "taut-llm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "tokio",
@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "taut-llvm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1481,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "taut-lower"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "taut-mir",
  "taut-syntax",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "taut-mir"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "taut-syntax",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "taut-prove"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1509,14 +1509,14 @@ dependencies = [
 
 [[package]]
 name = "taut-rt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "taut-syntax"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "taut-verify"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1537,11 +1537,11 @@ dependencies = [
 
 [[package]]
 name = "taut-wasm-client"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "taut-wasm-playground"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",

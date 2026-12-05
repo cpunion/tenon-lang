@@ -9,8 +9,8 @@
 class Taut < Formula
   desc "Statically verified systems and AI language with zero-GC memory safety"
   homepage "https://taut-lang.github.io/"
-  url "https://github.com/taut-lang/taut/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "5c7d8946f8dced0092314cfa72e5cb6af97a1d282ba2c72c2411ab1f77ae1261"
+  url "https://github.com/taut-lang/taut/archive/refs/tags/v0.4.0.tar.gz"
+  sha256 "REPLACE_WITH_SHA256_SOURCE_TARBALL"
   license "MIT"
   head "https://github.com/taut-lang/taut.git", branch: "main"
 
