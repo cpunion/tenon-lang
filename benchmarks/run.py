@@ -68,7 +68,12 @@ def get_version(cmd: list[str]) -> str:
         return "unknown"
 
 
-def find_taut_bin() -> Path:
+def find_taut_bin(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        return explicit.resolve()
+    env_bin = os.environ.get("TAUT_BIN")
+    if env_bin and Path(env_bin).exists():
+        return Path(env_bin).resolve()
     for p in [ROOT / "target/release/taut", ROOT / "target/debug/taut"]:
         if p.exists():
             return p
@@ -103,39 +108,62 @@ def run_measured(path: Path) -> tuple[str, float, float]:
     return extract_checksum(stdout_bytes.decode(errors="replace")), cpu_ms, wall_ms
 
 
-def build_all(selected: list[tuple[str, str]], taut_bin: Path) -> dict[str, dict[str, Path]]:
+def timed_cmd(cmd: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> float:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, cwd=cwd, env=merged_env, capture_output=True, text=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({res.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    return round(elapsed_ms, 2)
+
+
+def build_all(
+    selected: list[tuple[str, str]], taut_bin: Path
+) -> tuple[dict[str, dict[str, Path]], dict[str, dict[str, float]]]:
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     bins: dict[str, dict[str, Path]] = {}
+    compile_ms: dict[str, dict[str, float]] = {}
+    taut_cold_env = {"TAUT_NO_CACHE": "1", "TAUT_NO_DISK_CACHE": "1"}
 
     for name, _ in selected:
         bins[name] = {}
+        compile_ms[name] = {}
 
         # 1. C (clang -O3)
         c_src = BENCH_DIR / "c" / f"{name}.c"
         c_out = BIN_DIR / f"{name}_c"
-        run_cmd(["clang", "-O3", str(c_src), "-o", str(c_out)])
+        compile_ms[name]["c"] = timed_cmd(["clang", "-O3", str(c_src), "-o", str(c_out)])
         bins[name]["c"] = c_out
 
         # 2. Rust (rustc -C opt-level=3)
         rs_src = BENCH_DIR / "rust" / f"{name}.rs"
         rs_out = BIN_DIR / f"{name}_rust"
-        run_cmd(["rustc", "-C", "opt-level=3", str(rs_src), "-o", str(rs_out)])
+        compile_ms[name]["rust"] = timed_cmd(["rustc", "-C", "opt-level=3", str(rs_src), "-o", str(rs_out)])
         bins[name]["rust"] = rs_out
 
         # 3. Go (go build)
         go_src = BENCH_DIR / "go" / f"{name}.go"
         go_out = BIN_DIR / f"{name}_go"
-        run_cmd(["go", "build", "-o", str(go_out), str(go_src)])
+        compile_ms[name]["go"] = timed_cmd(["go", "build", "-o", str(go_out), str(go_src)])
         bins[name]["go"] = go_out
 
-        # 4. Taut (formal L0/L1 check + LLVM 22 -O3 ThinLTO AOT)
+        # 4. Taut (cold formal L0/L1 check + cold LLVM 22 -O3 ThinLTO AOT build)
         tn_src = BENCH_DIR / "taut" / f"{name}.taut"
         tn_out = BIN_DIR / f"{name}_taut"
-        run_cmd([str(taut_bin), "check", str(tn_src)])
-        run_cmd([str(taut_bin), "build", str(tn_src), "-o", str(tn_out), "--opt", "O3"])
+        compile_ms[name]["taut_check"] = timed_cmd([str(taut_bin), "check", str(tn_src)], env=taut_cold_env)
+        compile_ms[name]["taut"] = timed_cmd(
+            [str(taut_bin), "build", str(tn_src), "-o", str(tn_out), "--opt", "O3"],
+            env=taut_cold_env,
+        )
         bins[name]["taut"] = tn_out
 
-    return bins
+    return bins, compile_ms
 
 
 def main() -> int:
@@ -143,6 +171,7 @@ def main() -> int:
     parser.add_argument("--check-only", action="store_true", help="Build & verify checksums only (fast CI gate)")
     parser.add_argument("--warmup", type=int, default=1, help="Warmup rounds per benchmark (default: 1)")
     parser.add_argument("--reps", type=int, default=7, help="Interleaved timed rounds per benchmark (default: 7)")
+    parser.add_argument("--taut", type=Path, help="Path to compiled `taut` binary")
     parser.add_argument("--only", nargs="*", help="Run only selected benchmark IDs")
     parser.add_argument("--save", type=Path, help="Optional JSON path to save benchmark results")
     args = parser.parse_args()
@@ -155,9 +184,9 @@ def main() -> int:
             print(f"No matching benchmarks for {args.only}", file=sys.stderr)
             return 2
 
-    taut_bin = find_taut_bin()
+    taut_bin = find_taut_bin(args.taut)
     print(f"Building {len(selected)} benchmarks across C, Rust, Go, and Taut (LLVM 22 -O3 AOT)...")
-    bins = build_all(selected, taut_bin)
+    bins, compile_ms = build_all(selected, taut_bin)
     print("All binaries compiled & statically verified (Taut L0/L1 proofs passed)!\n")
 
     if args.check_only:
@@ -211,13 +240,17 @@ def main() -> int:
 
         rec = {"name": name, "desc": desc, "checksum": checksums["taut"], "results": {}}
         for lang in LANGS:
-            rec["results"][lang] = {
+            entry = {
                 "cpu_median_ms": round(statistics.median(cpu_samples[lang]), 2),
                 "cpu_min_ms": round(min(cpu_samples[lang]), 2),
                 "wall_median_ms": round(statistics.median(wall_samples[lang]), 2),
                 "size_kb": round(bins[name][lang].stat().st_size / 1024.0, 1),
+                "compile_ms": compile_ms[name][lang],
                 "cpu_samples_ms": [round(x, 2) for x in cpu_samples[lang]],
             }
+            if lang == "taut":
+                entry["check_ms"] = compile_ms[name]["taut_check"]
+            rec["results"][lang] = entry
         rows.append(rec)
 
     print(f"Toolchain: {meta['c']} | {meta['rust']} | {meta['go']} | {meta['taut']}")
