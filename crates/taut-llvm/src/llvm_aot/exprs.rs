@@ -82,6 +82,25 @@ impl<'a> LlvmFnGen<'a> {
                     return Ok(val);
                 }
                 let (idx, fl) = self.resolve_field_layout(target, field)?;
+                if let ExprKind::Ident(vname) = &target.kind {
+                    if let Some((stk_arr, nwords)) = self.stack_record_allocas.get(vname).cloned() {
+                        let fp = self.fresh_tmp();
+                        let mut res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 {}\n  {} = load i64, ptr {}, align 8, !tbaa !10\n",
+                            fp, nwords, stk_arr, 5 + idx, res, fp
+                        ));
+                        if fl.as_ref().is_some_and(|f| f.is_rc) {
+                            let inc = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = call i64 @__tn_rc_inc(i64 {})\n",
+                                inc, res
+                            ));
+                            res = inc;
+                        }
+                        return Ok(res);
+                    }
+                }
                 let mut temps = Vec::new();
                 let obj = self.lower_expr_borrowed(target, &mut temps)?;
                 if self.terminated {
@@ -455,6 +474,17 @@ impl<'a> LlvmFnGen<'a> {
                     }
                 }
                 let (idx, _) = self.resolve_field_layout(target, field)?;
+                if let ExprKind::Ident(vname) = &target.kind {
+                    if let Some((stk_arr, nwords)) = self.stack_record_allocas.get(vname).cloned() {
+                        let fp = self.fresh_tmp();
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 {}\n  {} = load i64, ptr {}, align 8, !tbaa !10\n",
+                            fp, nwords, stk_arr, 5 + idx, res, fp
+                        ));
+                        return Ok(res);
+                    }
+                }
                 let obj = self.lower_expr_borrowed(target, temps)?;
                 if self.terminated {
                     return Ok("0".into());
@@ -1402,7 +1432,7 @@ impl<'a> LlvmFnGen<'a> {
                     let base = self.fresh_tmp();
                     let data = self.fresh_tmp();
                     self.code.push_str(&format!(
-                        "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n",
+                        "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n",
                         base, obj, data, base
                     ));
                     self.temp_rc_scopes.push(vec![obj.clone()]);
@@ -1415,7 +1445,7 @@ impl<'a> LlvmFnGen<'a> {
                         }
                         let ep = self.fresh_tmp();
                         self.code.push_str(&format!(
-                            "  {} = getelementptr inbounds {}, ptr {}, i64 {}\n  store {} {}, ptr {}, align 8, !tbaa !16\n",
+                            "  {} = getelementptr inbounds {}, ptr {}, i64 {}\n  store {} {}, ptr {}, align 16, !tbaa !16\n",
                             ep, vec_ty, data, idx, vec_ty, vv, ep
                         ));
                         self.flush_temps(&temps);

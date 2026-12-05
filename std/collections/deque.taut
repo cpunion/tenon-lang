@@ -13,47 +13,66 @@ import std.collections.map
 pub record Deque[T] {
     /// Power-of-2 circular ring buffer (empty when lazily uninitialized)
     buf      List[T]
-    /// Physical index of logical front element (0 when empty)
+    /// Physical index of logical front element (always in `[0, cap)` when `cap > 0`, `0` when empty)
     head     types.NonNegative
-    /// Number of live elements in `[0, len(buf)]`
+    /// Number of live elements in `[0, cap]`
     count    types.NonNegative
+    /// Cached backing buffer capacity (`== len(buf)`, 0 or power-of-2) for register-SROA fast path
+    cap      types.NonNegative
+    /// Cached bitmask (`cap - 1` when `cap > 0`, 0 when uninitialized) for zero-load ring wrap
+    mask     types.NonNegative
     /// Minimum initial power-of-2 capacity when lazily materializing `buf`
     init_cap types.Positive
+    where len(buf) == cap
+    where count <= cap
+    where cap == 0 || (head < cap && mask == cap - 1)
 }
 
 @cold
-pure fn deque_grow_push_back_buf[T](buf List[T], head Int, count Int, init_cap Int, item T) List[T] {
+pure fn deque_grow_push_back_buf[T](
+    buf List[T],
+    head Int,
+    count Int,
+    new_cap types.Positive,
+    item T
+) List[T]
+ensures len(result) == new_cap
+{
     let old_cap = len(buf)
-    if old_cap == 0 {
-        return list_filled(init_cap, item)
-    }
-    let new_cap = old_cap * 2
-    let old_mask = old_cap - 1
     var next_buf = list_filled(new_cap, item)
-    var i = 0
-    while i < count {
-        next_buf[i] = buf[(head + i) & old_mask]
-        i += 1
+    if old_cap > 0 {
+        let old_mask = old_cap - 1
+        var i = 0
+        while i < count {
+            next_buf[i] = buf[(head + i) & old_mask]
+            i += 1
+        }
+        next_buf[count] = item
     }
-    next_buf[count] = item
     next_buf
 }
 
 @cold
-pure fn deque_grow_push_front_buf[T](buf List[T], head Int, count Int, init_cap Int, item T) List[T] {
+pure fn deque_grow_push_front_buf[T](
+    buf List[T],
+    head Int,
+    count Int,
+    new_cap types.Positive,
+    item T
+) List[T]
+ensures len(result) == new_cap
+{
     let old_cap = len(buf)
-    if old_cap == 0 {
-        return list_filled(init_cap, item)
-    }
-    let new_cap = old_cap * 2
-    let old_mask = old_cap - 1
     var next_buf = list_filled(new_cap, item)
-    var i = 0
-    while i < count {
-        next_buf[i] = buf[(head + i) & old_mask]
-        i += 1
+    if old_cap > 0 {
+        let old_mask = old_cap - 1
+        var i = 0
+        while i < count {
+            next_buf[i] = buf[(head + i) & old_mask]
+            i += 1
+        }
+        next_buf[new_cap - 1] = item
     }
-    next_buf[new_cap - 1] = item
     next_buf
 }
 
@@ -65,27 +84,32 @@ impl[T] Deque[T] {
             buf = empty,
             head = 0,
             count = 0,
+            cap = 0,
+            mask = 0,
             init_cap = 8
         }
     }
 
     pub pure fn with_capacity(min_cap types.NonNegative) Deque[T] {
-        let cap = map.map_next_pow2_cap(min_cap)
+        let icap = map.map_next_pow2_cap(min_cap)
         let empty List[T] = []
         Deque {
             buf = empty,
             head = 0,
             count = 0,
-            init_cap = cap
+            cap = 0,
+            mask = 0,
+            init_cap = icap
         }
     }
 
     pub pure fn from_list(xs List[T]) Deque[T] {
         let n = len(xs)
-        if n == 0 {
+        if n <= 0 {
             return Deque[T].new()
         }
-        let cap = map.map_next_pow2_cap(types.clamp_non_neg(n))
+        let raw_cap = map.map_next_pow2_cap(n)
+        let cap = if raw_cap >= n { raw_cap } else { n }
         var buf = list_filled(cap, xs[0])
         var i = 1
         while i < n {
@@ -95,8 +119,10 @@ impl[T] Deque[T] {
         Deque {
             buf = buf,
             head = 0,
-            count = types.clamp_non_neg(n),
-            init_cap = cap
+            count = n,
+            cap = cap,
+            mask = cap - 1,
+            init_cap = raw_cap
         }
     }
 
@@ -110,23 +136,25 @@ impl[T] Deque[T] {
         self.count == 0
     }
 
+    @inline
     pub pure fn capacity(self) types.NonNegative {
-        len(self.buf)
+        self.cap
     }
 
     @inline
     pub pure fn push_back(inout self, item T) {
-        let cur_cap = len(self.buf)
-        if cur_cap == 0 || self.count >= cur_cap {
+        if self.count >= self.cap {
+            let next_cap = if self.cap == 0 { self.init_cap } else { self.cap * 2 }
             mutate self {
-                self.buf = deque_grow_push_back_buf(self.buf, self.head, self.count, self.init_cap, item)
+                self.buf = deque_grow_push_back_buf(self.buf, self.head, self.count, next_cap, item)
+                self.cap = next_cap
+                self.mask = next_cap - 1
                 self.head = 0
                 self.count += 1
             }
             return
         }
-        let mask = cur_cap - 1
-        let tail = (self.head + self.count) & mask
+        let tail = (self.head + self.count) & self.mask
         mutate self {
             self.buf[tail] = item
             self.count += 1
@@ -135,19 +163,19 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn push_front(inout self, item T) {
-        let cur_cap = len(self.buf)
-        if cur_cap == 0 || self.count >= cur_cap {
-            let next_cap = if cur_cap == 0 { self.init_cap } else { cur_cap * 2 }
-            let nh = types.clamp_non_neg(next_cap - 1)
+        if self.count >= self.cap {
+            let next_cap = if self.cap == 0 { self.init_cap } else { self.cap * 2 }
+            let nh = if self.cap == 0 { 0 } else { next_cap - 1 }
             mutate self {
-                self.buf = deque_grow_push_front_buf(self.buf, self.head, self.count, self.init_cap, item)
+                self.buf = deque_grow_push_front_buf(self.buf, self.head, self.count, next_cap, item)
+                self.cap = next_cap
+                self.mask = next_cap - 1
                 self.head = nh
                 self.count += 1
             }
             return
         }
-        let mask = cur_cap - 1
-        let new_head = (self.head - 1) & mask
+        let new_head = (self.head - 1) & self.mask
         mutate self {
             self.buf[new_head] = item
             self.head = new_head
@@ -157,16 +185,12 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_front(inout self) Option[T] {
-        let cap = len(self.buf)
-        if self.count == 0 || cap == 0 {
+        if self.count == 0 {
             return None
         }
-        let mask = cap - 1
-        let idx = self.head & mask
-        let item = self.buf[idx]
+        let item = self.buf[self.head]
+        let next_head = (self.head + 1) & self.mask
         let next_count = self.count - 1
-        let wrapped = (self.head + 1) & mask
-        let next_head = if next_count == 0 { 0 } else { wrapped }
         mutate self {
             self.head = next_head
             self.count = next_count
@@ -176,17 +200,13 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_back(inout self) Option[T] {
-        let cap = len(self.buf)
-        if self.count == 0 || cap == 0 {
+        if self.count == 0 {
             return None
         }
-        let mask = cap - 1
-        let back_idx = (self.head + self.count - 1) & mask
+        let back_idx = (self.head + self.count - 1) & self.mask
         let item = self.buf[back_idx]
         let next_count = self.count - 1
-        let next_head = if next_count == 0 { 0 } else { self.head }
         mutate self {
-            self.head = next_head
             self.count = next_count
         }
         Some(item)
@@ -194,16 +214,12 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_front_or(inout self, fallback T) T {
-        let cap = len(self.buf)
-        if self.count == 0 || cap == 0 {
+        if self.count == 0 {
             return fallback
         }
-        let mask = cap - 1
-        let idx = self.head & mask
-        let item = self.buf[idx]
+        let item = self.buf[self.head]
+        let next_head = (self.head + 1) & self.mask
         let next_count = self.count - 1
-        let wrapped = (self.head + 1) & mask
-        let next_head = if next_count == 0 { 0 } else { wrapped }
         mutate self {
             self.head = next_head
             self.count = next_count
@@ -213,17 +229,13 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_back_or(inout self, fallback T) T {
-        let cap = len(self.buf)
-        if self.count == 0 || cap == 0 {
+        if self.count == 0 {
             return fallback
         }
-        let mask = cap - 1
-        let back_idx = (self.head + self.count - 1) & mask
+        let back_idx = (self.head + self.count - 1) & self.mask
         let item = self.buf[back_idx]
         let next_count = self.count - 1
-        let next_head = if next_count == 0 { 0 } else { self.head }
         mutate self {
-            self.head = next_head
             self.count = next_count
         }
         item
@@ -231,71 +243,58 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn front_or(self, fallback T) T {
-        let cap = len(self.buf)
-        if self.count == 0 || cap == 0 {
+        if self.count == 0 {
             return fallback
         }
-        let mask = cap - 1
-        let idx = self.head & mask
-        self.buf[idx]
+        self.buf[self.head]
     }
 
     @inline
     pub pure fn back_or(self, fallback T) T {
-        let cap = len(self.buf)
-        if self.count == 0 || cap == 0 {
+        if self.count == 0 {
             return fallback
         }
-        let mask = cap - 1
-        let idx = (self.head + self.count - 1) & mask
+        let idx = (self.head + self.count - 1) & self.mask
         self.buf[idx]
     }
 
     @inline
     pub pure fn front(self) Option[T] {
-        let cap = len(self.buf)
-        if self.count == 0 || cap == 0 {
+        if self.count == 0 {
             return None
         }
-        let mask = cap - 1
-        let idx = self.head & mask
-        Some(self.buf[idx])
+        Some(self.buf[self.head])
     }
 
     @inline
     pub pure fn back(self) Option[T] {
-        let cap = len(self.buf)
-        if self.count == 0 || cap == 0 {
+        if self.count == 0 {
             return None
         }
-        let mask = cap - 1
-        let back_idx = (self.head + self.count - 1) & mask
+        let back_idx = (self.head + self.count - 1) & self.mask
         Some(self.buf[back_idx])
     }
 
     pub pure fn get(self, idx types.NonNegative) Option[T] {
-        let cap = len(self.buf)
-        if idx >= self.count || cap == 0 {
+        if idx >= self.count {
             return None
         }
-        Some(self.buf[(self.head + idx) & (cap - 1)])
+        Some(self.buf[(self.head + idx) & self.mask])
     }
 
     /// Direct O(1) indexed read with fallback (zero `Option` boxing).
     pub pure fn get_or(self, idx types.NonNegative, fallback T) T {
-        let cap = len(self.buf)
-        if idx >= self.count || cap == 0 {
+        if idx >= self.count {
             return fallback
         }
-        self.buf[(self.head + idx) & (cap - 1)]
+        self.buf[(self.head + idx) & self.mask]
     }
 
     pub pure fn set(inout self, idx types.NonNegative, item T) Bool {
-        let cap = len(self.buf)
-        if idx >= self.count || cap == 0 {
+        if idx >= self.count {
             return false
         }
-        let pos = (self.head + idx) & (cap - 1)
+        let pos = (self.head + idx) & self.mask
         self.buf[pos] = item
         true
     }
@@ -334,14 +333,12 @@ impl[T] Deque[T] {
 
     pub pure fn to_list(self) List[T] {
         var out List[T] = []
-        let cap = len(self.buf)
-        if self.count == 0 || cap == 0 {
+        if self.count == 0 {
             return out
         }
-        let mask = cap - 1
         var i = 0
         while i < self.count {
-            out = push(out, self.buf[(self.head + i) & mask])
+            out = push(out, self.buf[(self.head + i) & self.mask])
             i += 1
         }
         out
@@ -353,6 +350,8 @@ impl[T] Deque[T] {
             self.buf = empty
             self.head = 0
             self.count = 0
+            self.cap = 0
+            self.mask = 0
         }
     }
 

@@ -116,6 +116,28 @@ fn emit_llvm_ir_units_inner(
         );
     }
     let c_abi_arch = CAbiArch::from_triple(target_triple);
+    // Match Clang / Rust's baseline Apple Silicon Darwin ABI CPU (`apple-m1`) on macOS/iOS arm64
+    // so Apple `ld64` ThinLTO post-link passes preserve Apple Silicon interleaving & vector tuning
+    // instead of degrading raw `.ll` functions to `generic` arm64.
+    let fn_target_cpu: Option<&'static str> = if let Some(rt) = &opts.resolved_target {
+        if rt.is_apple() && (rt.arch == "arm64" || rt.arch == "aarch64") {
+            Some("apple-m1")
+        } else {
+            None
+        }
+    } else if let Some(triple) = target_triple {
+        if triple.contains("-apple-")
+            && (triple.starts_with("arm64") || triple.starts_with("aarch64"))
+        {
+            Some("apple-m1")
+        } else {
+            None
+        }
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("apple-m1")
+    } else {
+        None
+    };
     for (ename, ef) in &extern_fns {
         let ret_is_cstruct = ef
             .ret_ty
@@ -445,6 +467,7 @@ fn emit_llvm_ir_units_inner(
         cg.cross_unit_linkage = multi_unit;
         cg.string_prefix = spfx.clone();
         cg.enable_trace = enable_trace_flag;
+        cg.target_cpu_attr = fn_target_cpu.is_some();
         cg.interproc_uniqueness = &interproc_uniqueness;
         let is_user_pub_method = f.is_pub
             && f.name.starts_with("__m__")
@@ -493,6 +516,7 @@ fn emit_llvm_ir_units_inner(
             cg_sret.c_abi_arch = c_abi_arch;
             cg_sret.cross_unit_linkage = multi_unit;
             cg_sret.string_prefix = spfx.clone();
+            cg_sret.target_cpu_attr = fn_target_cpu.is_some();
             cg_sret.interproc_uniqueness = &interproc_uniqueness;
             acc.fn_defs.push_str(&cg_sret.emit_sret_pod_fn(f, &sret_lay)?);
             acc.fn_defs.push('\n');
@@ -534,6 +558,7 @@ fn emit_llvm_ir_units_inner(
             cg_opt.c_abi_arch = c_abi_arch;
             cg_opt.cross_unit_linkage = multi_unit;
             cg_opt.string_prefix = spfx.clone();
+            cg_opt.target_cpu_attr = fn_target_cpu.is_some();
             cg_opt.interproc_uniqueness = &interproc_uniqueness;
             acc.fn_defs.push_str(&cg_opt.emit_opt_unboxed_fn(f)?);
             acc.fn_defs.push('\n');
@@ -934,6 +959,9 @@ fn emit_llvm_ir_units_inner(
         }
 
         ir.push_str(&acc.fn_defs);
+        if let Some(cpu) = fn_target_cpu {
+            ir.push_str(&format!("\nattributes #0 = {{ \"target-cpu\"=\"{}\" }}\n", cpu));
+        }
         ir.push_str(TAUT_TBAA_METADATA);
 
         if debug_info {

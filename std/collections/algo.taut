@@ -24,7 +24,6 @@ pure fn algo_max_depth(n Int) Int {
     d
 }
 
-@inline
 pure fn insertion_sort_range[T ops.Ord](inout xs List[T], lo Int, hi Int) {
     let n = len(xs)
     if lo < 0 || hi >= n || hi <= lo {
@@ -51,23 +50,146 @@ pure fn insertion_sort_range[T ops.Ord](inout xs List[T], lo Int, hi Int) {
         xs[lo + 2] = c
         return
     }
-    // 5-comparator branchless Bose-Nelson sorting network for the first 4 elements:
-    var a = xs[lo]
-    var b = xs[lo + 1]
-    var c = xs[lo + 2]
-    var d = xs[lo + 3]
-    if b.cmp(a) < 0 { let t = a; a = b; b = t }
-    if d.cmp(c) < 0 { let t = c; c = d; d = t }
-    if c.cmp(a) < 0 { let t = a; a = c; c = t }
-    if d.cmp(b) < 0 { let t = b; b = d; d = t }
-    if c.cmp(b) < 0 { let t = b; b = c; c = t }
-    xs[lo] = a
-    xs[lo + 1] = b
-    xs[lo + 2] = c
-    xs[lo + 3] = d
-    var i = lo + 4
+    if m == 4 {
+        var a = xs[lo]
+        var b = xs[lo + 1]
+        var c = xs[lo + 2]
+        var d = xs[lo + 3]
+        if b.cmp(a) < 0 { let t = a; a = b; b = t }
+        if d.cmp(c) < 0 { let t = c; c = d; d = t }
+        if c.cmp(a) < 0 { let t = a; a = c; c = t }
+        if d.cmp(b) < 0 { let t = b; b = d; d = t }
+        if c.cmp(b) < 0 { let t = b; b = c; c = t }
+        xs[lo] = a
+        xs[lo + 1] = b
+        xs[lo + 2] = c
+        xs[lo + 3] = d
+        return
+    }
+    if m == 5 {
+        // 9-comparator optimal branchless sorting network (0-1 verified)
+        var x0 = xs[lo]
+        var x1 = xs[lo + 1]
+        var x2 = xs[lo + 2]
+        var x3 = xs[lo + 3]
+        var x4 = xs[lo + 4]
+        if x1.cmp(x0) < 0 { let t = x0; x0 = x1; x1 = t }
+        if x4.cmp(x3) < 0 { let t = x3; x3 = x4; x4 = t }
+        if x4.cmp(x2) < 0 { let t = x2; x2 = x4; x4 = t }
+        if x3.cmp(x2) < 0 { let t = x2; x2 = x3; x3 = t }
+        if x4.cmp(x1) < 0 { let t = x1; x1 = x4; x4 = t }
+        if x3.cmp(x0) < 0 { let t = x0; x0 = x3; x3 = t }
+        if x2.cmp(x0) < 0 { let t = x0; x0 = x2; x2 = t }
+        if x3.cmp(x1) < 0 { let t = x1; x1 = x3; x3 = t }
+        if x2.cmp(x1) < 0 { let t = x1; x1 = x2; x2 = t }
+        xs[lo] = x0
+        xs[lo + 1] = x1
+        xs[lo + 2] = x2
+        xs[lo + 3] = x3
+        xs[lo + 4] = x4
+        return
+    }
+    if m == 6 {
+        // 12-comparator optimal branchless sorting network (0-1 verified)
+        var x0 = xs[lo]
+        var x1 = xs[lo + 1]
+        var x2 = xs[lo + 2]
+        var x3 = xs[lo + 3]
+        var x4 = xs[lo + 4]
+        var x5 = xs[lo + 5]
+        if x2.cmp(x1) < 0 { let t = x1; x1 = x2; x2 = t }
+        if x5.cmp(x4) < 0 { let t = x4; x4 = x5; x5 = t }
+        if x2.cmp(x0) < 0 { let t = x0; x0 = x2; x2 = t }
+        if x5.cmp(x3) < 0 { let t = x3; x3 = x5; x5 = t }
+        if x1.cmp(x0) < 0 { let t = x0; x0 = x1; x1 = t }
+        if x4.cmp(x3) < 0 { let t = x3; x3 = x4; x4 = t }
+        if x5.cmp(x2) < 0 { let t = x2; x2 = x5; x5 = t }
+        if x3.cmp(x0) < 0 { let t = x0; x0 = x3; x3 = t }
+        if x4.cmp(x1) < 0 { let t = x1; x1 = x4; x4 = t }
+        if x4.cmp(x2) < 0 { let t = x2; x2 = x4; x4 = t }
+        if x3.cmp(x1) < 0 { let t = x1; x1 = x3; x3 = t }
+        if x3.cmp(x2) < 0 { let t = x2; x2 = x3; x3 = t }
+        xs[lo] = x0
+        xs[lo + 1] = x1
+        xs[lo + 2] = x2
+        xs[lo + 3] = x3
+        xs[lo + 4] = x4
+        xs[lo + 5] = x5
+        return
+    }
+    if m == 7 {
+        // 16-comparator optimal branchless sorting network (0-1 verified)
+        var x0 = xs[lo]
+        var x1 = xs[lo + 1]
+        var x2 = xs[lo + 2]
+        var x3 = xs[lo + 3]
+        var x4 = xs[lo + 4]
+        var x5 = xs[lo + 5]
+        var x6 = xs[lo + 6]
+        if x2.cmp(x1) < 0 { let t = x1; x1 = x2; x2 = t }
+        if x4.cmp(x3) < 0 { let t = x3; x3 = x4; x4 = t }
+        if x6.cmp(x5) < 0 { let t = x5; x5 = x6; x6 = t }
+        if x2.cmp(x0) < 0 { let t = x0; x0 = x2; x2 = t }
+        if x5.cmp(x3) < 0 { let t = x3; x3 = x5; x5 = t }
+        if x6.cmp(x4) < 0 { let t = x4; x4 = x6; x6 = t }
+        if x1.cmp(x0) < 0 { let t = x0; x0 = x1; x1 = t }
+        if x5.cmp(x4) < 0 { let t = x4; x4 = x5; x5 = t }
+        if x6.cmp(x2) < 0 { let t = x2; x2 = x6; x6 = t }
+        if x4.cmp(x0) < 0 { let t = x0; x0 = x4; x4 = t }
+        if x5.cmp(x1) < 0 { let t = x1; x1 = x5; x5 = t }
+        if x3.cmp(x0) < 0 { let t = x0; x0 = x3; x3 = t }
+        if x5.cmp(x2) < 0 { let t = x2; x2 = x5; x5 = t }
+        if x3.cmp(x1) < 0 { let t = x1; x1 = x3; x3 = t }
+        if x4.cmp(x2) < 0 { let t = x2; x2 = x4; x4 = t }
+        if x3.cmp(x2) < 0 { let t = x2; x2 = x3; x3 = t }
+        xs[lo] = x0
+        xs[lo + 1] = x1
+        xs[lo + 2] = x2
+        xs[lo + 3] = x3
+        xs[lo + 4] = x4
+        xs[lo + 5] = x5
+        xs[lo + 6] = x6
+        return
+    }
+    // 19-comparator optimal Green/Batcher 8-element branchless sorting network (0-1 verified):
+    var x0 = xs[lo]
+    var x1 = xs[lo + 1]
+    var x2 = xs[lo + 2]
+    var x3 = xs[lo + 3]
+    var x4 = xs[lo + 4]
+    var x5 = xs[lo + 5]
+    var x6 = xs[lo + 6]
+    var x7 = xs[lo + 7]
+    if x1.cmp(x0) < 0 { let t = x0; x0 = x1; x1 = t }
+    if x3.cmp(x2) < 0 { let t = x2; x2 = x3; x3 = t }
+    if x5.cmp(x4) < 0 { let t = x4; x4 = x5; x5 = t }
+    if x7.cmp(x6) < 0 { let t = x6; x6 = x7; x7 = t }
+    if x2.cmp(x0) < 0 { let t = x0; x0 = x2; x2 = t }
+    if x3.cmp(x1) < 0 { let t = x1; x1 = x3; x3 = t }
+    if x6.cmp(x4) < 0 { let t = x4; x4 = x6; x6 = t }
+    if x7.cmp(x5) < 0 { let t = x5; x5 = x7; x7 = t }
+    if x2.cmp(x1) < 0 { let t = x1; x1 = x2; x2 = t }
+    if x6.cmp(x5) < 0 { let t = x5; x5 = x6; x6 = t }
+    if x4.cmp(x0) < 0 { let t = x0; x0 = x4; x4 = t }
+    if x7.cmp(x3) < 0 { let t = x3; x3 = x7; x7 = t }
+    if x5.cmp(x1) < 0 { let t = x1; x1 = x5; x5 = t }
+    if x6.cmp(x2) < 0 { let t = x2; x2 = x6; x6 = t }
+    if x4.cmp(x1) < 0 { let t = x1; x1 = x4; x4 = t }
+    if x6.cmp(x3) < 0 { let t = x3; x3 = x6; x6 = t }
+    if x4.cmp(x2) < 0 { let t = x2; x2 = x4; x4 = t }
+    if x5.cmp(x3) < 0 { let t = x3; x3 = x5; x5 = t }
+    if x4.cmp(x3) < 0 { let t = x3; x3 = x4; x4 = t }
+    xs[lo] = x0
+    xs[lo + 1] = x1
+    xs[lo + 2] = x2
+    xs[lo + 3] = x3
+    xs[lo + 4] = x4
+    xs[lo + 5] = x5
+    xs[lo + 6] = x6
+    xs[lo + 7] = x7
+    var i = lo + 8
     while i <= hi
-    invariant lo + 4 <= i && i <= hi + 1
+    invariant lo + 8 <= i && i <= hi + 1
     {
         let key = xs[i]
         var j = i - 1
@@ -178,8 +300,9 @@ pure fn pdq_partition_left[T ops.Ord](inout xs List[T], lo Int, hi Int) Int {
     r
 }
 
-/// Single-pass branchless cyclic Lomuto partition (ipnsort-style) around `xs[lo]`:
-/// 100% branchless for all partition sizes, zero auxiliary offset buffers, zero bounds checks.
+/// Fast warmup + 100% branchless cyclic Lomuto partition around `xs[lo]`:
+/// Fast-skips already-partitioned prefix/suffix (`O(n)` with zero swaps on sorted slices),
+/// then runs a pure branchless `csel`/`cinc` cyclic Lomuto loop over the remaining range.
 /// Returns `pivot_idx * 2 + already_partitioned_bit`.
 @inline
 pure fn pdq_partition_block[T ops.Ord](
@@ -192,30 +315,36 @@ pure fn pdq_partition_block[T ops.Ord](
         return lo * 2 + 1
     }
     let pivot = xs[lo]
+    var lt = lo
     var i = lo + 1
     while i <= hi
-    invariant lo + 1 <= i && i <= hi + 1
+    invariant lo <= lt && lt < i && i <= hi + 1
     {
         let v = xs[i]
         if v.cmp(pivot) >= 0 {
             break
         }
-        xs[i - 1] = v
+        xs[lt] = v
+        lt += 1
         i += 1
     }
-    var lt = i - 1
-    while i <= hi
-    invariant lo <= lt && lt < i && i <= hi + 1
+    var j = i
+    while j <= hi
+    invariant i <= j && j <= hi + 1
     {
-        if xs[i].cmp(pivot) < 0 {
+        if xs[j].cmp(pivot) < 0 {
             break
         }
-        i += 1
+        j += 1
     }
-    if i > hi {
+    if j > hi {
         xs[lt] = pivot
         return lt * 2 + 1
     }
+    xs[lt] = xs[j]
+    xs[j] = xs[lt + 1]
+    lt += 1
+    i = j + 1
     while i <= hi
     invariant lo <= lt && lt < i && i <= hi + 1
     {
@@ -271,9 +400,9 @@ pure fn algo_select_pivot[T ops.Ord](inout xs List[T], lo Int, hi Int) {
         return
     }
     let len_s = hi - lo + 1
-    let mid = lo + len_s / 2
+    let mid = lo + (len_s >> 1)
     if len_s >= 128 {
-        let s = len_s / 8
+        let s = len_s >> 3
         algo_sort3(xs, lo, lo + s, lo + 2 * s)
         algo_sort3(xs, mid - s, mid, mid + s)
         algo_sort3(xs, hi - 2 * s, hi - s, hi)
@@ -297,10 +426,7 @@ pub pure fn sort[T ops.Ord](inout xs List[T]) {
         insertion_sort_range(xs, 0, n - 1)
         return
     }
-    var stk_lo = list_filled(64, 0)
-    var stk_hi = list_filled(64, 0)
-    var stk_bad = list_filled(64, 0)
-    var stk_leftmost = list_filled(64, 1)
+    var stk = list_filled(256, 0)
     var sp = 0
     var lo = 0
     var hi = n - 1
@@ -309,7 +435,7 @@ pub pure fn sort[T ops.Ord](inout xs List[T]) {
     var was_balanced = true
 
     while true {
-        while hi - lo > 16 && lo >= 0 && hi < len(xs) {
+        while hi - lo > 7 && lo >= 0 && hi < len(xs) {
             let len_s = hi - lo + 1
             algo_select_pivot(xs, lo, hi)
 
@@ -323,12 +449,12 @@ pub pure fn sort[T ops.Ord](inout xs List[T]) {
             }
 
             let packed = pdq_partition_block(xs, lo, hi)
-            let p = packed / 2
-            let already = (packed % 2) != 0
+            let p = packed >> 1
+            let already = (packed & 1) != 0
 
             let l_size = p - lo
             let r_size = hi - p
-            let min_part = len_s / 8
+            let min_part = len_s >> 3
             let highly_unbalanced = l_size < min_part || r_size < min_part
 
             if highly_unbalanced {
@@ -339,7 +465,7 @@ pub pure fn sort[T ops.Ord](inout xs List[T]) {
                     break
                 }
                 if l_size >= 24 {
-                    let q = l_size / 4
+                    let q = l_size >> 2
                     let t1 = xs[lo]
                     xs[lo] = xs[lo + q]
                     xs[lo + q] = t1
@@ -348,7 +474,7 @@ pub pure fn sort[T ops.Ord](inout xs List[T]) {
                     xs[p - 1 - q] = t2
                 }
                 if r_size >= 24 {
-                    let q = r_size / 4
+                    let q = r_size >> 2
                     let t1 = xs[p + 1]
                     xs[p + 1] = xs[p + 1 + q]
                     xs[p + 1 + q] = t1
@@ -369,19 +495,21 @@ pub pure fn sort[T ops.Ord](inout xs List[T]) {
 
             if l_size < r_size {
                 if p + 1 < hi {
-                    stk_lo[sp] = p + 1
-                    stk_hi[sp] = hi
-                    stk_bad[sp] = bad_allowed
-                    stk_leftmost[sp] = 0
+                    let base = sp << 2
+                    stk[base] = p + 1
+                    stk[base + 1] = hi
+                    stk[base + 2] = bad_allowed
+                    stk[base + 3] = 0
                     sp += 1
                 }
                 hi = p - 1
             } else {
                 if lo < p - 1 {
-                    stk_lo[sp] = lo
-                    stk_hi[sp] = p - 1
-                    stk_bad[sp] = bad_allowed
-                    stk_leftmost[sp] = leftmost
+                    let base = sp << 2
+                    stk[base] = lo
+                    stk[base + 1] = p - 1
+                    stk[base + 2] = bad_allowed
+                    stk[base + 3] = leftmost
                     sp += 1
                 }
                 lo = p + 1
@@ -395,10 +523,11 @@ pub pure fn sort[T ops.Ord](inout xs List[T]) {
             break
         }
         sp -= 1
-        lo = stk_lo[sp]
-        hi = stk_hi[sp]
-        bad_allowed = stk_bad[sp]
-        leftmost = stk_leftmost[sp]
+        let base = sp << 2
+        lo = stk[base]
+        hi = stk[base + 1]
+        bad_allowed = stk[base + 2]
+        leftmost = stk[base + 3]
         was_balanced = true
     }
 }
