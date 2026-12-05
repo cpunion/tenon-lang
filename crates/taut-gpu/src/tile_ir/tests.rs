@@ -1029,3 +1029,102 @@ fn tile_ir_cuda_gemm_autotune_candidates_validate_hopper_blackwell_budgets() {
         assert!(cu.contains("GROUP_M ="));
     }
 }
+
+#[test]
+fn tile_ir_generated_metal_gqa_decode_header_is_byte_exact() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hdr_path = repo_root.join("std/gpu/metal/tile_gqa_decode_generated.h");
+    let c64 = emit_metal::TileGqaDecodeConfig::apple_silicon_default(64);
+    let c128 = emit_metal::TileGqaDecodeConfig::apple_silicon_default(128);
+    let expected = emit_metal::emit_tile_gqa_decode_objc_header(c64, c128);
+    if std::env::var("TAUT_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
+        std::fs::write(&hdr_path, &expected).expect("write tile_gqa_decode_generated.h");
+    }
+    let actual = std::fs::read_to_string(&hdr_path)
+        .unwrap_or_else(|e| panic!("missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1", hdr_path.display(), e))
+        .replace("\r\n", "\n");
+    assert_eq!(actual, expected, "`std/gpu/metal/tile_gqa_decode_generated.h` drifted from emitter");
+    assert!(c128.smem_bytes() <= 32 * 1024);
+    assert!(expected.contains("taut_tile_gqa_decode_split_f16_d64"));
+    assert!(expected.contains("taut_tile_gqa_decode_reduce_f16_d128"));
+    assert!(expected.contains("simd_sum("));
+    assert!(expected.contains("fast::exp2("));
+}
+
+#[test]
+fn tile_ir_generated_metal_moe_swiglu_header_is_byte_exact() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hdr_path = repo_root.join("std/gpu/metal/tile_moe_swiglu_generated.h");
+    let cfg = emit_metal::TileMoeSwigluConfig::apple_silicon_default();
+    let expected = emit_metal::emit_tile_moe_swiglu_objc_header(cfg);
+    if std::env::var("TAUT_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
+        std::fs::write(&hdr_path, &expected).expect("write tile_moe_swiglu_generated.h");
+    }
+    let actual = std::fs::read_to_string(&hdr_path)
+        .unwrap_or_else(|e| panic!("missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1", hdr_path.display(), e))
+        .replace("\r\n", "\n");
+    assert_eq!(actual, expected, "`std/gpu/metal/tile_moe_swiglu_generated.h` drifted from emitter");
+    assert!(expected.contains("taut_tile_moe_swiglu_f16"));
+    assert!(expected.contains("fast::exp(-g)"));
+    assert!(expected.contains("simd_sum(acc_g)"));
+}
+
+#[test]
+fn tile_ir_generated_metal_flash_attn_bwd_header_is_byte_exact() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hdr_path = repo_root.join("std/gpu/metal/tile_flash_attn_bwd_generated.h");
+    let c64 = emit_metal::TileFlashAttnBwdConfig::apple_silicon_default(64);
+    let c128 = emit_metal::TileFlashAttnBwdConfig::apple_silicon_default(128);
+    let expected = emit_metal::emit_tile_flash_attn_bwd_objc_header(c64, c128);
+    if std::env::var("TAUT_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
+        std::fs::write(&hdr_path, &expected).expect("write tile_flash_attn_bwd_generated.h");
+    }
+    let actual = std::fs::read_to_string(&hdr_path)
+        .unwrap_or_else(|e| panic!("missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1", hdr_path.display(), e))
+        .replace("\r\n", "\n");
+    assert_eq!(actual, expected, "`std/gpu/metal/tile_flash_attn_bwd_generated.h` drifted from emitter");
+    assert!(c128.smem_bytes() <= 32 * 1024);
+    assert!(expected.contains("taut_tile_flash_attn_bwd_prep_f16_d128"));
+    assert!(expected.contains("taut_tile_flash_attn_bwd_dq_f16_d128"));
+    assert!(expected.contains("taut_tile_flash_attn_bwd_dkv_f16_d128"));
+    assert!(!expected.contains("atomic_fetch_add"), "FlashAttention-2 backward must be zero-atomic");
+}
+
+#[test]
+fn tile_ir_generated_cuda_llm_headers_are_byte_exact() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let gqa_path = repo_root.join("std/gpu/cuda/tile_gqa_decode_generated.cuh");
+    let gqa_exp = emit_cuda_tpu::emit_tile_cuda_gqa_decode_header(
+        emit_cuda_tpu::TileCudaGqaDecodeConfig::hopper_default(64),
+        emit_cuda_tpu::TileCudaGqaDecodeConfig::hopper_default(128),
+    );
+    let moe_path = repo_root.join("std/gpu/cuda/tile_moe_swiglu_generated.cuh");
+    let moe_exp = emit_cuda_tpu::emit_tile_cuda_moe_swiglu_header(
+        emit_cuda_tpu::TileCudaMoeSwigluConfig::hopper_default(),
+    );
+    let bwd_path = repo_root.join("std/gpu/cuda/tile_flash_attn_bwd_generated.cuh");
+    let bwd_exp = emit_cuda_tpu::emit_tile_cuda_flash_attn_bwd_header(
+        emit_cuda_tpu::TileCudaFlashAttnBwdConfig::hopper_default(64),
+        emit_cuda_tpu::TileCudaFlashAttnBwdConfig::hopper_default(128),
+    );
+    if std::env::var("TAUT_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
+        std::fs::write(&gqa_path, &gqa_exp).expect("write tile_gqa_decode_generated.cuh");
+        std::fs::write(&moe_path, &moe_exp).expect("write tile_moe_swiglu_generated.cuh");
+        std::fs::write(&bwd_path, &bwd_exp).expect("write tile_flash_attn_bwd_generated.cuh");
+    }
+    for (path, exp, label) in [
+        (&gqa_path, &gqa_exp, "tile_gqa_decode_generated.cuh"),
+        (&moe_path, &moe_exp, "tile_moe_swiglu_generated.cuh"),
+        (&bwd_path, &bwd_exp, "tile_flash_attn_bwd_generated.cuh"),
+    ] {
+        let act = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1", path.display(), e))
+            .replace("\r\n", "\n");
+        assert_eq!(act, *exp, "`std/gpu/cuda/{}` drifted from emitter", label);
+    }
+    assert!(gqa_exp.contains("__shfl_xor_sync(0xffffffffu"));
+    assert!(moe_exp.contains("taut_tile_cuda_moe_swiglu_f16"));
+    assert!(bwd_exp.contains("taut_tile_cuda_flash_attn_bwd_dq_f16_d128"));
+    assert!(bwd_exp.contains("taut_tile_cuda_flash_attn_bwd_dkv_f16_d128"));
+    assert!(!bwd_exp.contains("atomicAdd"), "CUDA FlashAttention-2 backward must be zero-atomic");
+}
