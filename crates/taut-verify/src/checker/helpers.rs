@@ -2164,6 +2164,12 @@ impl CheckerCtx {
                 // refined element bounds `[lo, hi]` (e.g. `List[Percentage]` -> `[0, 100]`), soundly
                 // synthesize `s0 + lo * i <= sum` and `sum <= s0 + hi * i`!
                 self.synthesize_accumulator_invariants(body, &iv, mutated, pre_env, sp, &mut out);
+                // Sound Lockstep Push-Length Auto-Invariant:
+                // For `var xs = []; var i = 0; while i < n { ...; xs = push(xs, v); i += 1 }` with no
+                // early loop exit and a single unconditional `xs = push(xs, _)` per iteration, soundly
+                // synthesize `len(xs) == i` (or `len(xs) == i + (l0 - i0)`), enabling full post-loop
+                // bounds-check elimination on `xs[j]` for `j < n`!
+                self.synthesize_push_length_invariants(body, &iv, pre_env, sp, &mut out);
             }
         }
         // Masked ring-buffer / hash-probe loop invariant synthesis:
@@ -2418,6 +2424,365 @@ impl CheckerCtx {
                 },
                 span: sp,
             });
+        }
+    }
+
+    fn synthesize_push_length_invariants(
+        &self,
+        body: &Block,
+        iv: &str,
+        pre_env: &L0Env,
+        sp: Span,
+        out: &mut Vec<Expr>,
+    ) {
+        fn block_has_early_exit(blk: &Block, in_inner_loop: bool) -> bool {
+            for s in &blk.stmts {
+                match s {
+                    Stmt::Return { .. } => return true,
+                    Stmt::Break { .. } | Stmt::Continue { .. } if !in_inner_loop => return true,
+                    Stmt::While { cond, body, .. } => {
+                        if expr_has_early_exit(cond, in_inner_loop)
+                            || block_has_early_exit(body, true)
+                        {
+                            return true;
+                        }
+                    }
+                    Stmt::For { iter, body, .. } => {
+                        if expr_has_early_exit(iter, in_inner_loop)
+                            || block_has_early_exit(body, true)
+                        {
+                            return true;
+                        }
+                    }
+                    Stmt::Mutate { body, .. }
+                    | Stmt::Phase { body, .. }
+                    | Stmt::Defer { body, .. } => {
+                        if block_has_early_exit(body, in_inner_loop) {
+                            return true;
+                        }
+                    }
+                    Stmt::Let { value, .. }
+                    | Stmt::LetTuple { value, .. }
+                    | Stmt::Assign { value, .. }
+                    | Stmt::Expr { expr: value, .. }
+                    | Stmt::Assert { cond: value, .. } => {
+                        if expr_has_early_exit(value, in_inner_loop) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            blk.tail
+                .as_deref()
+                .is_some_and(|t| expr_has_early_exit(t, in_inner_loop))
+        }
+        fn expr_has_early_exit(e: &Expr, in_inner_loop: bool) -> bool {
+            match &e.kind {
+                ExprKind::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                } => {
+                    expr_has_early_exit(cond, in_inner_loop)
+                        || block_has_early_exit(then_block, in_inner_loop)
+                        || else_branch
+                            .as_deref()
+                            .is_some_and(|eb| expr_has_early_exit(eb, in_inner_loop))
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    expr_has_early_exit(scrutinee, in_inner_loop)
+                        || arms
+                            .iter()
+                            .any(|a| expr_has_early_exit(&a.body, in_inner_loop))
+                }
+                ExprKind::Block(b) | ExprKind::Unsafe(b) => block_has_early_exit(b, in_inner_loop),
+                ExprKind::Try(_) => true,
+                _ => false,
+            }
+        }
+        fn stmt_mutates_or_calls_list(s: &Stmt, xs: &str) -> bool {
+            match s {
+                Stmt::Let { name, value, .. } => name == xs || expr_mutates_or_calls_list(value, xs),
+                Stmt::LetTuple { names, value, .. } => {
+                    names.iter().any(|n| n == xs) || expr_mutates_or_calls_list(value, xs)
+                }
+                Stmt::Assign { target, value, .. } => {
+                    matches!(&target.kind, ExprKind::Ident(v) if v == xs)
+                        || expr_mutates_or_calls_list(target, xs)
+                        || expr_mutates_or_calls_list(value, xs)
+                }
+                Stmt::Expr { expr, .. } | Stmt::Assert { cond: expr, .. } => {
+                    expr_mutates_or_calls_list(expr, xs)
+                }
+                Stmt::Return { value: Some(v), .. } => expr_mutates_or_calls_list(v, xs),
+                Stmt::While { cond, body, .. } => {
+                    expr_mutates_or_calls_list(cond, xs)
+                        || body.stmts.iter().any(|st| stmt_mutates_or_calls_list(st, xs))
+                        || body
+                            .tail
+                            .as_deref()
+                            .is_some_and(|t| expr_mutates_or_calls_list(t, xs))
+                }
+                Stmt::For { iter, body, .. } => {
+                    expr_mutates_or_calls_list(iter, xs)
+                        || body.stmts.iter().any(|st| stmt_mutates_or_calls_list(st, xs))
+                        || body
+                            .tail
+                            .as_deref()
+                            .is_some_and(|t| expr_mutates_or_calls_list(t, xs))
+                }
+                Stmt::Mutate { body, .. }
+                | Stmt::Phase { body, .. }
+                | Stmt::Defer { body, .. } => {
+                    body.stmts.iter().any(|st| stmt_mutates_or_calls_list(st, xs))
+                        || body
+                            .tail
+                            .as_deref()
+                            .is_some_and(|t| expr_mutates_or_calls_list(t, xs))
+                }
+                _ => false,
+            }
+        }
+        fn expr_mutates_or_calls_list(e: &Expr, xs: &str) -> bool {
+            match &e.kind {
+                ExprKind::Call { callee, args } => {
+                    if matches!(&callee.kind, ExprKind::Ident(f) if f == "len")
+                        && args.len() == 1
+                        && matches!(&args[0].value.kind, ExprKind::Ident(v) if v == xs)
+                    {
+                        return false;
+                    }
+                    let receiver_is_xs = matches!(
+                        &callee.kind,
+                        ExprKind::Field { target, .. } if matches!(&target.kind, ExprKind::Ident(v) if v == xs)
+                    );
+                    receiver_is_xs
+                        || expr_mutates_or_calls_list(callee, xs)
+                        || args.iter().any(|a| {
+                            matches!(&a.value.kind, ExprKind::Ident(v) if v == xs)
+                                || expr_mutates_or_calls_list(&a.value, xs)
+                        })
+                }
+                ExprKind::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                } => {
+                    expr_mutates_or_calls_list(cond, xs)
+                        || then_block
+                            .stmts
+                            .iter()
+                            .any(|st| stmt_mutates_or_calls_list(st, xs))
+                        || then_block
+                            .tail
+                            .as_deref()
+                            .is_some_and(|t| expr_mutates_or_calls_list(t, xs))
+                        || else_branch
+                            .as_deref()
+                            .is_some_and(|eb| expr_mutates_or_calls_list(eb, xs))
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    expr_mutates_or_calls_list(scrutinee, xs)
+                        || arms
+                            .iter()
+                            .any(|a| expr_mutates_or_calls_list(&a.body, xs))
+                }
+                ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                    b.stmts.iter().any(|st| stmt_mutates_or_calls_list(st, xs))
+                        || b.tail
+                            .as_deref()
+                            .is_some_and(|t| expr_mutates_or_calls_list(t, xs))
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    expr_mutates_or_calls_list(left, xs) || expr_mutates_or_calls_list(right, xs)
+                }
+                ExprKind::Unary { expr: inner, .. }
+                | ExprKind::Cast { expr: inner, .. }
+                | ExprKind::Try(inner) => expr_mutates_or_calls_list(inner, xs),
+                ExprKind::Index { target, index } => {
+                    expr_mutates_or_calls_list(target, xs) || expr_mutates_or_calls_list(index, xs)
+                }
+                ExprKind::Field { target, .. } | ExprKind::TupleIndex { target, .. } => {
+                    expr_mutates_or_calls_list(target, xs)
+                }
+                ExprKind::RecordLit { fields, .. } => {
+                    fields.iter().any(|(_, v)| expr_mutates_or_calls_list(v, xs))
+                }
+                ExprKind::List(es) | ExprKind::Tuple(es) => {
+                    es.iter().any(|v| expr_mutates_or_calls_list(v, xs))
+                }
+                _ => false,
+            }
+        }
+
+        if block_has_early_exit(body, false) {
+            return;
+        }
+        // Require `iv` to have an exact non-negative entry constant AND an unconditional top-level `+1` update.
+        let iv_abs = pre_env.get_int(iv);
+        if iv_abs.interval.min != iv_abs.interval.max || iv_abs.interval.min < 0 {
+            return;
+        }
+        let Ok(i0) = i64::try_from(iv_abs.interval.min) else {
+            return;
+        };
+        let has_top_level_iv_step = body.stmts.iter().any(|s| match s {
+            Stmt::Assign { target, op, value, .. }
+                if matches!(&target.kind, ExprKind::Ident(v) if v == iv) =>
+            {
+                match op {
+                    AssignOp::AddSet => matches!(&value.kind, ExprKind::Int(1)),
+                    AssignOp::Set => matches!(
+                        &value.kind,
+                        ExprKind::Binary { op: BinOp::Add, left, right }
+                        if (matches!(&left.kind, ExprKind::Ident(a) if a == iv) && matches!(&right.kind, ExprKind::Int(1)))
+                            || (matches!(&right.kind, ExprKind::Ident(a) if a == iv) && matches!(&left.kind, ExprKind::Int(1)))
+                    ),
+                    _ => false,
+                }
+            }
+            _ => false,
+        });
+        if !has_top_level_iv_step {
+            return;
+        }
+
+        let mut push_sites: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, s) in body.stmts.iter().enumerate() {
+            if let Stmt::Assign {
+                target,
+                op: AssignOp::Set,
+                value,
+                ..
+            } = s
+            {
+                if let ExprKind::Ident(xs) = &target.kind {
+                    if xs == iv {
+                        continue;
+                    }
+                    if let ExprKind::Call { callee, args } = &value.kind {
+                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
+                            && args.len() == 2
+                            && matches!(&args[0].value.kind, ExprKind::Ident(s0) if s0 == xs)
+                        {
+                            push_sites.entry(xs.clone()).or_default().push(idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (xs, sites) in push_sites {
+            if sites.len() != 1 {
+                continue;
+            }
+            let push_idx = sites[0];
+            // Ensure NO other statement in `body` mutates or passes `xs` to any call, and the pushed
+            // value itself doesn't mutate/call `xs`!
+            let mut safe = true;
+            for (idx, s) in body.stmts.iter().enumerate() {
+                if idx == push_idx {
+                    if let Stmt::Assign { value, .. } = s {
+                        if let ExprKind::Call { args, .. } = &value.kind {
+                            if expr_mutates_or_calls_list(&args[1].value, &xs) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                    }
+                } else if stmt_mutates_or_calls_list(s, &xs) {
+                    safe = false;
+                    break;
+                }
+            }
+            if !safe
+                || body
+                    .tail
+                    .as_deref()
+                    .is_some_and(|t| expr_mutates_or_calls_list(t, &xs))
+            {
+                continue;
+            }
+            let lk = format!("__len__{}", xs);
+            let len_abs = pre_env.get_int(&lk);
+            if len_abs.interval.min != len_abs.interval.max || len_abs.interval.min < 0 {
+                continue;
+            }
+            let Ok(l0) = i64::try_from(len_abs.interval.min) else {
+                continue;
+            };
+            let len_e = Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Ident("len".into()),
+                        span: sp,
+                    }),
+                    args: vec![CallArg {
+                        name: None,
+                        value: Expr {
+                            kind: ExprKind::Ident(xs.clone()),
+                            span: sp,
+                        },
+                    }],
+                },
+                span: sp,
+            };
+            let iv_e = Expr {
+                kind: ExprKind::Ident(iv.to_string()),
+                span: sp,
+            };
+            let inv = if l0 == i0 {
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Eq,
+                        left: Box::new(len_e),
+                        right: Box::new(iv_e),
+                    },
+                    span: sp,
+                }
+            } else if let Some(diff) = l0.checked_sub(i0).filter(|&d| d > 0) {
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Eq,
+                        left: Box::new(len_e),
+                        right: Box::new(Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Add,
+                                left: Box::new(iv_e),
+                                right: Box::new(Expr {
+                                    kind: ExprKind::Int(diff),
+                                    span: sp,
+                                }),
+                            },
+                            span: sp,
+                        }),
+                    },
+                    span: sp,
+                }
+            } else if let Some(diff) = i0.checked_sub(l0).filter(|&d| d > 0) {
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Eq,
+                        left: Box::new(Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Add,
+                                left: Box::new(len_e),
+                                right: Box::new(Expr {
+                                    kind: ExprKind::Int(diff),
+                                    span: sp,
+                                }),
+                            },
+                            span: sp,
+                        }),
+                        right: Box::new(iv_e),
+                    },
+                    span: sp,
+                }
+            } else {
+                continue;
+            };
+            out.push(inv);
         }
     }
 

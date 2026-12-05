@@ -245,7 +245,7 @@ impl<'a> LlvmFnGen<'a> {
             let ap = self.fresh_tmp();
             let v = self.fresh_tmp();
             self.code.push_str(&format!(
-                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  {} = load i64, ptr {}\n",
+                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  {} = load i64, ptr {}, align 8, !tbaa !14\n",
                 ai, slot, ap, ai, v, ap
             ));
             Ok(v)
@@ -266,6 +266,7 @@ impl<'a> LlvmFnGen<'a> {
         let saved = self.save_lexical();
         let scope_idx = self.rc_scopes.len();
         self.rc_scopes.push(Vec::new());
+        self.stack_rc_scopes.push(Vec::new());
 
         let mut last = "0".to_string();
         for (stmt_idx, stmt) in blk.stmts.iter().enumerate() {
@@ -334,7 +335,59 @@ impl<'a> LlvmFnGen<'a> {
                                 self.var_types.insert(name.clone(), effective_ty);
                                 self.owned_rc_vars.remove(name);
                                 self.borrowed_rc_vars.insert(name.clone());
+                                self.stack_promoted_locals.insert(name.clone());
                                 continue;
+                            }
+                        }
+                    }
+                    // Mutable Unique Record Stack Promotion (`rc = 1` on stack, RC fields dec'd at scope exit):
+                    // Provably non-escaping local records (`Deque`, `MinHeap`, `Rng`, `Map`, etc.) bound from a
+                    // `RecordLit` or `__sret` ctor live in an entry-block stack `alloca`, enabling LLVM SROA to
+                    // promote their header fields (`buf`, `head`, `count`, `state`, ...) directly into CPU registers!
+                    if name != "_" && self.fresh_heap_unique_vars.contains(name) {
+                        let base_ty = resolve_alias_ty(&effective_ty, self.alias_bases);
+                        if let TypeExpr::Named { name: rname, .. } = base_ty {
+                            if let Some(layout) = self.records.get(&rname).cloned() {
+                                if layout.c_layout.is_none()
+                                    && !layout.has_drop
+                                    && !layout.fields.is_empty()
+                                    && layout.fields.len() <= 8
+                                    && layout.rc_mask != (RC_MASK_ALL as i64)
+                                {
+                                    let rhs_supports_sret = matches!(&value.kind, ExprKind::RecordLit { .. })
+                                        || matches!(
+                                            &value.kind,
+                                            ExprKind::Call { callee, .. }
+                                            if matches!(&callee.kind, ExprKind::Ident(fname) if self.sret_pod_fns.get(fname).is_some_and(|l| l.tag == layout.tag && l.fields.len() == layout.fields.len()))
+                                        );
+                                    if rhs_supports_sret {
+                                        let (obj, fields_ptr) =
+                                            self.emit_alloc_stack_unique_record(&layout);
+                                        self.emit_eval_pod_into_fields_ptr(
+                                            value,
+                                            &fields_ptr,
+                                            &layout,
+                                        )?;
+                                        if self.terminated {
+                                            break;
+                                        }
+                                        let slot = self.fresh_var_slot(name);
+                                        let dbg = self.dbg_suffix(*span);
+                                        self.code.push_str(&format!(
+                                            "  store i64 {}, ptr {}{}\n",
+                                            obj, slot, dbg
+                                        ));
+                                        self.var_types.insert(name.clone(), effective_ty);
+                                        self.owned_rc_vars.remove(name);
+                                        self.borrowed_rc_vars.insert(name.clone());
+                                        if layout.rc_mask != 0 {
+                                            if let Some(sc) = self.stack_rc_scopes.last_mut() {
+                                                sc.push((slot, layout));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
                             }
                         }
                     }
@@ -405,6 +458,7 @@ impl<'a> LlvmFnGen<'a> {
                                     self.var_types.insert(name.clone(), effective_ty);
                                     self.owned_rc_vars.remove(name);
                                     self.borrowed_rc_vars.insert(name.clone());
+                                    self.stack_promoted_locals.insert(name.clone());
                                     continue;
                                 }
                             }
@@ -550,27 +604,148 @@ impl<'a> LlvmFnGen<'a> {
                                 let nfields = pod_lay.fields.len();
                                 let elem_bytes = nfields * 8;
                                 let xs_val = self.load_ident_val(name)?;
-                                self.slot_id += 1;
-                                let vslot = format!("%fpodpush_{}", self.slot_id);
-                                self.entry_allocas.push_str(&format!(
-                                    "  {} = alloca [{} x i64], align 8\n",
-                                    vslot, nfields
-                                ));
-                                let fptr = self.fresh_tmp();
-                                self.code.push_str(&format!(
-                                    "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
-                                    fptr, nfields, vslot
-                                ));
-                                self.emit_eval_pod_into_fields_ptr(&args[1].value, &fptr, &pod_lay)?;
-                                if self.terminated {
-                                    break;
+                                let is_always_uniq = self.always_unique_vars.contains(name);
+                                if let ExprKind::RecordLit { fields, .. } = &args[1].value.kind {
+                                    // Direct SSA-register fast path: evaluate POD fields into SSA registers,
+                                    // store directly into the flat POD list on the hot path (ZERO stack
+                                    // round-trip!), and spill to `%fpodpush` ONLY on the cold grow path.
+                                    let mut fvals: Vec<String> = vec!["0".to_string(); nfields];
+                                    for (fname, fexpr) in fields {
+                                        if let Some((fidx, _)) = pod_lay
+                                            .fields
+                                            .iter()
+                                            .enumerate()
+                                            .find(|(_, f)| f.name == *fname)
+                                        {
+                                            let mut temps = Vec::new();
+                                            let fv = self.lower_expr_borrowed(fexpr, &mut temps)?;
+                                            if self.terminated {
+                                                break;
+                                            }
+                                            self.flush_temps(&temps);
+                                            fvals[fidx] = fv;
+                                        }
+                                    }
+                                    if self.terminated {
+                                        break;
+                                    }
+                                    self.slot_id += 1;
+                                    let vslot = format!("%fpodpush_{}", self.slot_id);
+                                    self.entry_allocas.push_str(&format!(
+                                        "  {} = alloca [{} x i64], align 8\n",
+                                        vslot, nfields
+                                    ));
+                                    let chk_rc_l = self.fresh_lbl("fpodp_rc");
+                                    let chk_tag_l = self.fresh_lbl("fpodp_tag");
+                                    let chk_cap_l = self.fresh_lbl("fpodp_cap");
+                                    let fast_l = self.fresh_lbl("fpodp_fast");
+                                    let slow_l = self.fresh_lbl("fpodp_slow");
+                                    let done_l = self.fresh_lbl("fpodp_done");
+                                    let nz = self.fresh_tmp();
+                                    let obj = self.fresh_tmp();
+                                    let tp = self.fresh_tmp();
+                                    let tag = self.fresh_tmp();
+                                    let tok = self.fresh_tmp();
+                                    let lp = self.fresh_tmp();
+                                    let len_v = self.fresh_tmp();
+                                    let cp = self.fresh_tmp();
+                                    let cap_v = self.fresh_tmp();
+                                    let off_b = self.fresh_tmp();
+                                    let end_b = self.fresh_tmp();
+                                    let cap_b = self.fresh_tmp();
+                                    let cok = self.fresh_tmp();
+                                    let base = self.fresh_tmp();
+                                    let elem_off = self.fresh_tmp();
+                                    let nlen = self.fresh_tmp();
+                                    let fptr = self.fresh_tmp();
+                                    let slow_res = self.fresh_tmp();
+                                    let res = self.fresh_tmp();
+                                    if is_always_uniq {
+                                        self.code.push_str(&format!(
+                                            "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 8\n  {} = load i64, ptr {}, align 8, !tbaa !7\n  {} = icmp eq i64 {}, 21\n  br i1 {}, label %{}, label %{}\n",
+                                            nz, xs_val, nz, chk_tag_l, slow_l,
+                                            chk_tag_l, obj, xs_val, tp, obj, tag, tp, tok, tag, tok, chk_cap_l, slow_l
+                                        ));
+                                    } else {
+                                        let rc_v = self.fresh_tmp();
+                                        let u1 = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = load i64, ptr {}, align 8, !tbaa !6\n  {} = icmp eq i64 {}, 1\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 8\n  {} = load i64, ptr {}, align 8, !tbaa !7\n  {} = icmp eq i64 {}, 21\n  br i1 {}, label %{}, label %{}\n",
+                                            nz, xs_val, nz, chk_rc_l, slow_l,
+                                            chk_rc_l, obj, xs_val, rc_v, obj, u1, rc_v, u1, chk_tag_l, slow_l,
+                                            chk_tag_l, tp, obj, tag, tp, tok, tag, tok, chk_cap_l, slow_l
+                                        ));
+                                    }
+                                    self.code.push_str(&format!(
+                                        "{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = getelementptr inbounds i8, ptr {}, i64 24\n  {} = load i64, ptr {}, align 8, !tbaa !12\n  {} = mul i64 {}, {}\n  {} = add i64 {}, {}\n  {} = shl i64 {}, 3\n  {} = icmp ule i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                                        chk_cap_l,
+                                        lp, obj, len_v, lp,
+                                        cp, obj, cap_v, cp,
+                                        off_b, len_v, elem_bytes,
+                                        end_b, off_b, elem_bytes,
+                                        cap_b, cap_v,
+                                        cok, end_b, cap_b,
+                                        cok, fast_l, slow_l,
+                                        fast_l, base, obj, elem_off, len_v, nfields
+                                    ));
+                                    for (fi, fv) in fvals.iter().enumerate() {
+                                        let widx = if fi == 0 {
+                                            elem_off.clone()
+                                        } else {
+                                            let t = self.fresh_tmp();
+                                            self.code.push_str(&format!(
+                                                "  {} = add i64 {}, {}\n",
+                                                t, elem_off, fi
+                                            ));
+                                            t
+                                        };
+                                        let dp = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !16\n",
+                                            dp, base, widx, fv, dp
+                                        ));
+                                    }
+                                    self.code.push_str(&format!(
+                                        "  {} = add nsw i64 {}, 1\n  store i64 {}, ptr {}, align 8, !tbaa !8\n  br label %{}\n{}:\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
+                                        nlen, len_v, nlen, lp, done_l,
+                                        slow_l, fptr, nfields, vslot
+                                    ));
+                                    for (fi, fv) in fvals.iter().enumerate() {
+                                        let sp = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !10\n",
+                                            sp, fptr, fi, fv, sp
+                                        ));
+                                    }
+                                    self.code.push_str(&format!(
+                                        "  {} = call i64 @taut_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n  br label %{}\n{}:\n  {} = phi i64 [ {}, %{} ], [ {}, %{} ]\n",
+                                        slow_res, xs_val, elem_bytes, fptr, done_l,
+                                        done_l, res, xs_val, fast_l, slow_res, slow_l
+                                    ));
+                                    res
+                                } else {
+                                    self.slot_id += 1;
+                                    let vslot = format!("%fpodpush_{}", self.slot_id);
+                                    self.entry_allocas.push_str(&format!(
+                                        "  {} = alloca [{} x i64], align 8\n",
+                                        vslot, nfields
+                                    ));
+                                    let fptr = self.fresh_tmp();
+                                    self.code.push_str(&format!(
+                                        "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
+                                        fptr, nfields, vslot
+                                    ));
+                                    self.emit_eval_pod_into_fields_ptr(&args[1].value, &fptr, &pod_lay)?;
+                                    if self.terminated {
+                                        break;
+                                    }
+                                    let res = self.fresh_tmp();
+                                    self.code.push_str(&format!(
+                                        "  {} = call i64 @__tn_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n",
+                                        res, xs_val, elem_bytes, fptr
+                                    ));
+                                    res
                                 }
-                                let res = self.fresh_tmp();
-                                self.code.push_str(&format!(
-                                    "  {} = call i64 @__tn_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n",
-                                    res, xs_val, elem_bytes, fptr
-                                ));
-                                res
                             } else {
                             let elem_is_rc = target_ty
                                 .as_ref()
@@ -694,7 +869,7 @@ impl<'a> LlvmFnGen<'a> {
                             if inout_is_rc && !consuming_in_place && *op == AssignOp::Set {
                                 let old = self.fresh_tmp();
                                 self.code.push_str(&format!(
-                                    "  {} = load i64, ptr {}\n  store i64 {}, ptr {}\n  call void @__tn_rc_dec(i64 {})\n",
+                                    "  {} = load i64, ptr {}, align 8, !tbaa !14\n  store i64 {}, ptr {}, align 8, !tbaa !14\n  call void @__tn_rc_dec(i64 {})\n",
                                     old, ap, rhs, ap, old
                                 ));
                             } else {
@@ -710,11 +885,16 @@ impl<'a> LlvmFnGen<'a> {
                                     }
                                 } else {
                                     let cur = self.fresh_tmp();
-                                    self.code.push_str(&format!("  {} = load i64, ptr {}\n", cur, ap));
+                                    self.code.push_str(&format!(
+                                        "  {} = load i64, ptr {}, align 8, !tbaa !14\n",
+                                        cur, ap
+                                    ));
                                     self.emit_compound_op(&cur, &rhs, *op, is_flt, sk)
                                 };
-                                self.code
-                                    .push_str(&format!("  store i64 {}, ptr {}\n", new_v, ap));
+                                self.code.push_str(&format!(
+                                    "  store i64 {}, ptr {}, align 8, !tbaa !14\n",
+                                    new_v, ap
+                                ));
                             }
                         } else {
                             let is_flt = target_ty
@@ -764,7 +944,7 @@ impl<'a> LlvmFnGen<'a> {
                                     let addr_i = self.fresh_tmp();
                                     let addr_p = self.fresh_tmp();
                                     self.code.push_str(&format!(
-                                        "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                        "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                         addr_i, slot, addr_p, addr_i, uniq, addr_p
                                     ));
                                 } else {
@@ -832,7 +1012,7 @@ impl<'a> LlvmFnGen<'a> {
                                         let addr_p = this.fresh_tmp();
                                         let val = this.fresh_tmp();
                                         this.code.push_str(&format!(
-                                            "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  {} = load i64, ptr {}\n",
+                                            "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  {} = load i64, ptr {}, align 8, !tbaa !14\n",
                                             addr_i, slot, addr_p, addr_i, val, addr_p
                                         ));
                                         val
@@ -856,7 +1036,7 @@ impl<'a> LlvmFnGen<'a> {
                                             let addr_i = this.fresh_tmp();
                                             let addr_p = this.fresh_tmp();
                                             this.code.push_str(&format!(
-                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                                 addr_i, slot, addr_p, addr_i, u, addr_p
                                             ));
                                         } else {
@@ -1153,7 +1333,7 @@ impl<'a> LlvmFnGen<'a> {
                                 let ai = self.fresh_tmp();
                                 let ap = self.fresh_tmp();
                                 self.code.push_str(&format!(
-                                    "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                    "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                     ai, rslot, ap, ai, cur_h, ap
                                 ));
                             } else {
@@ -1234,7 +1414,7 @@ impl<'a> LlvmFnGen<'a> {
                                         let ai = self.fresh_tmp();
                                         let ap = self.fresh_tmp();
                                         self.code.push_str(&format!(
-                                            "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                            "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                             ai, vslot, ap, ai, uniq_arr, ap
                                         ));
                                     } else {
@@ -1286,7 +1466,7 @@ impl<'a> LlvmFnGen<'a> {
                                             let ai = self.fresh_tmp();
                                             let ap = self.fresh_tmp();
                                             self.code.push_str(&format!(
-                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                                 ai, vslot, ap, ai, u, ap
                                             ));
                                         } else {
@@ -1302,7 +1482,7 @@ impl<'a> LlvmFnGen<'a> {
                                     let ep = self.fresh_tmp();
                                     if self.proved_safe_indices.contains(&target.span.start) {
                                         self.code.push_str(&format!(
-                                            "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = getelementptr inbounds {}, ptr {}, i64 {}\n  store {} {}, ptr {}, align 8, !tbaa !10\n",
+                                            "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = getelementptr inbounds {}, ptr {}, i64 {}\n  store {} {}, ptr {}, align 8, !tbaa !16\n",
                                             base, uniq_list, data, base, ep, vec_ty, data, idx_v, vec_ty, vv, ep
                                         ));
                                     } else {
@@ -1312,7 +1492,7 @@ impl<'a> LlvmFnGen<'a> {
                                         let len_v = self.fresh_tmp();
                                         let in_b = self.fresh_tmp();
                                         self.code.push_str(&format!(
-                                            "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = getelementptr inbounds {}, ptr {}, i64 {}\n  store {} {}, ptr {}, align 8, !tbaa !10\n  br label %{}\n{}:\n",
+                                            "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = getelementptr inbounds {}, ptr {}, i64 {}\n  store {} {}, ptr {}, align 8, !tbaa !16\n  br label %{}\n{}:\n",
                                             base, uniq_list, lp, base, len_v, lp, in_b, idx_v, len_v, in_b, ok_l, end_l,
                                             ok_l, data, base, ep, vec_ty, data, idx_v, vec_ty, vv, ep, end_l, end_l
                                         ));
@@ -1347,7 +1527,7 @@ impl<'a> LlvmFnGen<'a> {
                                             let ai = self.fresh_tmp();
                                             let ap = self.fresh_tmp();
                                             self.code.push_str(&format!(
-                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                                 ai, vslot, ap, ai, u, ap
                                             ));
                                         } else {
@@ -1398,7 +1578,7 @@ impl<'a> LlvmFnGen<'a> {
                                             let ai = self.fresh_tmp();
                                             let ap = self.fresh_tmp();
                                             self.code.push_str(&format!(
-                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                                 ai, vslot, ap, ai, u, ap
                                             ));
                                         } else {
@@ -1456,7 +1636,7 @@ impl<'a> LlvmFnGen<'a> {
                                             let ai = self.fresh_tmp();
                                             let ap = self.fresh_tmp();
                                             self.code.push_str(&format!(
-                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                                 ai, vslot, ap, ai, u, ap
                                             ));
                                         } else {
@@ -1508,7 +1688,7 @@ impl<'a> LlvmFnGen<'a> {
                                             let ai = self.fresh_tmp();
                                             let ap = self.fresh_tmp();
                                             self.code.push_str(&format!(
-                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                                 ai, vslot, ap, ai, u, ap
                                             ));
                                         } else {
@@ -1603,7 +1783,7 @@ impl<'a> LlvmFnGen<'a> {
                                             let ai = this.fresh_tmp();
                                             let ap = this.fresh_tmp();
                                             this.code.push_str(&format!(
-                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                                 ai, vslot, ap, ai, u, ap
                                             ));
                                         } else {
@@ -1623,9 +1803,13 @@ impl<'a> LlvmFnGen<'a> {
                                         Ok(cur_list)
                                     } else {
                                         let uniq_list = this.fresh_tmp();
+                                        let chg = this.fresh_tmp();
+                                        let wb_l = this.fresh_lbl("fldwb");
+                                        let done_l = this.fresh_lbl("fldwbdone");
                                         this.code.push_str(&format!(
-                                            "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
-                                            uniq_list, cur_list, uniq_obj, fidx, uniq_list
+                                            "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n  {} = icmp ne i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n  br label %{}\n{}:\n",
+                                            uniq_list, cur_list, chg, uniq_list, cur_list, chg, wb_l, done_l,
+                                            wb_l, uniq_obj, fidx, uniq_list, done_l, done_l
                                         ));
                                         Ok(uniq_list)
                                     }
@@ -1763,7 +1947,42 @@ impl<'a> LlvmFnGen<'a> {
                     }
                     _ => {}
                 },
-                Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
+                Stmt::Mutate { target, body, .. } => {
+                    let v = target.as_str();
+                    if self.var_ptrs.contains_key(v)
+                        && !self.always_unique_vars.contains(v)
+                        && !self.cur_stack_promotable.contains(v)
+                        && !self.stack_promoted_locals.contains(v)
+                        && self.var_types.get(v).is_some_and(|t| self.type_is_rc(t))
+                        && block_keeps_unique(body, v)
+                    {
+                        let cur = self.load_ident_val(v)?;
+                        let u = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                            u, cur
+                        ));
+                        let vslot = self.var_ptrs[v].clone();
+                        if self.inout_vars.contains(v) {
+                            let ai = self.fresh_tmp();
+                            let ap = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
+                                ai, vslot, ap, ai, u, ap
+                            ));
+                        } else {
+                            self.code
+                                .push_str(&format!("  store i64 {}, ptr {}\n", u, vslot));
+                        }
+                        let prev_uniq = self.always_unique_vars.clone();
+                        self.always_unique_vars.insert(v.to_string());
+                        let _ = self.lower_block(body, false, None)?;
+                        self.always_unique_vars = prev_uniq;
+                    } else {
+                        let _ = self.lower_block(body, false, None)?;
+                    }
+                }
+                Stmt::Phase { body, .. } => {
                     let _ = self.lower_block(body, false, None)?;
                 }
                 Stmt::Return { value, .. } => {
@@ -1986,7 +2205,7 @@ impl<'a> LlvmFnGen<'a> {
                                 let ai = self.fresh_tmp();
                                 let ap = self.fresh_tmp();
                                 self.code.push_str(&format!(
-                                    "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                    "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                     ai, vslot, ap, ai, u, ap
                                 ));
                             } else {
@@ -2012,7 +2231,7 @@ impl<'a> LlvmFnGen<'a> {
                                     let ai = self.fresh_tmp();
                                     let ap = self.fresh_tmp();
                                     self.code.push_str(&format!(
-                                        "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                        "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
                                         ai, vslot, ap, ai, u, ap
                                     ));
                                 } else {
@@ -2079,7 +2298,7 @@ impl<'a> LlvmFnGen<'a> {
                                 pf, need, pf, need, pslow, hdr, pslow, hdr
                             ));
                         } else {
-                            self.code.push_str(&format!("  br label %{}, !llvm.loop !99\n", hdr));
+                            self.code.push_str(&format!("  br label %{}\n", hdr));
                         }
                     }
                     self.terminated = false;
@@ -2129,6 +2348,7 @@ impl<'a> LlvmFnGen<'a> {
         }
 
         self.rc_scopes.pop();
+        self.stack_rc_scopes.pop();
         self.restore_lexical(saved);
         Ok(last)
     }

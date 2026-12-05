@@ -62,7 +62,7 @@ chk:
 inb:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %fp = getelementptr inbounds i64, ptr %base, i64 %idx
-  %v = load i64, ptr %fp, align 8, !tbaa !10
+  %v = load i64, ptr %fp, align 8, !tbaa !16
   ret i64 %v
 oob:
   ret i64 0
@@ -78,7 +78,7 @@ entry:
 inb:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %fp = getelementptr inbounds i64, ptr %base, i64 %idx
-  %v = load i64, ptr %fp, align 8, !tbaa !10
+  %v = load i64, ptr %fp, align 8, !tbaa !16
   ret i64 %v
 oob:
   ret i64 0
@@ -89,7 +89,7 @@ entry:
   %obj = inttoptr i64 %p to ptr
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %fp = getelementptr inbounds i64, ptr %base, i64 %idx
-  %v = load i64, ptr %fp, align 8, !tbaa !10
+  %v = load i64, ptr %fp, align 8, !tbaa !16
   ret i64 %v
 }
 
@@ -98,7 +98,7 @@ entry:
   %obj = inttoptr i64 %p to ptr
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %fp = getelementptr inbounds i64, ptr %base, i64 %idx
-  store i64 %val, ptr %fp, align 8, !tbaa !10
+  store i64 %val, ptr %fp, align 8, !tbaa !16
   ret void
 }
 
@@ -115,7 +115,7 @@ chk:
 inb:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %fp = getelementptr inbounds i64, ptr %base, i64 %idx
-  store i64 %val, ptr %fp, align 8, !tbaa !10
+  store i64 %val, ptr %fp, align 8, !tbaa !16
   br label %done
 done:
   ret void
@@ -131,7 +131,7 @@ entry:
 inb:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %fp = getelementptr inbounds i64, ptr %base, i64 %idx
-  store i64 %val, ptr %fp, align 8, !tbaa !10
+  store i64 %val, ptr %fp, align 8, !tbaa !16
   br label %done
 done:
   ret void
@@ -150,8 +150,8 @@ chk:
 inb:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %fp = getelementptr inbounds i64, ptr %base, i64 %idx
-  %old = load i64, ptr %fp, align 8, !tbaa !10
-  store i64 %val, ptr %fp, align 8, !tbaa !10
+  %old = load i64, ptr %fp, align 8, !tbaa !16
+  store i64 %val, ptr %fp, align 8, !tbaa !16
   call void @__tn_rc_dec(i64 %old)
   br label %done
 done:
@@ -197,7 +197,7 @@ chk:
 inb:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %bp = getelementptr inbounds i8, ptr %base, i64 %idx
-  %b = load i8, ptr %bp, align 1, !tbaa !10
+  %b = load i8, ptr %bp, align 1, !tbaa !16
   %ext = zext i8 %b to i64
   ret i64 %ext
 oob:
@@ -288,7 +288,7 @@ chk:
 inb:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %bp = getelementptr inbounds i8, ptr %base, i64 %idx
-  %v = load i8, ptr %bp, align 1, !tbaa !10
+  %v = load i8, ptr %bp, align 1, !tbaa !16
   %ext = zext i8 %v to i64
   ret i64 %ext
 oob:
@@ -312,7 +312,7 @@ st:
   %base = getelementptr inbounds i8, ptr %obj, i64 40
   %bp = getelementptr inbounds i8, ptr %base, i64 %idx
   %v8 = trunc i64 %val to i8
-  store i8 %v8, ptr %bp, align 1, !tbaa !10
+  store i8 %v8, ptr %bp, align 1, !tbaa !16
   ret i64 %u
 retu:
   ret i64 %u
