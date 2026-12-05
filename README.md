@@ -384,20 +384,23 @@ pub fn main() Int {
 
 ## Capabilities
 
-### Progressive Formal Verification (Pay Only for What You Prove)
-- **Tier L0 + L1 Contracts**: Instant algebraic proofs (`L0Fast`) + Fail-Closed **Z3 / cvc5** SMT solving (`L1Smt`) with standalone `.smt2` proof certificate export & independent replay (`taut verify-proofs`) and counterexample-to-test synthesis (`--emit-repro-test`).
-- **Executable Model Checking**: Exhaustive Shared-MIR BFS safety, **Tarjan-SCC temporal liveness** (`leads_to`, `weak_fair`, `strong_fair`), non-vacuous negative controls (`fault_traversed = true`), `@ghost` proof-only fields (`E0703` non-interference + 0-byte runtime erasure), and TLA+ export via `impl StateMachine` + `@verify.model_check`. Verified 1:1 against TLC 2.19 on the 1,846-state industrial [`EffectBudgetProtocol`](examples/protocols/effect_budget_protocol.taut).
-- **Concurrency & Schema Safety**: Static deadlock freedom via `@lock.lattice` + `@lock.acquires`; SMT-verified lossless bidirectional schema migrations (`@evolve.schema` + `@evolve.migration` + expand/contract SQL).
+### Progressive Formal Verification (Zero-Annotation Safety First, Pay Only for What You Prove)
+- **Zero-Annotation Automatic Safety + Tier L0/L1 Contracts**: Automatically proves forward/countdown/offset bounds elision, `nsw` overflow-free arithmetic, and non-zero divisors on ordinary code (`0.00%` annotations), audited in-process by a zero-dependency minimal-TCB **`FarkasUnsat` proof kernel** + Fail-Closed **Z3 / cvc5** SMT solving with standalone `.smt2` proof certificate replay (`taut verify-proofs`) and sanitized counterexample-to-test synthesis (`--emit-repro-test`).
+- **Executable Model Checking & Quint/TLA+ Export**: Exhaustive Shared-MIR BFS safety, **Tarjan-SCC temporal liveness** (`leads_to`, `weak_fair`, `strong_fair`), non-vacuous negative controls (`fault_traversed = true`), `@ghost` proof-only fields (`E0703` non-interference + 0-byte runtime erasure), and **TLA+ & Quint (`.qnt`) export** (`--export-tla`, `--export-quint`, `--replay`) via `impl StateMachine` + `@verify.model_check`. Verified 1:1 against TLC 2.19 on the 1,846-state industrial [`EffectBudgetProtocol`](examples/protocols/effect_budget_protocol.taut).
+- **Effects, Concurrency & Schema Safety**: Fine-grained capability effects (`io[Cap]`), lexical `phase(store)` blocks, static deadlock freedom via `@lock.lattice` + `@lock.acquires`; SMT-verified lossless bidirectional schema migrations (`@evolve.schema` + `@evolve.migration` + expand/contract SQL) and SemVer evolution gate (`taut pkg verify`).
 
 ### Zero-GC Systems, Compilers & Self-Hosting
-- **Memory & Layout**: Deterministic Perceus RC with compile-time Functional-In-Place reuse (`@mem.fip`), escape-analyzed stack promotion, `@mem.no_heap`, `@mem.arena`, `@ffi.repr(C)` / `@ffi.packed` / `@bitfield(UInt16)` / `union`, and hardware `SimdVec[T, N]`.
-- **Multiple Backends**: Fast **Cranelift JIT** (`taut run`), optimizing **LLVM AOT** (`taut build --opt O3`), **WebAssembly** (`taut build-wasm`), plus a **Stage-3 → Stage-4 bit-exact self-hosting compiler bootstrap (0% Rust)**.
-- **C-Class Performance (`benchmarks/README.md`)**: Geometric mean **1.00× C (`clang -O3`)** across 9 CPU/stdlib/concurrency workloads on Apple M4 Max with **33–51 KB** native binaries (9–14× smaller than Rust, 50–100× smaller than Go) and `live_objects = 0`.
+- **Memory, Layout & First-Class SIMD**: Deterministic Perceus RC with compile-time Functional-In-Place reuse (`@mem.fip`), escape-analyzed stack promotion & `@ffi.packed` SROA, `@mem.no_heap`, `@mem.arena`, Generational `Store`/`Handle` & flat-POD `CyclicGraph`, `@ffi.repr(C)` / `@bitfield(UInt16)` / `union`, and first-class hardware SIMD (`Float32x4`/`Float32x8`/`Float64x4`/`Int32x4`/`Int64x4`/`UInt8x16` + 16B bitmask probes) across **LLVM AOT, Cranelift JIT, and Wasm32 `v128`**.
+- **Multiple Backends & Shared Global Cache**: Fast **Cranelift JIT** (`taut run`), optimizing **LLVM 22 AOT** (`taut build --opt O3`), **WebAssembly** (`taut build-wasm`), **Go-style unified global cache** (`taut cache dir|status|gc|clean`) with detached zero-latency background GC, plus a **Stage-3 → Stage-4 bit-exact self-hosting compiler bootstrap (0% Rust)**.
+<!-- BEGIN AUTO-GENERATED:README_PERF -->
+- **Zero-Annotation Automatic Safety + C-Class Performance ([`benchmarks/PERFORMANCE.md`](benchmarks/PERFORMANCE.md) · [Issue #86](https://github.com/taut-lang/taut/issues/86))**: Geometric mean **0.92× C (`clang -O3`)**, **0.91× Rust (`-O3`)**, and **0.53× Go (1.89× faster than Go)** across **all 16 CPU, stdlib container (`0.82× C`), and zero-GC cyclic-graph workloads** on Apple M4 Max with **32.8–51.7 KB** native binaries (median `33.9 KB`), `live_objects = 0`, and **1,538 automatic safety proofs at `0.00%` annotations** (581 bounds checks elided, 859 `nsw` overflow-free ops, plus 134 in-process `FarkasUnsat` kernel-audited stdlib bounds).
+- **Hardware-Ceiling GPU Tile-IR & PEP 703 Free-Threaded Python 3.14t**: Compiler-generated Metal Tile-IR achieves **14.70 TFLOPS FP16 GEMM (98.4% of Apple MPS)**, **10.09 TFLOPS Causal FlashAttention-2**, and **473.1 GB/s fused RMSNorm (86.6% BW)** alongside CUDA SM89/SM90/SM120 codegen & persistent hardware autotune cache; `taut build --export python` builds self-contained **PEP 517 wheels** and **PEP 703 No-GIL** extensions (**212.6×** 1T vs Pure Python, **7.94×** 8-thread scaling, **44.5×** zero-copy dot).
+<!-- END AUTO-GENERATED:README_PERF -->
 
 ![Taut vs C, Rust, and Go CPU benchmark runtime and binary size comparison](site/charts/bench_cpu_languages.svg)
 
 ### Verified GPU & Pure-Taut Multimodal AI
-- **5 GPU Backends**: Single-source `@gpu.kernel` + `@gpu.struct` + `@gpu.graph` targeting Metal (MSL), CUDA, Vulkan SPIR-V, WebGPU (WGSL), and AMD ROCm (HIPRTC).
+- **Single-Source GPU + Tile-IR Autotuner**: `@gpu.kernel` (`E0842` barrier uniformity + `E0843` disjoint-write proofs) + `@gpu.struct` + `@gpu.graph` targeting **Metal (MSL), CUDA (SM89/SM90/SM120), Vulkan SPIR-V, WebGPU (WGSL), AMD ROCm (HIPRTC), StableHLO, and MLIR Linalg+GPU** with compiler-generated Tile-IR headers and persistent hardware autotune cache.
 - **Real-World Proof Point (`apps/taut-ai-bench/`)**: One **1.16 MiB** Pure-Taut Metal native binary (`Perceus live_objects = 0`, zero Python/PyTorch/ONNX runtime) running LLM serving, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM on Apple M4 Max:
 
 ![Pure-Taut Metal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM](site/charts/bench_ai_multimodal.svg)
@@ -410,8 +413,8 @@ pub fn main() Int {
 | **Speech Recognition (ASR)** | `Whisper-Tiny` | **28/28 & 91/91 exact tokens (0% WER)** | 275 ms | **102.4× RT** *(3.2× faster than whisper.cpp)* | 147.6 MiB |
 
 ### Standard Library, Tooling & Polyglot Interop
-- **21 Pure-Taut `std/` Namespaces**: `core`, `collections`, `text`, `math`, `simd`, `gpu`, `nn` (SafeTensors / GGUF / DLPack / autograd), `os`, `net` (HTTP/1.1, HTTP/2, WS, SSE, TLS), `web`, `db` (SQLite / PostgreSQL), `encoding` (JSON / TOML / CSV), `crypto`, `sync`, `ui` (GPU desktop UI & TUI), `regex`, `time`, `random`, `log`, `interop`, `testing`.
-- **Polyglot Bindings & Tooling**: Export C headers, ABI JSON, zero-copy Python N-D DLPack, C++17, and Safe Rust (`taut bindgen`); first-class **Literate Markdown** (`.md` / `.taut.md`) execution/compilation and `taut doctest` for zero-drift documentation; built-in LSP server (`taut lsp`), canonical formatter (`taut fmt`), and VS Code extension (`editors/vscode/`).
+<!-- BEGIN AUTO-GENERATED:README_STDLIB -->- **27 Pure-Taut `std/` Namespaces (107 modules)**: `core`, `collections`, `text`, `math`, `encoding`, `regex`, `time`, `random`, `testing`, `verify`, `lock`, `evolve`, `mem`, `ffi`, `ai`, `nn`, `gpu`, `simd`, `os`, `net`, `db`, `sync`, `crypto`, `log`, `web`, `ui`, `interop`.<!-- END AUTO-GENERATED:README_STDLIB -->
+- **Polyglot Exports & Tooling**: Export C headers (`--emit-header`), ABI JSON (`--emit-abi-json`), self-contained **PEP 517 Python 3.14t No-GIL wheels** + zero-copy N-D DLPack, Node N-API, Swift, Java/Kotlin, C++17, Safe Rust, Zig, and Go via `taut build --export <lang>`; import C headers into Taut via `taut bindgen <header.h>`; first-class **Literate Markdown** (`.md` / `.taut.md`) & `taut doctest`; per-function proof-hover/inlay/codelens LSP (`taut lsp`), canonical formatter (`taut fmt`), and VS Code extension (`editors/vscode/`).
 
 ---
 
@@ -452,8 +455,10 @@ taut --version                                             # Verify installation
 taut check examples/refinements/percent.taut                 # Static L0/L1 verification
 taut run examples/refinements/percent.taut                   # Cranelift JIT execution
 taut build --opt O3 -o percent examples/refinements/percent.taut  # Native LLVM AOT binary
-taut modelcheck examples/protocols/effect_budget_protocol.taut    # Shared-MIR BFS + liveness
-taut test std/testing/stdlib_phase1_test.taut                # Run tests with Perceus leak check
+taut modelcheck examples/protocols/effect_budget_protocol.taut --export-quint out_qnt/  # Shared-MIR BFS + Quint export
+taut build --export python --export-dir dist/ pkg.taut     # Self-contained PEP 517 Python 3.14t No-GIL wheel
+taut cache status                                          # Inspect shared global build/verify/SMT/GPU cache
+taut test std/testing/stdlib_phase1_test.taut              # Run tests with Perceus leak check
 taut run examples/literate/verified_wallet.md                # Run Literate Markdown directly!
 taut doctest README.md docs/ site/                           # Compile-verify all doc & website code blocks
 taut fmt src/main.taut                                       # Format source

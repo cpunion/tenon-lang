@@ -16,7 +16,8 @@ use taut_syntax::{
 };
 use taut_verify::{
     Diagnostic, ModelCheckCaseResult, ProofTier, check_program, check_program_protocols,
-    ghost::check_ghost_field_non_interference, render_program_tla_specs,
+    ghost::check_ghost_field_non_interference, render_program_quint_specs,
+    render_program_tla_specs,
 };
 
 #[derive(Debug, Deserialize)]
@@ -76,9 +77,21 @@ struct TlaSpecOut {
 }
 
 #[derive(Debug, Serialize)]
+struct QuintSpecOut {
+    name: String,
+    quint: String,
+    scope: String,
+}
+
+#[derive(Debug, Serialize)]
 struct CheckSummaryOut {
     l0_proofs: usize,
     l1_proofs: usize,
+    zero_annotation_proofs: usize,
+    bounds_checks_elided: usize,
+    overflow_free_ops: usize,
+    nonzero_divs_proved: usize,
+    farkas_kernel_audited: usize,
     modelcheck_cases: usize,
     modelcheck_states: usize,
     diagnostic_count: usize,
@@ -120,6 +133,8 @@ struct PlaygroundResponse {
     mir_verified: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tla_specs: Vec<TlaSpecOut>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    quint_specs: Vec<QuintSpecOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     formatted: Option<String>,
 }
@@ -144,6 +159,7 @@ impl PlaygroundResponse {
             mir_text: None,
             mir_verified: None,
             tla_specs: Vec::new(),
+            quint_specs: Vec::new(),
             formatted: None,
         }
     }
@@ -284,6 +300,11 @@ fn handle_check(source: &str) -> PlaygroundResponse {
     resp.summary = Some(CheckSummaryOut {
         l0_proofs,
         l1_proofs,
+        zero_annotation_proofs: report.summary.zero_annotation_proofs,
+        bounds_checks_elided: report.summary.bounds_checks_elided,
+        overflow_free_ops: report.summary.overflow_free_ops,
+        nonzero_divs_proved: report.summary.nonzero_divs_proved,
+        farkas_kernel_audited: report.summary.farkas_kernel_audited,
         modelcheck_cases: mc_report.cases.len(),
         modelcheck_states: mc_states,
         diagnostic_count: resp.diagnostics.len(),
@@ -323,6 +344,11 @@ fn handle_modelcheck(source: &str) -> PlaygroundResponse {
     resp.summary = Some(CheckSummaryOut {
         l0_proofs: 0,
         l1_proofs: mc_report.cases.iter().filter(|c| c.passed).count(),
+        zero_annotation_proofs: 0,
+        bounds_checks_elided: 0,
+        overflow_free_ops: 0,
+        nonzero_divs_proved: 0,
+        farkas_kernel_audited: 0,
         modelcheck_cases: mc_report.cases.len(),
         modelcheck_states: mc_states,
         diagnostic_count: resp.diagnostics.len(),
@@ -418,6 +444,11 @@ fn handle_run(source: &str, entry_req: Option<&str>) -> PlaygroundResponse {
                     .iter()
                     .filter(|p| p.tier == ProofTier::L1Smt)
                     .count(),
+                zero_annotation_proofs: report.summary.zero_annotation_proofs,
+                bounds_checks_elided: report.summary.bounds_checks_elided,
+                overflow_free_ops: report.summary.overflow_free_ops,
+                nonzero_divs_proved: report.summary.nonzero_divs_proved,
+                farkas_kernel_audited: report.summary.farkas_kernel_audited,
                 modelcheck_cases: 0,
                 modelcheck_states: 0,
                 diagnostic_count: resp.diagnostics.len(),
@@ -444,6 +475,11 @@ fn handle_mir(source: &str) -> PlaygroundResponse {
     resp.summary = Some(CheckSummaryOut {
         l0_proofs: 0,
         l1_proofs: 0,
+        zero_annotation_proofs: 0,
+        bounds_checks_elided: 0,
+        overflow_free_ops: 0,
+        nonzero_divs_proved: 0,
+        farkas_kernel_audited: 0,
         modelcheck_cases: 0,
         modelcheck_states: 0,
         diagnostic_count: 0,
@@ -466,6 +502,20 @@ fn handle_tla(source: &str) -> PlaygroundResponse {
     resp.tla_specs = specs
         .into_iter()
         .map(|(name, tla, cfg)| TlaSpecOut { name, tla, cfg })
+        .collect();
+    resp.ok = true;
+    resp
+}
+
+fn handle_quint(source: &str) -> PlaygroundResponse {
+    let mut resp = PlaygroundResponse::base("quint");
+    let Some(prog) = parse_and_expand(source, &mut resp) else {
+        return resp;
+    };
+    let specs = render_program_quint_specs(&prog);
+    resp.quint_specs = specs
+        .into_iter()
+        .map(|(name, quint, scope)| QuintSpecOut { name, quint, scope })
         .collect();
     resp.ok = true;
     resp
@@ -514,6 +564,7 @@ pub fn execute_request_json(req_json: &str) -> String {
         "modelcheck" => handle_modelcheck(&effective_src),
         "mir" => handle_mir(&effective_src),
         "tla" => handle_tla(&effective_src),
+        "quint" => handle_quint(&effective_src),
         "format" => handle_format(&effective_src),
         other => {
             let mut r = PlaygroundResponse::base(other);
@@ -786,6 +837,11 @@ pub pure fn verify_lease_reopen_bug_caught() Bool { true }
         assert_eq!(tla["ok"], true);
         assert_eq!(tla["tla_specs"].as_array().unwrap().len(), 1);
 
+        let qnt = call("quint", sm);
+        assert_eq!(qnt["ok"], true);
+        assert_eq!(qnt["quint_specs"].as_array().unwrap().len(), 1);
+        assert!(qnt["quint_specs"][0]["quint"].as_str().unwrap().contains("module Lease"));
+
         let mir = call("mir", sm);
         assert_eq!(mir["ok"], true);
         assert!(mir["mir_text"].as_str().unwrap().contains("Lease.step"));
@@ -807,5 +863,36 @@ pub pure fn verify_lease_reopen_bug_caught() Bool { true }
         let res: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(res["ok"], true, "literate markdown run failed: {}", res);
         assert_eq!(res["run_value"], "42");
+    }
+
+    #[test]
+    fn wasm_playground_reports_zero_annotation_auto_proofs() {
+        let src = r#"
+pub pure fn sum_rev(xs List[Int]) Int {
+    var acc = 0
+    var i = len(xs)
+    while i > 0 {
+        i -= 1
+        acc += xs[i]
+    }
+    acc
+}
+
+pub fn main() Int {
+    sum_rev([10, 20, 12])
+}
+"#;
+        let res = call("check", src);
+        assert_eq!(res["ok"], true, "zero-annotation check failed: {}", res);
+        assert!(
+            res["summary"]["bounds_checks_elided"].as_u64().unwrap_or(0) >= 1,
+            "expected countdown bounds elision, got {}",
+            res["summary"]
+        );
+        assert!(
+            res["summary"]["zero_annotation_proofs"].as_u64().unwrap_or(0) >= 1,
+            "expected zero_annotation_proofs >= 1, got {}",
+            res["summary"]
+        );
     }
 }

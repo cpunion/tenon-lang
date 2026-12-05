@@ -65,7 +65,16 @@
     </nav>
     <article class="guide-article">
       <section class="guide-section" aria-labelledby="notation">
-        <h2 id="notation">Source notation</h2>
+        <h2 id="notation">Source notation &amp; lexical grammar</h2>
+        <div class="syntax-entry" id="keywords-ops">
+          <h3><a href="#keywords-ops">Auto-extracted keywords &amp; operators</a></h3>
+<!-- BEGIN AUTO-GENERATED:SYNTAX_LEXER -->
+          <p><strong>Core reserved keywords (36, extracted from <code>crates/taut-syntax/src/lexer.rs</code>):</strong><br><code>import</code> <code>as</code> <code>pub</code> <code>type</code> <code>record</code> <code>enum</code> <code>interface</code> <code>impl</code> <code>for</code> <code>in</code> <code>dyn</code> <code>fn</code> <code>pure</code> <code>async</code> <code>await</code> <code>inout</code> <code>comptime</code> <code>where</code> <code>let</code> <code>var</code> <code>if</code> <code>else</code> <code>while</code> <code>break</code> <code>continue</code> <code>defer</code> <code>unsafe</code> <code>extern</code> <code>union</code> <code>const</code> <code>match</code> <code>return</code> <code>assert</code> <code>mutate</code> <code>true</code> <code>false</code></p>
+          <p><strong>Contextual contract, effect &amp; metaprogramming keywords (18):</strong><br><code>discard</code> <code>requires</code> <code>ensures</code> <code>decreases</code> <code>invariant</code> <code>ghost</code> <code>macro</code> <code>attr</code> <code>quote</code> <code>unquote</code> <code>forall</code> <code>exists</code> <code>old</code> <code>self</code> <code>result</code> <code>phase</code> <code>select</code> <code>io</code></p>
+          <p><strong>Multi-character operators (21):</strong> <code>...</code> <code>&lt;&lt;=</code> <code>&gt;&gt;=</code> <code>..</code> <code>&lt;&lt;</code> <code>&gt;&gt;</code> <code>==</code> <code>!=</code> <code>&lt;=</code> <code>&gt;=</code> <code>&amp;&amp;</code> <code>||</code> <code>=&gt;</code> <code>++</code> <code>+=</code> <code>-=</code> <code>*=</code> <code>/=</code> <code>&amp;=</code> <code>|=</code> <code>^=</code></p>
+          <p><strong>Single-character punctuation &amp; operators (0):</strong> </p>
+<!-- END AUTO-GENERATED:SYNTAX_LEXER -->
+        </div>
         <div class="syntax-entry" id="names">
           <h3><a href="#names">Names and separators</a></h3>
           <pre><code>order_id   _   Int32   vec.Vec2</code></pre>
@@ -81,7 +90,7 @@
           <pre><code>"hello"    f"qty={qty}"    """multi-line text"""</code></pre>
           <p>Double-quoted strings accept escapes. Triple-quoted text can span lines and is dedented. An f-string embeds expressions and desugars to text construction. A generated string containing Taut source remains text until a generator asks the compiler to parse it.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/lexer.rs">Lexer</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L2297">Block parser</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/lexer.rs">Lexer</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/parser.rs">Parser</a></p>
       </section>
       <section class="guide-section" aria-labelledby="declarations">
         <h2 id="declarations">Declarations and types</h2>
@@ -137,7 +146,7 @@ fn bump(inout x Int) { x += 1 }</code></pre>
 impl OrdKey for Int { pure fn key(self) Int { self } }</code></pre>
           <p>Interfaces may declare associated types, generic methods, contracts and default method bodies. Implementations can supply associated types and methods or add inherent methods to a type. An interface writes <code>type Item</code> and an implementation writes <code>type Item = Int</code>. Receiver forms include self and inout self. Generic bounds select implementations statically. A dyn interface type permits dynamic calls. At this revision a duplicate implementation can pass checking and fail during code generation, and a missing unused associated type can pass checking.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L272">Item grammar</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L2080">Type grammar</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.taut">Package example</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/parser.rs">Item &amp; Type grammar</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/modules_demo/app/main.taut">Package example</a></p>
       </section>
       <section class="guide-section" aria-labelledby="expressions">
         <h2 id="expressions">Expressions and control flow</h2>
@@ -191,12 +200,14 @@ for (key, value) in pairs { … }</code></pre>
           <p>Ranges use two dots with an exclusive upper bound. For can bind a name or tuple. break and continue transfer loop control. return can carry a value. defer schedules a block at scope exit.</p>
         </div>
         <div class="syntax-entry" id="async">
-          <h3><a href="#async">Async functions and suspension</a></h3>
+          <h3><a href="#async">Async, capability effects &amp; lexical <code>phase</code></a></h3>
           <pre><code>async fn fetch(seed Int) Int { await yield_val(seed) }
-await task    task.await</code></pre>
-          <p>Both await forms produce the same AST node. Futures, executors, block_on and synchronization primitives are calls or types in the runtime and standard library.</p>
+await task    task.await
+fn read_cfg(p Text) Result[Text, Text] / io[Fs] { … }
+phase(store) { … }</code></pre>
+          <p>Both <code>await</code> forms produce the same AST node; N-way <code>select</code> and <code>AsyncIterator</code> coordinate concurrent tasks on the OS reactor. Fine-grained capability effects (<code>/ io[Fs, Net, ...]</code>) enforce least-privilege I/O, and lexical <code>phase(store)</code> blocks bound arena/generational-handle mutations without lifetime annotations.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L2401">Statements</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L2582">Expressions and precedence</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L3653">Patterns</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/systems_test.taut">Executable examples</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/parser.rs">Statements, Expressions &amp; Patterns</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/systems_test.taut">Executable examples</a></p>
       </section>
       <section class="guide-section" aria-labelledby="verification">
         <h2 id="verification">Contracts and verification</h2>
@@ -226,7 +237,7 @@ exists i in 0..n: p(i)
 forall x Int where x &gt; 0 =&gt; q(x)</code></pre>
           <p>The range forms bind one index. The typed universal form accepts multiple binders and an optional guard. <code>@verify.lemma pure fn</code>, <code>@ghost</code> fields/functions, and <code>ghost { ... }</code> blocks express proof steps. The parser also accepts the single-statement forms <code>ghost let</code> and <code>ghost assert</code>.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/refinements/advanced_verification.taut">Contract examples</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L1018">Alias parser</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/core/ops.taut">Standard interfaces</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/examples/refinements/advanced_verification.taut">Contract examples</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/parser.rs">Alias parser</a> · <a href="https://github.com/taut-lang/taut/blob/main/std/core/ops.taut">Standard interfaces</a></p>
       </section>
       <section class="guide-section" aria-labelledby="metaprogramming">
         <h2 id="metaprogramming">Metaprogramming today</h2>
@@ -261,8 +272,27 @@ import std.web.app as web
 @comptime.check
 pub comptime fn verify_rules() { /* fns_with_attr, types_with_attr, callees_of, compile_error_at */ }</code></pre>
           <p>Attributes use <code>@name</code> or module-qualified <code>@mod.name</code> paths resolved via standard <code>import</code> rules (<code>import std.web.app as web</code>, <code>import std.lock</code>, <code>import std.sync.topology as sync</code>, <code>import std.nn.gpu</code>, <code>import std.nn.gpu as g</code>). Unknown or unimported attributes fail statically with <code>E0216</code>. Library authors can build complete domain verifiers and manifest generators in pure Taut via <code>pub attr</code>, <code>attr_id(...)</code>, <code>types_with_attr</code>, <code>fns_with_attr</code>, <code>impls_with_attr</code>, <code>callees_of</code>, <code>@comptime.check</code>, <code>compile_error_at</code>, and <code>comptime_emit_artifact</code>.</p>
+<!-- BEGIN AUTO-GENERATED:SYNTAX_ATTRS -->
+          <p>All <strong>48 importable domain attributes</strong> across <strong>9 standard-library modules</strong> (auto-extracted from <code>pub attr</code> declarations in <code>std/</code>):</p>
+          <div class="table-wrapper" tabindex="0" role="region" aria-label="Auto-generated importable domain attributes">
+            <table class="data-table stack-mobile">
+              <thead><tr><th>Import</th><th>Declared <code>pub attr</code> Symbols</th><th>Source</th></tr></thead>
+              <tbody>
+              <tr><td><code>import std.verify</code></td><td><code>@verify.model_check(...args Any)</code> · <code>@verify.lemma</code> · <code>@verify.checkfree</code> · <code>@verify.strict_match</code></td><td><a href="https://github.com/taut-lang/taut/blob/main/std/verify/verify.taut"><code>std/verify/verify.taut</code></a></td></tr>
+              <tr><td><code>import std.nn.gpu (or std.gpu.attr)</code></td><td><code>@gpu.kernel(...args Any)</code> · <code>@gpu.graph(...args Any)</code> · <code>@gpu.struct(...args Any)</code></td><td><a href="https://github.com/taut-lang/taut/blob/main/std/gpu/attr.taut"><code>std/gpu/attr.taut</code></a></td></tr>
+              <tr><td><code>import std.ffi</code></td><td><code>@ffi.repr(...args Any)</code> · <code>@ffi.packed</code> · <code>@ffi.align(...args Any)</code> · <code>@ffi.export(...args Any)</code> · <code>@ffi.link(...args Any)</code> · <code>@ffi.c_src(...args Any)</code></td><td><a href="https://github.com/taut-lang/taut/blob/main/std/ffi/ffi.taut"><code>std/ffi/ffi.taut</code></a></td></tr>
+              <tr><td><code>import std.mem</code></td><td><code>@mem.no_heap(...args Any)</code> · <code>@mem.arena(...args Any)</code> · <code>@mem.fip(...args Any)</code></td><td><a href="https://github.com/taut-lang/taut/blob/main/std/mem/mem.taut"><code>std/mem/mem.taut</code></a></td></tr>
+              <tr><td><code>import std.lock</code></td><td><code>@lock.lattice</code> · <code>@lock.acquires(...locks Any)</code></td><td><a href="https://github.com/taut-lang/taut/blob/main/std/lock/lock.taut"><code>std/lock/lock.taut</code></a></td></tr>
+              <tr><td><code>import std.evolve</code></td><td><code>@evolve.schema(...args Any)</code> · <code>@evolve.field(...args Any)</code> · <code>@evolve.migration(...args Any)</code> · <code>@evolve.archive</code> · <code>@evolve.retain(...args Any)</code> · <code>@evolve.allow_loss(...args Any)</code> · <code>@evolve.from(...args Any)</code> · <code>@evolve.alias(...args Any)</code> · <code>@evolve.requires_cap(...args Any)</code> · <code>@evolve.supports_cap(...args Any)</code></td><td><a href="https://github.com/taut-lang/taut/blob/main/std/evolve/evolve.taut"><code>std/evolve/evolve.taut</code></a></td></tr>
+              <tr><td><code>import std.sync.topology as sync</code></td><td><code>@sync.partition(...args Any)</code> · <code>@sync.reconciled(...args Any)</code> · <code>@sync.axis(...args Any)</code> · <code>@sync.stream(...args Any)</code> · <code>@sync.view(...args Any)</code> · <code>@sync.subscriber(...args Any)</code> · <code>@sync.client(...args Any)</code> · <code>@sync.channel(...args Any)</code></td><td><a href="https://github.com/taut-lang/taut/blob/main/std/sync/topology.taut"><code>std/sync/topology.taut</code></a></td></tr>
+              <tr><td><code>import std.web.app as web</code></td><td><code>@web.get(path Text)</code> · <code>@web.post(path Text)</code> · <code>@web.put(path Text)</code> · <code>@web.delete(path Text)</code> · <code>@web.patch(path Text)</code> · <code>@web.head(path Text)</code> · <code>@web.ws(path Text)</code> · <code>@web.sse(path Text)</code></td><td><a href="https://github.com/taut-lang/taut/blob/main/std/web/app.taut"><code>std/web/app.taut</code></a></td></tr>
+              <tr><td><code>import std.db.ddl</code></td><td><code>@ddl.table(name Text)</code> · <code>@ddl.col(name Text)</code> · <code>@ddl.primary_key</code> · <code>@ddl.unique</code></td><td><a href="https://github.com/taut-lang/taut/blob/main/std/db/ddl.taut"><code>std/db/ddl.taut</code></a></td></tr>
+              </tbody>
+            </table>
+          </div>
+<!-- END AUTO-GENERATED:SYNTAX_ATTRS -->
         </div>
-        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L390">Macro syntax</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/comptime.rs#L391">Expansion</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.taut">Working generators</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/derive.rs#L202">Built-in derives</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/parser.rs">Macro syntax</a> · <a href="https://github.com/taut-lang/taut/tree/main/crates/taut-syntax/src/comptime">Expansion</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/modules_demo/app/main.taut">Working generators</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/derive.rs">Built-in derives</a></p>
       </section>
       <section class="guide-section" aria-labelledby="systems">
         <h2 id="systems">Systems and GPU programming</h2>
@@ -295,7 +325,7 @@ pub fn clear(inout out List[Float32]) {
           <pre><code>@gpu.graph("tensor_dataflow")</code></pre>
           <p>A graph attribute selects a compiler-recognized graph form. Matrix dimensions use existing generic syntax. tg_* operators are calls with per-operator CPU and shader support. The hosted runtime recognizes particular one- and two-layer Float32 graph shapes and offers Metal, CUDA and CPU policies with execution traces. Source export, hardware execution and numerical agreement are separate milestones for each target.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/systems_test.taut">Systems example</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/gpu-bounded-execution.md">Kernel proof scope</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/cross-target-semantics.md">Target evidence</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/gpu/runtime.taut">Hosted graph runtime</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/examples/systems_test.taut">Systems example</a> · <a href="https://github.com/taut-lang/taut/blob/main/docs/gpu-bounded-execution.md">Kernel proof scope</a> · <a href="https://github.com/taut-lang/taut/blob/main/docs/cross-target-semantics.md">Target evidence</a> · <a href="https://github.com/taut-lang/taut/blob/main/std/gpu/runtime.taut">Hosted graph runtime</a></p>
       </section>
       <section class="guide-section" aria-labelledby="domains">
         <h2 id="domains">Domain attributes (zero dedicated DSL keywords)</h2>
@@ -309,7 +339,7 @@ impl StateMachine for Counter {
     type Rejection = CounterReject
     pub pure fn step(self, ev CounterEvent) Result[Counter, CounterReject] { … }
 }</code></pre>
-          <p>All protocol verification uses ordinary executable <code>impl StateMachine</code> code annotated with <code>@verify.model_check(...)</code>. <code>taut modelcheck</code> explores transitions directly on Shared-MIR with fail-closed 4-state verdicts (<code>ExhaustiveInModel</code>, <code>InductivelyProved</code>, <code>CounterexampleFound</code>, <code>Unknown</code>) and exports standard <code>.tla</code> + <code>.cfg</code> modules.</p>
+          <p>All protocol verification uses ordinary executable <code>impl StateMachine</code> code annotated with <code>@verify.model_check(...)</code>. <code>taut modelcheck</code> explores transitions directly on Shared-MIR with fail-closed 4-state verdicts (<code>ExhaustiveInModel</code>, <code>InductivelyProved</code>, <code>CounterexampleFound</code>, <code>Unknown</code>) and exports both <code>.tla</code> + <code>.cfg</code> (TLA+) and <code>.qnt</code> + <code>.scope.json</code> (Quint) modules.</p>
         </div>
         <div class="syntax-entry" id="locks">
           <h3><a href="#locks">Lock orders (<code>import std.lock</code> — pure-Taut metaprogramming)</a></h3>
@@ -341,7 +371,7 @@ pub record Timeline { id Text }
 pub record Feed { id Text }</code></pre>
           <p>Implemented 100% in pure Taut (<code>std/sync/topology.taut</code>) via <code>@comptime.check</code> + <code>comptime_emit_artifact("sync.manifest", ...)</code> — statically rejecting <code>P2010</code>/<code>P2014</code> contradictions and deriving Universal SyncKernel manifests with zero hardcoded compiler sync logic.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/examples/protocols/fenced_lease.taut">Protocol and locking example</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-verify/src/modelcheck.rs">State explorer</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/evolution/order_v2.taut">Evolution example</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/dast_mini/app.taut">Reactive example</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/examples/protocols/fenced_lease.taut">Protocol and locking example</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-prove/src/modelcheck.rs">State explorer</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/evolution/order_v2.taut">Evolution example</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/dast_mini/app.taut">Reactive example</a></p>
       </section>
       <section class="guide-section" aria-labelledby="review">
         <h2 id="review">Implemented ADR-0004 &amp; Code-as-Verification Milestones</h2>
@@ -370,7 +400,7 @@ pub record Lease {
 pub pure fn verify_lease() Bool { true }</code></pre>
           <p>Hygienic <code>quote</code>/splice, parameterized refinement aliases, executable <code>impl StateMachine</code> + <code>@verify.model_check</code> (with 4-state verdicts, paired <code>baseline = ...</code> negative controls verifying <code>fault_traversed = true</code>, and Tarjan-SCC <code>WF</code>/<code>SF</code> liveness), <code>@ghost</code> fields/functions with <code>E0703</code> non-interference &amp; runtime erasure, and domain-namespaced attributes (<code>@gpu.*</code>, <code>@mem.*</code>, <code>@ffi.*</code>, <code>@verify.*</code>, <code>@lock.*</code>, <code>@evolve.*</code>, <code>@sync.*</code>) with zero legacy DSL keywords are all active on <code>main</code>. <a href="../playground/#preset=state-machine">Try it live in the Playground &rarr;</a></p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/comptime.rs">Macro &amp; quote expansion</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-verify/src/ghost.rs">Ghost E0703 checker</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-verify/src/modelcheck.rs">Shared-MIR model checker</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/tree/main/crates/taut-syntax/src/comptime">Macro &amp; quote expansion</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-prove/src/ghost.rs">Ghost E0703 checker</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-prove/src/modelcheck.rs">Shared-MIR model checker</a></p>
       </section>
     </article>
   </main>

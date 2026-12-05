@@ -499,5 +499,43 @@ pub fn main() Int {
     total
 }
 `
+  },
+  {
+    id: "zero-annot-safety",
+    title: "Zero-Annotation Auto Bounds & NSW",
+    pillar: "Zero-Annotation Formal",
+    defaultAction: "run",
+    description: "Ordinary loops with ZERO proof annotations: Taut automatically proves countdown & forward bounds elision and overflow-free (nsw) arithmetic before codegen.",
+    source: `// Zero-Annotation Automatic Formal Verification
+// ZERO where / requires / invariant clauses written — click Check or Run to inspect
+// automatic bounds-check elision and overflow-free (nsw) proofs!
+
+pub pure fn sum_forward(xs List[Int]) Int {
+    var acc = 0
+    for i in 0..len(xs) {
+        acc += xs[i]
+    }
+    acc
+}
+
+pub pure fn sum_countdown(xs List[Int]) Int {
+    var acc = 0
+    var i = len(xs)
+    while i > 0 {
+        i -= 1
+        acc += xs[i]
+    }
+    acc
+}
+
+pub fn main() Int {
+    let data = [10, 20, 30, 40]
+    let f = sum_forward(data)
+    let r = sum_countdown(data)
+    print(f)
+    print(r)
+    f + r
+}
+`
   }
 ];

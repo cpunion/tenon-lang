@@ -1269,6 +1269,9 @@ def main() -> int:
         args.output_json.write_text(json.dumps(report, indent=2) + "\n")
         args.output_md.write_text(md_repo)
         print(f"Wrote {args.output_json} and {args.output_md}")
+        sync_script = ROOT / "scripts/sync_site.py"
+        if args.output_json.resolve() == DEFAULT_JSON.resolve() and sync_script.exists():
+            run_cmd([sys.executable, str(sync_script)], check=True)
 
     if args.sync_issue:
         print(f"Syncing latest dashboard to {args.repo}#{args.sync_issue}...")

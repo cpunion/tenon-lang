@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 520" width="980" height="520" role="img" aria-label="Pure-Taut Metal multimodal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM">
 <rect x="0.5" y="0.5" width="979" height="519" rx="12" fill="#f8f7f3" stroke="#d9dbd1"/>
 <text x="26" y="34" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="750" fill="#20241d">100% Pure-Taut Metal AI Benchmarks (Apple M4 Max)</text>
-<text x="26" y="54" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#50574a">Single 1.16 MiB unified native binary · 116 verified @kernel shaders · zero Python/PyTorch/ONNX · Perceus live_objects = 0</text>
+<text x="26" y="54" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#50574a">Single 1.16 MiB unified native binary · 116 verified @gpu.kernel shaders · zero Python/PyTorch/ONNX · Perceus live_objects = 0</text>
 <rect x="24" y="72" width="456" height="206" rx="8" fill="#ffffff" stroke="#d9dbd1"/>
 <text x="40" y="96" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="730" fill="#20241d">LLM Serving — Llama-3.2-1B (B=16 HTTP SSE)</text>
 <text x="40" y="113" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#50574a">Aggregate throughput (tok/s · higher is faster)</text>
