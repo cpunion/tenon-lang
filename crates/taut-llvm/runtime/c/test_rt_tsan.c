@@ -7,6 +7,14 @@
  *   3. Kernel-parked zero-spin `taut_chan_select2_timeout` (racing 2 channels + timeout + close)
  *   4. Cross-OS non-blocking `kqueue`/`epoll` reactor with concurrent loopback TCP socket I/O
  */
+#if !defined(_WIN32) && !defined(__APPLE__)
+#  ifndef _GNU_SOURCE
+#    define _GNU_SOURCE 1
+#  endif
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
 #define TAUT_THREAD_SAFE 1
 #include "../../../taut-rt/c/taut_perceus_core.c"
 #include "taut_aot_core.c"
