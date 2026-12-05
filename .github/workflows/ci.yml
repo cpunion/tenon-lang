@@ -638,6 +638,11 @@ jobs:
 
           (cd editors/vscode && npm test)
           python3 scripts/verify_site_and_examples.py
+          bash packaging/scripts/check-ecosystem-sync.sh
+          ./target/release/taut doc std/core/types.taut -o "$RUNNER_TEMP/taut_doc_smoke"
+          test -s "$RUNNER_TEMP/taut_doc_smoke/index.html"
+          test -s "$RUNNER_TEMP/taut_doc_smoke/API.md"
+          test -s "$RUNNER_TEMP/taut_doc_smoke/search-index.json"
 
   rocm-hiprtc:
     name: Compile ROCm kernels with HIPRTC

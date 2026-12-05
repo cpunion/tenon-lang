@@ -298,11 +298,129 @@ pub fn generate_lockfile(pkg_dir: &Path) -> Result<(String, usize), String> {
     Ok((out, graph.len()))
 }
 
+/// Parses `[[package]]` entries from a `taut.lock` file into a map of `name -> LockedPackage`.
+pub fn parse_lockfile_packages(lock_text: &str) -> BTreeMap<String, LockedPackage> {
+    let mut map = BTreeMap::new();
+    let mut cur: Option<LockedPackage> = None;
+    let flush = |cur: &mut Option<LockedPackage>, map: &mut BTreeMap<String, LockedPackage>| {
+        if let Some(p) = cur.take() {
+            if !p.name.is_empty() {
+                map.insert(p.name.clone(), p);
+            }
+        }
+    };
+    for raw in lock_text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[package]]" {
+            flush(&mut cur, &mut map);
+            cur = Some(LockedPackage {
+                name: String::new(),
+                version: String::new(),
+                source: String::new(),
+                sha256: String::new(),
+                deps: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(ref mut p) = cur {
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let val = v.trim().trim_matches('"').to_string();
+                match key {
+                    "name" => p.name = val,
+                    "version" => p.version = val,
+                    "source" => p.source = val,
+                    "sha256" => p.sha256 = val,
+                    _ => {}
+                }
+            }
+        }
+    }
+    flush(&mut cur, &mut map);
+    map
+}
+
+/// Verifies a packed JSON registry bundle against its expected SHA-256 hex digest (Fail-Closed).
+pub fn verify_package_bundle_integrity(bundle_bytes: &[u8], expected_sha256: &str) -> Result<(), String> {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "FAIL-CLOSED: invalid expected SHA-256 digest `{}` (must be 64 hex chars)",
+            expected_sha256
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(bundle_bytes);
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        return Err(format!(
+            "FAIL-CLOSED: bundle SHA-256 mismatch (expected {}, got {})",
+            expected, actual
+        ));
+    }
+    Ok(())
+}
+
 /// Verifies that the current package tree matches `taut.lock` SHA-256 digests (Fail-Closed).
+/// Reports per-package SHA-256 mismatches, missing/extra packages, and rejects placeholder
+/// (`"unsynced"` / `"missing"`) digests.
 pub fn verify_lockfile(pkg_dir: &Path) -> Result<usize, String> {
     let lock_path = pkg_dir.join("taut.lock");
     let existing = fs::read_to_string(&lock_path)
         .map_err(|_| format!("`{}` not found; run `taut pkg lock` first", lock_path.display()))?;
+    let canon = fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
+    let mut actual_graph = BTreeMap::new();
+    resolve_locked_graph(&canon, &mut actual_graph)?;
+
+    let locked_graph = parse_lockfile_packages(&existing);
+    let mut issues: Vec<String> = Vec::new();
+    for (name, locked) in &locked_graph {
+        if locked.sha256 == "unsynced" || locked.sha256 == "missing" || locked.sha256.len() != 64 {
+            issues.push(format!(
+                "package `{}` has non-verified placeholder digest `{}` in `taut.lock`",
+                name, locked.sha256
+            ));
+            continue;
+        }
+        match actual_graph.get(name) {
+            None => issues.push(format!(
+                "locked package `{}` is no longer present in dependency graph",
+                name
+            )),
+            Some(actual) => {
+                if actual.sha256 != locked.sha256 {
+                    issues.push(format!(
+                        "SHA-256 mismatch for package `{}` (locked={} vs actual={})",
+                        name, locked.sha256, actual.sha256
+                    ));
+                } else if actual.version != locked.version {
+                    issues.push(format!(
+                        "version mismatch for package `{}` (locked={} vs actual={})",
+                        name, locked.version, actual.version
+                    ));
+                }
+            }
+        }
+    }
+    for name in actual_graph.keys() {
+        if !locked_graph.contains_key(name) {
+            issues.push(format!(
+                "unlocked package `{}` present on disk but missing from `taut.lock`",
+                name
+            ));
+        }
+    }
+    if !issues.is_empty() {
+        return Err(format!(
+            "FAIL-CLOSED: `taut.lock` SHA-256 integrity check failed in `{}`:\n  - {}\n(re-run `taut pkg lock` after auditing changes)",
+            pkg_dir.display(),
+            issues.join("\n  - ")
+        ));
+    }
+
     let (fresh, count) = generate_lockfile(pkg_dir)?;
     if existing.trim() != fresh.trim() {
         return Err(format!(

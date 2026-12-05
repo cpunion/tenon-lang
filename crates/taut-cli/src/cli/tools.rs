@@ -1,8 +1,6 @@
-use super::common::load_and_parse;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use taut_syntax::Item;
 
 pub(crate) fn cmd_new(args: &[String]) -> ExitCode {
     let mut name_opt: Option<&str> = None;
@@ -140,129 +138,6 @@ pub(crate) fn cmd_new(args: &[String]) -> ExitCode {
     println!("Created Taut `{}` project -> `{}`", template, dir.display());
     ExitCode::SUCCESS
 }
-
-pub(crate) fn cmd_doc(args: &[String]) -> ExitCode {
-    let mut target_opt: Option<&str> = None;
-    let mut out_dir = PathBuf::from("target/taut-doc");
-    let mut format = "both";
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" if i + 1 < args.len() => {
-                out_dir = PathBuf::from(&args[i + 1]);
-                i += 2;
-            }
-            "--format" if i + 1 < args.len() => {
-                format = args[i + 1].as_str();
-                i += 2;
-            }
-            s if !s.starts_with('-') && target_opt.is_none() => {
-                target_opt = Some(s);
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    let Some(target) = target_opt else {
-        eprintln!("usage: taut doc <file.taut|pkg_dir> [-o <out_dir>] [--format md|html|both]");
-        return ExitCode::from(2);
-    };
-    let prog = match load_and_parse(target) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {}", e);
-            return ExitCode::from(1);
-        }
-    };
-    if let Err(e) = fs::create_dir_all(&out_dir) {
-        eprintln!("failed to create `{}`: {}", out_dir.display(), e);
-        return ExitCode::from(1);
-    }
-
-    let target_canon = fs::canonicalize(target)
-        .unwrap_or_else(|_| PathBuf::from(target))
-        .to_string_lossy()
-        .to_string();
-    let target_fid: Option<u32> = prog
-        .source_files
-        .iter()
-        .position(|sf| sf == &target_canon)
-        .map(|idx| idx as u32);
-
-    let mut md = format!("# Taut API Reference — `{}`\n\n", target);
-    let mut html_items = String::new();
-    let mut count = 0usize;
-    for item in &prog.items {
-        let fid = match item {
-            Item::TypeAlias(d) => d.span.file_id,
-            Item::Record(d) => d.span.file_id,
-            Item::Enum(d) => d.span.file_id,
-            Item::Interface(d) => d.span.file_id,
-            Item::Fn(d) => d.span.file_id,
-            _ => 0,
-        };
-        if let Some(tfid) = target_fid {
-            if fid != tfid {
-                continue;
-            }
-        }
-        match item {
-            Item::TypeAlias(ta) if ta.is_pub => {
-                count += 1;
-                let sig = format!("pub type {} = {}", ta.name, ta.base.display_name());
-                md.push_str(&format!("### `{}`\n\n", sig));
-                html_items.push_str(&format!("<section class='item'><h3><code>{}</code></h3><span class='badge'>type</span></section>\n", sig));
-            }
-            Item::Record(r) if r.is_pub => {
-                count += 1;
-                md.push_str(&format!("### `pub record {}`\n", r.name));
-                let mut fields_html = String::new();
-                for fl in &r.fields {
-                    md.push_str(&format!("- `{}`: `{}`\n", fl.name, fl.ty.display_name()));
-                    fields_html.push_str(&format!("<li><code>{}</code>: <code>{}</code></li>", fl.name, fl.ty.display_name()));
-                }
-                md.push('\n');
-                html_items.push_str(&format!("<section class='item'><h3><code>pub record {}</code></h3><span class='badge'>record</span><ul>{}</ul></section>\n", r.name, fields_html));
-            }
-            Item::Enum(e) if e.is_pub => {
-                count += 1;
-                let vars: Vec<String> = e.variants.iter().map(|v| v.name.clone()).collect();
-                md.push_str(&format!("### `pub enum {}`\nVariants: `{}`\n\n", e.name, vars.join(" | ")));
-                html_items.push_str(&format!("<section class='item'><h3><code>pub enum {}</code></h3><span class='badge'>enum</span><p>Variants: <code>{}</code></p></section>\n", e.name, vars.join(" | ")));
-            }
-            Item::Interface(iface) if iface.is_pub => {
-                count += 1;
-                md.push_str(&format!("### `pub interface {}`\n\n", iface.name));
-                html_items.push_str(&format!("<section class='item'><h3><code>pub interface {}</code></h3><span class='badge'>interface</span></section>\n", iface.name));
-            }
-            Item::Fn(f) if f.is_pub && !f.is_test => {
-                count += 1;
-                let ps: Vec<String> = f.params.iter().map(|p| format!("{} {}", p.name, p.ty.display_name())).collect();
-                let rt = f.ret_ty.as_ref().map(|t| format!(" {}", t.display_name())).unwrap_or_default();
-                let effs = f.declared_effects();
-                let eff_str = if effs.is_empty() { String::new() } else { format!(" / {}", effs.join(", ")) };
-                let prefix = if f.is_pure { "pub pure fn" } else if f.is_async { "pub async fn" } else { "pub fn" };
-                let sig = format!("{} {}({}){}{}", prefix, f.name, ps.join(", "), rt, eff_str);
-                md.push_str(&format!("### `{}`\n\n", sig));
-                html_items.push_str(&format!("<section class='item'><h3><code>{}</code></h3><span class='badge'>fn</span></section>\n", sig));
-            }
-            _ => {}
-        }
-    }
-    if format == "md" || format == "both" {
-        let _ = fs::write(out_dir.join("API.md"), &md);
-    }
-    if format == "html" || format == "both" {
-        let html = format!(
-            "<!doctype html><html><head><meta charset='utf-8'><title>Taut Docs: {}</title><style>body{{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;background:#0f172a;color:#e2e8f0}}h1{{color:#38bdf8}}.item{{background:#1e293b;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0;border:1px solid #334155}}.badge{{display:inline-block;background:#0284c7;color:#fff;font-size:.75rem;padding:2px 8px;border-radius:999px;margin-bottom:.4rem}}code{{color:#f8fafc}}</style></head><body><h1>Taut API Reference: {}</h1>{}</body></html>",
-            target, target, html_items
-        );
-        let _ = fs::write(out_dir.join("index.html"), html);
-    }
-    println!("Generated Taut API docs ({} public item(s)) -> `{}`", count, out_dir.display());
-    ExitCode::SUCCESS
-}
-
 
 pub(crate) fn format_taut_source(src: &str) -> String {
     taut_syntax::format_taut_source(src)

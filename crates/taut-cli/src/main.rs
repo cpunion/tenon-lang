@@ -33,7 +33,7 @@ fn main() -> ExitCode {
         "pkg" => cli::pkg::cmd_pkg(&args[2..]),
         "cache" => cli::pkg::cmd_cache(&args[2..]),
         "new" => cli::tools::cmd_new(&args[2..]),
-        "doc" => cli::tools::cmd_doc(&args[2..]),
+        "doc" => cli::doc::cmd_doc(&args[2..]),
         "doctest" => doctest::cmd_doctest(&args[2..]),
         "bench" => cli::run_test::cmd_bench(&args[2..]),
         "llm" => delegate_companion_bin("taut-llm", None, &args[2..]),
