@@ -2570,6 +2570,10 @@ impl CheckerCtx {
                                                             FieldListLenOp::PopSame
                                                         } else if cn == "list_filled" && args.len() == 2 {
                                                             FieldListLenOp::Filled(args[0].value.clone())
+                                                        } else if let Some(ref crs) = assign_call_ret_sym {
+                                                            let src_lk = format!("__len__{}", crs);
+                                                            let src_abs = env.get_int(&src_lk);
+                                                            FieldListLenOp::CopyFrom(src_lk, src_abs)
                                                         } else {
                                                             FieldListLenOp::None
                                                         }

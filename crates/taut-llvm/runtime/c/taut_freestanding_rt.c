@@ -16,12 +16,12 @@ typedef struct {
     int64_t fields[];
 } TautObj;
 
-static uint8_t g_tn_static_heap[TAUT_EMBEDDED_HEAP_BYTES] __attribute__((aligned(8)));
+static uint8_t g_tn_static_heap[TAUT_EMBEDDED_HEAP_BYTES] __attribute__((aligned(16)));
 static size_t g_tn_heap_off = 0;
 static int64_t g_tn_live = 0;
 
 static void* tn_fs_alloc(size_t bytes) {
-    size_t aligned = (bytes + 7u) & ~(size_t)7u;
+    size_t aligned = (bytes + 15u) & ~(size_t)15u;
     if (g_tn_heap_off + aligned > sizeof(g_tn_static_heap)) {
         for (;;) {} /* OOM trap on bare-metal MCU */
     }
@@ -133,13 +133,15 @@ int64_t taut_rc_ensure_unique(int64_t ptr) {
     }
     if (obj->tag == 17 || obj->tag == 18 || obj->tag == 19 || obj->tag == 20) {
         int64_t eb = (obj->tag == 20) ? 2 : ((obj->tag == 19) ? 4 : ((obj->tag == 17) ? 16 : 32));
+        int64_t pad = (obj->tag == 17 || obj->tag == 18) ? 3 : 0;
         int64_t total_bytes = obj->len * eb;
         int64_t words = (total_bytes + 7) / 8;
         if (words < 2) words = 2;
-        int64_t fp = taut_rc_alloc(obj->tag, words);
+        int64_t fp = taut_rc_alloc(obj->tag, words + pad);
         TautObj* fresh = (TautObj*)(uintptr_t)fp;
         fresh->len = obj->len;
-        if (total_bytes > 0) tn_fs_copy(fresh->fields, obj->fields, (size_t)total_bytes);
+        fresh->cap = words;
+        if (total_bytes > 0) tn_fs_copy(fresh->fields + pad, obj->fields + pad, (size_t)total_bytes);
         taut_rc_dec(ptr);
         return fp;
     }
@@ -249,12 +251,14 @@ int64_t taut_flat_list_filled(int64_t len, int64_t eb, const void* init_ptr) {
     int64_t n = len < 0 ? 0 : len;
     int64_t stride = eb <= 0 ? 8 : eb;
     int64_t tag = (stride == 2) ? 20 : ((stride == 4) ? 19 : ((stride == 16) ? 17 : 18));
+    int64_t pad = (tag == 17 || tag == 18) ? 3 : 0;
     int64_t words = (n * stride + 7) / 8;
     if (words < 4) words = 4;
-    int64_t p = taut_rc_alloc(tag, words);
+    int64_t p = taut_rc_alloc(tag, words + pad);
     TautObj* obj = (TautObj*)(uintptr_t)p;
     obj->len = n;
-    uint8_t* dst = (uint8_t*)obj->fields;
+    obj->cap = words;
+    uint8_t* dst = (uint8_t*)(obj->fields + pad);
     if (init_ptr) {
         for (int64_t i = 0; i < n; i++) tn_fs_copy(dst + (size_t)(i * stride), init_ptr, (size_t)stride);
     }
@@ -263,6 +267,7 @@ int64_t taut_flat_list_filled(int64_t len, int64_t eb, const void* init_ptr) {
 int64_t taut_flat_list_push(int64_t ptr, int64_t eb, const void* val_ptr) {
     int64_t stride = eb <= 0 ? 8 : eb;
     int64_t tag = (stride == 2) ? 20 : ((stride == 4) ? 19 : ((stride == 16) ? 17 : 18));
+    int64_t pad = (tag == 17 || tag == 18) ? 3 : 0;
     if (ptr == 0) return taut_flat_list_filled(1, stride, val_ptr);
     TautObj* obj = (TautObj*)(uintptr_t)ptr;
     if (obj->tag != tag && obj->len == 0) {
@@ -273,7 +278,7 @@ int64_t taut_flat_list_push(int64_t ptr, int64_t eb, const void* val_ptr) {
     int64_t cap_elems = (obj->cap * 8) / stride;
     int shared = obj->rc > 1;
     if (!shared && old_len < cap_elems) {
-        if (val_ptr) tn_fs_copy((uint8_t*)obj->fields + (size_t)(old_len * stride), val_ptr, (size_t)stride);
+        if (val_ptr) tn_fs_copy((uint8_t*)(obj->fields + pad) + (size_t)(old_len * stride), val_ptr, (size_t)stride);
         obj->len = old_len + 1;
         return ptr;
     }
@@ -281,11 +286,12 @@ int64_t taut_flat_list_push(int64_t ptr, int64_t eb, const void* val_ptr) {
     if (new_elems < old_len + 1) new_elems = old_len + 1;
     if (new_elems < 4) new_elems = 4;
     int64_t new_words = (new_elems * stride + 7) / 8;
-    int64_t fp = taut_rc_alloc(tag, new_words);
+    int64_t fp = taut_rc_alloc(tag, new_words + pad);
     TautObj* fresh = (TautObj*)(uintptr_t)fp;
     fresh->len = old_len + 1;
-    if (old_len > 0) tn_fs_copy(fresh->fields, obj->fields, (size_t)(old_len * stride));
-    if (val_ptr) tn_fs_copy((uint8_t*)fresh->fields + (size_t)(old_len * stride), val_ptr, (size_t)stride);
+    fresh->cap = new_words;
+    if (old_len > 0) tn_fs_copy(fresh->fields + pad, obj->fields + pad, (size_t)(old_len * stride));
+    if (val_ptr) tn_fs_copy((uint8_t*)(fresh->fields + pad) + (size_t)(old_len * stride), val_ptr, (size_t)stride);
     taut_rc_dec(ptr);
     return fp;
 }

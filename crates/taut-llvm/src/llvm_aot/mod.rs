@@ -531,6 +531,7 @@ struct LlvmSavedLexical {
     var_types: BTreeMap<String, TypeExpr>,
     owned_rc_vars: BTreeSet<String>,
     borrowed_rc_vars: BTreeSet<String>,
+    stack_record_allocas: BTreeMap<String, (String, usize)>,
 }
 
 struct LlvmFnGen<'a> {
@@ -577,7 +578,9 @@ struct LlvmFnGen<'a> {
     always_unique_vars: BTreeSet<String>,
     fresh_heap_unique_vars: BTreeSet<String>,
     always_unique_fields: BTreeSet<(String, String)>,
+    pending_inout_unique_hoists: BTreeMap<usize, Vec<String>>,
     stack_promoted_locals: BTreeSet<String>,
+    stack_record_allocas: BTreeMap<String, (String, usize)>,
     interproc_uniqueness: &'a InterprocUniqueness,
     cur_stack_promotable: BTreeSet<String>,
     cur_last_use_move_spans: BTreeSet<usize>,
@@ -600,6 +603,7 @@ struct LlvmFnGen<'a> {
     string_prefix: String,
     enable_trace: bool,
     trace_active: bool,
+    target_cpu_attr: bool,
     terminated: bool,
 }
 
