@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod cache;
 pub mod comptime;
 pub mod derive;
 pub mod fmt;

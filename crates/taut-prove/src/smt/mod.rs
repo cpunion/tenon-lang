@@ -353,11 +353,10 @@ pub(super) fn disk_cache_path() -> Option<PathBuf> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if std::env::var_os("TAUT_NO_DISK_CACHE").is_some() {
+        if taut_syntax::cache::disk_cache_disabled() {
             return None;
         }
-        let cwd = std::env::current_dir().ok()?;
-        Some(cwd.join(".taut-cache").join(VC_CACHE_FILENAME))
+        Some(taut_syntax::cache::smt_cache_dir().join(VC_CACHE_FILENAME))
     }
 }
 

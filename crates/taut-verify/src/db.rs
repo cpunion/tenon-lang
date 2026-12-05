@@ -525,12 +525,42 @@ fn fn_mem_cache() -> &'static Mutex<HashMap<String, ItemCheckDelta>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn fn_cache_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("TAUT_CACHE_DIR") {
-        if !dir.trim().is_empty() {
-            return std::path::PathBuf::from(dir);
-        }
-    }
-    std::path::PathBuf::from(".taut-cache")
+    taut_syntax::cache::verify_cache_dir()
+}
+
+fn program_bucket_prefix(prog: &Program) -> String {
+    let primary = prog
+        .source_files
+        .first()
+        .map(|s| s.as_str())
+        .unwrap_or("anon");
+    let stem = std::path::Path::new(primary)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("prog");
+    taut_syntax::cache::bucket_slug(stem, primary)
+}
+
+fn item_bucket_prefix(item: &Item, prog: &Program) -> String {
+    let (fid, item_name) = match item {
+        Item::Fn(f) => (f.span.file_id, f.name.clone()),
+        Item::Impl(imp) => (
+            imp.span.file_id,
+            format!("impl_{}", imp.target_ty.display_name()),
+        ),
+        _ => (0, "item".to_string()),
+    };
+    let src = prog
+        .source_files
+        .get(fid as usize)
+        .map(|s| s.as_str())
+        .unwrap_or("anon");
+    let file_stem = std::path::Path::new(src)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mod");
+    let identity = format!("{}::{}", src, item_name);
+    taut_syntax::cache::bucket_slug(&format!("{}_{}", file_stem, item_name), &identity)
 }
 
 /// Feeds a `Debug`-formatted AST string into `w` while stripping byte/line/col coordinates from
@@ -1172,7 +1202,8 @@ pub(crate) fn compute_fn_item_key(env: &FnEnvIndex, item: &Item, prog: &Program)
         let _ = writeln!(w, "dep_pure:{}:{}", cid, bh);
     }
     let _ = writeln!(w, "{:?}", item);
-    w.finish_hex()
+    let hex = w.finish_hex();
+    format!("{}__{}", item_bucket_prefix(item, prog), &hex[..32])
 }
 
 pub(crate) fn load_fn_delta_cached(key: &str) -> Option<ItemCheckDelta> {
@@ -1193,6 +1224,7 @@ pub(crate) fn load_fn_delta_cached(key: &str) -> Option<ItemCheckDelta> {
             .join(format!("{}.json", key));
         if let Ok(txt) = std::fs::read_to_string(&entry_path) {
             if let Ok(delta) = serde_json::from_str::<ItemCheckDelta>(&txt) {
+                taut_syntax::cache::touch_if_stale(&entry_path);
                 if let Ok(mut guard) = fn_mem_cache().lock() {
                     if guard.len() >= MAX_FN_MEM_CACHE_ENTRIES {
                         guard.clear();
@@ -1321,22 +1353,24 @@ pub fn check_program_cached_on_disk(
     cache_dir: &std::path::Path,
 ) -> (CheckReport, bool) {
     let hash = program_full_hash(prog);
+    let entry_key = format!("{}__{}", program_bucket_prefix(prog), &hash[..32]);
     let dir_name = format!("verify_{}", VERIFY_CACHE_VERSION);
-    let entry_path = cache_dir.join(&dir_name).join(format!("{}.json", hash));
+    let entry_path = cache_dir.join(&dir_name).join(format!("{}.json", entry_key));
     if let Ok(txt) = std::fs::read_to_string(&entry_path) {
         if let Ok(cached) = serde_json::from_str::<CheckReport>(&txt) {
+            taut_syntax::cache::touch_if_stale(&entry_path);
             return (cached, true);
         }
     }
 
     let report = check_program(prog);
     if report.ok {
-        write_sharded_json(cache_dir, "verify_v", &dir_name, &hash, &report);
+        write_sharded_json(cache_dir, "verify_v", &dir_name, &entry_key, &report);
     }
     (report, false)
 }
 
-/// O(1) sharded persistent disk model-checking cache (`.taut-cache/mc_<ver>/<hash>.json`)
+/// O(1) sharded persistent disk model-checking cache (`<cache_dir>/mc_<ver>/<bucket>__<hash>.json`)
 /// keyed by full structural SHA-256 hash (`program_full_hash`).
 /// Shared-MIR BFS + Tarjan-SCC WF/SF liveness checks are 100% deterministic for identical
 /// program AST + metadata, allowing unchanged protocols to hit disk cache in milliseconds.
@@ -1346,16 +1380,18 @@ pub fn check_program_protocols_cached_on_disk(
     cache_dir: &std::path::Path,
 ) -> (ModelCheckSuiteReport, bool) {
     let hash = program_full_hash(prog);
+    let entry_key = format!("{}__{}", program_bucket_prefix(prog), &hash[..32]);
     let dir_name = format!("mc_{}", MODELCHECK_CACHE_VERSION);
-    let entry_path = cache_dir.join(&dir_name).join(format!("{}.json", hash));
+    let entry_path = cache_dir.join(&dir_name).join(format!("{}.json", entry_key));
     if let Ok(txt) = std::fs::read_to_string(&entry_path) {
         if let Ok(cached) = serde_json::from_str::<ModelCheckSuiteReport>(&txt) {
+            taut_syntax::cache::touch_if_stale(&entry_path);
             return (cached, true);
         }
     }
 
     let report = check_program_protocols(prog);
-    write_sharded_json(cache_dir, "mc_v", &dir_name, &hash, &report);
+    write_sharded_json(cache_dir, "mc_v", &dir_name, &entry_key, &report);
     (report, false)
 }
 

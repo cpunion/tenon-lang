@@ -1,4 +1,3 @@
-use std::env;
 use std::fs;
 use std::path::Path;
 use taut_syntax::load_program_with_imports;
@@ -8,13 +7,13 @@ use taut_verify::{
 };
 
 pub(crate) fn disk_cache_enabled() -> bool {
-    env::var("TAUT_NO_CACHE").as_deref() != Ok("1")
-        && env::var("TAUT_NO_DISK_CACHE").as_deref() != Ok("1")
+    !taut_syntax::cache::disk_cache_disabled()
 }
 
 pub(crate) fn verify_program_cached(prog: &taut_syntax::Program) -> (taut_verify::CheckReport, bool) {
     if disk_cache_enabled() {
-        check_program_cached_on_disk(prog, Path::new(".taut-cache"))
+        let dir = taut_syntax::cache::verify_cache_dir();
+        check_program_cached_on_disk(prog, &dir)
     } else {
         (check_program(prog), false)
     }
@@ -25,7 +24,8 @@ pub(crate) fn modelcheck_program_cached(
     no_cache: bool,
 ) -> (taut_verify::ModelCheckSuiteReport, bool) {
     if !no_cache && disk_cache_enabled() {
-        check_program_protocols_cached_on_disk(prog, Path::new(".taut-cache"))
+        let dir = taut_syntax::cache::verify_cache_dir();
+        check_program_protocols_cached_on_disk(prog, &dir)
     } else {
         (check_program_protocols(prog), false)
     }

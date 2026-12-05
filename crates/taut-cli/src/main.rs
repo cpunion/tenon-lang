@@ -119,6 +119,8 @@ USAGE:
                                                   Run L2-b protocol safety/liveness model checker, TLA+/Quint export & trace replay
   taut pkg <init|lock|verify|tree|add|sync|publish|search> [dir]
                                                   Manage `taut.toml`, `taut.lock` SHA-256 ledger, git deps & local registry
+  taut cache <dir|status|gc|clean> [--max-mb N] [--keep-versions K] [--max-age-days D]
+                                                  Inspect or prune the shared global build/verify/SMT cache (auto async GC)
   taut new <name> [--template cli|lib|web|gpui|openui-web|tui|gpu]
                                                   Scaffold a new verified Taut project with tests & manifest
   taut doc <file_or_dir> [-o <dir>] [--format md|html|both]

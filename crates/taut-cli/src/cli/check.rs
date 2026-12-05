@@ -96,7 +96,8 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
         mir_summary = Some(msum);
         (rep, false)
     } else if use_disk_cache {
-        taut_verify::check_program_cached_on_disk(&prog, Path::new(".taut-cache"))
+        let vdir = taut_syntax::cache::verify_cache_dir();
+        taut_verify::check_program_cached_on_disk(&prog, &vdir)
     } else {
         (check_program(&prog), false)
     };
@@ -304,6 +305,9 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
     }
 
     if report.ok {
+        if use_disk_cache {
+            taut_syntax::cache::maybe_spawn_async_gc(&taut_syntax::cache::cache_root());
+        }
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)

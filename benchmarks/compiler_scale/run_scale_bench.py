@@ -268,6 +268,8 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="taut-scale-10k-") as td:
         proj = Path(td) / "scale_bench"
+        base_env["TAUT_CACHE_DIR"] = str(Path(td) / "taut_cache")
+        base_env["TAUT_CACHE_NO_AUTO_GC"] = "1"
         stats = generate_project(proj, args.modules, args.funcs_per_mod)
         main_file = str(proj / "main.taut")
 

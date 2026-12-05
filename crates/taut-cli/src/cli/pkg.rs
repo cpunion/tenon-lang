@@ -69,71 +69,187 @@ pub(crate) fn cmd_cache(args: &[String]) -> ExitCode {
         .windows(2)
         .find(|w| w[0] == "--dir")
         .map(|w| PathBuf::from(&w[1]));
-    let build_dirs: Vec<PathBuf> = if let Some(d) = custom_dir {
-        vec![d]
-    } else {
-        vec![
-            PathBuf::from(".taut-cache").join("build"),
-            PathBuf::from(".taut-cache"),
-            taut_llvm::llvm_aot::default_build_cache_dir(),
-        ]
-    };
+    let root = custom_dir
+        .clone()
+        .unwrap_or_else(taut_syntax::cache::cache_root);
+    let background = args.iter().any(|a| a == "--background");
+
     match sub {
+        "dir" | "path" => {
+            println!("{}", root.display());
+            ExitCode::SUCCESS
+        }
         "status" | "info" => {
+            println!("Shared Taut Cache Root: {}", root.display());
             let mut total_files = 0usize;
             let mut total_bytes = 0u64;
-            for d in &build_dirs {
-                let (f, b) = taut_llvm::llvm_aot::cache_dir_stats(d);
+            if custom_dir.is_some() {
+                let (f, b) = taut_syntax::cache::cache_tree_stats(&root);
                 total_files += f;
                 total_bytes += b;
                 println!(
                     "  {:<48} {:>6} files  {:>10.1} KiB",
-                    d.display(),
+                    root.display(),
                     f,
                     b as f64 / 1024.0
                 );
+            } else {
+                let buckets = [
+                    ("build", taut_syntax::cache::build_cache_dir()),
+                    ("verify", taut_syntax::cache::verify_cache_dir()),
+                    ("smt", taut_syntax::cache::smt_cache_dir()),
+                    ("gpu", taut_syntax::cache::gpu_cache_dir()),
+                ];
+                for (label, dir) in &buckets {
+                    let (f, b) = taut_syntax::cache::cache_tree_stats(dir);
+                    total_files += f;
+                    total_bytes += b;
+                    println!(
+                        "  [{:<6}] {:<42} {:>6} files  {:>10.1} KiB",
+                        label,
+                        dir.display(),
+                        f,
+                        b as f64 / 1024.0
+                    );
+                }
+                let legacy = PathBuf::from(".taut-cache");
+                if legacy.is_dir() {
+                    let (lf, lb) = taut_syntax::cache::cache_tree_stats(&legacy);
+                    if lf > 0 {
+                        println!(
+                            "  [legacy] {:<42} {:>6} files  {:>10.1} KiB  (run `taut cache clean` to remove)",
+                            legacy.display(),
+                            lf,
+                            lb as f64 / 1024.0
+                        );
+                    }
+                }
             }
+            let bg_pol = taut_syntax::cache::GcPolicy::from_env_background();
             println!(
-                "Total intermediate cache: {} files, {:.2} MiB",
+                "Total shared cache: {} files, {:.2} MiB  (auto-GC policy: budget={} MiB -> {}%, keep {} versions/pkg, max-age={}d)",
                 total_files,
-                total_bytes as f64 / (1024.0 * 1024.0)
+                total_bytes as f64 / (1024.0 * 1024.0),
+                bg_pol.max_bytes / (1024 * 1024),
+                bg_pol.low_watermark_pct,
+                bg_pol
+                    .keep_versions_per_bucket
+                    .unwrap_or(taut_syntax::cache::DEFAULT_KEEP_VERSIONS_PER_BUCKET),
+                bg_pol
+                    .max_age
+                    .map(|d| d.as_secs() / 86_400)
+                    .unwrap_or(0)
             );
             ExitCode::SUCCESS
         }
         "gc" | "clean" => {
             let clean_all = args.iter().any(|a| a == "--all") || sub == "clean";
-            let max_mb: u64 = if clean_all {
-                0
+            let mut policy = if background {
+                taut_syntax::cache::GcPolicy::from_env_background()
+            } else if clean_all {
+                taut_syntax::cache::GcPolicy::manual_budget(0, Some(0))
             } else {
-                args.windows(2)
-                    .find(|w| w[0] == "--max-mb")
-                    .and_then(|w| w[1].parse().ok())
-                    .unwrap_or(256)
+                let mut pol = taut_syntax::cache::GcPolicy::from_env_background();
+                pol.orphan_tmp_min_age = std::time::Duration::ZERO;
+                pol
             };
-            let max_bytes = max_mb.saturating_mul(1024 * 1024);
+            if let Some(mb) = args
+                .windows(2)
+                .find(|w| w[0] == "--max-mb")
+                .and_then(|w| w[1].parse::<u64>().ok())
+            {
+                policy.max_bytes = mb.saturating_mul(1024 * 1024);
+                if !background {
+                    policy.low_watermark_pct = 100;
+                }
+            }
+            if let Some(k) = args
+                .windows(2)
+                .find(|w| w[0] == "--keep-versions")
+                .and_then(|w| w[1].parse::<usize>().ok())
+            {
+                policy.keep_versions_per_bucket = if k == 0 { None } else { Some(k) };
+            }
+            if let Some(days) = args
+                .windows(2)
+                .find(|w| w[0] == "--max-age-days")
+                .and_then(|w| w[1].parse::<u64>().ok())
+            {
+                policy.max_age = if days == 0 {
+                    None
+                } else {
+                    Some(std::time::Duration::from_secs(days.saturating_mul(86_400)))
+                };
+            }
+
+            if background {
+                let _ = taut_syntax::cache::run_locked_gc(&root, &policy);
+                return ExitCode::SUCCESS;
+            }
+
             let mut total_removed = 0usize;
             let mut total_freed = 0u64;
-            for d in &build_dirs {
-                match taut_llvm::llvm_aot::prune_build_cache(d, max_bytes) {
-                    Ok((rem, freed)) => {
-                        total_removed += rem;
-                        total_freed += freed;
-                    }
-                    Err(e) => {
-                        eprintln!("warning: failed to prune `{}`: {}", d.display(), e);
+            let mut superseded = 0usize;
+            let mut expired = 0usize;
+            let mut lru = 0usize;
+            let mut remaining_bytes = 0u64;
+
+            match taut_syntax::cache::run_locked_gc(&root, &policy) {
+                Ok(Some(st)) => {
+                    total_removed += st.removed_files;
+                    total_freed += st.freed_bytes;
+                    superseded += st.superseded_removed;
+                    expired += st.expired_removed;
+                    lru += st.lru_removed;
+                    remaining_bytes += st.remaining_bytes;
+                }
+                Ok(None) => {
+                    println!("Cache GC skipped: another GC worker already holds `{}`", root.join(".gc.lock").display());
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("warning: failed to prune `{}`: {}", root.display(), e);
+                }
+            }
+
+            if custom_dir.is_none() {
+                let legacy = PathBuf::from(".taut-cache");
+                if legacy.is_dir() {
+                    if clean_all {
+                        let (lf, lb) = taut_syntax::cache::cache_tree_stats(&legacy);
+                        if fs::remove_dir_all(&legacy).is_ok() {
+                            total_removed += lf;
+                            total_freed += lb;
+                        }
+                    } else if let Ok(st) = taut_syntax::cache::prune_cache_tree(&legacy, &policy) {
+                        total_removed += st.removed_files;
+                        total_freed += st.freed_bytes;
+                        superseded += st.superseded_removed;
+                        expired += st.expired_removed;
+                        lru += st.lru_removed;
+                        remaining_bytes += st.remaining_bytes;
                     }
                 }
             }
+
             println!(
-                "Cache GC complete (budget={} MiB): removed {} file(s), freed {:.1} KiB",
-                max_mb,
+                "Cache GC complete (budget={} MiB, keep={}/pkg): removed {} file(s) [superseded={}, expired={}, lru={}], freed {:.1} KiB, remaining {:.2} MiB",
+                policy.max_bytes / (1024 * 1024),
+                policy.keep_versions_per_bucket.unwrap_or(0),
                 total_removed,
-                total_freed as f64 / 1024.0
+                superseded,
+                expired,
+                lru,
+                total_freed as f64 / 1024.0,
+                remaining_bytes as f64 / (1024.0 * 1024.0)
             );
             ExitCode::SUCCESS
         }
         other => {
-            eprintln!("unknown `taut cache` subcommand `{}` (expected status|gc|clean)", other);
+            eprintln!(
+                "unknown `taut cache` subcommand `{}` (expected dir|status|gc|clean)",
+                other
+            );
             ExitCode::from(2)
         }
     }

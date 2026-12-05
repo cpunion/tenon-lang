@@ -1085,11 +1085,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
     }
 
     if opts.build_cache_dir.is_none() {
-        let project_root = Path::new(&file)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        opts.build_cache_dir = Some(project_root.join(".taut-cache").join("build"));
+        opts.build_cache_dir = Some(taut_syntax::cache::build_cache_dir());
     }
 
     match taut_llvm::llvm_aot::compile_with_options(&prog, Path::new(&out_bin), &opts) {
@@ -1126,10 +1122,11 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                     .build_cache_dir
                     .clone()
                     .unwrap_or_else(taut_llvm::llvm_aot::default_build_cache_dir);
+                let vdir = taut_syntax::cache::verify_cache_dir();
                 let (c_files, c_bytes) = taut_llvm::llvm_aot::cache_dir_stats(&bdir);
-                let (v_files, v_bytes) = taut_llvm::llvm_aot::cache_dir_stats(Path::new(".taut-cache"));
+                let (v_files, v_bytes) = taut_llvm::llvm_aot::cache_dir_stats(&vdir);
                 println!(
-                    "Artifact Size Report:\n  output binary : {:>10} bytes ({:.1} KiB)  [opt={}, strip={}]\n  LLVM IR total : {:>10} bytes ({:.1} KiB)\n  obj cache     : {:>10} bytes ({:.1} KiB, {} files) in `{}`\n  verify cache  : {:>10} bytes ({:.1} KiB, {} files) in `.taut-cache`",
+                    "Artifact Size Report:\n  output binary : {:>10} bytes ({:.1} KiB)  [opt={}, strip={}]\n  LLVM IR total : {:>10} bytes ({:.1} KiB)\n  obj cache     : {:>10} bytes ({:.1} KiB, {} files) in `{}`\n  verify cache  : {:>10} bytes ({:.1} KiB, {} files) in `{}`",
                     art.binary_bytes,
                     art.binary_bytes as f64 / 1024.0,
                     art.opt_level,
@@ -1142,9 +1139,12 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
                     bdir.display(),
                     v_bytes,
                     v_bytes as f64 / 1024.0,
-                    v_files
+                    v_files,
+                    vdir.display()
                 );
             }
+            // Detached zero-latency post-build async GC (throttled by cooldown stamp).
+            taut_syntax::cache::maybe_spawn_async_gc(&taut_syntax::cache::cache_root());
             ExitCode::SUCCESS
         }
         Err(e) => {
