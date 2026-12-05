@@ -463,16 +463,44 @@ pub(crate) fn cmd_pkg(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "verify" => {
-            let dir = PathBuf::from(args.get(1).map(|s| s.as_str()).unwrap_or("."));
-            match taut_syntax::verify_lockfile(&dir) {
-                Ok(count) => {
-                    println!("PASS: verified {} locked package(s) in `{}`", count, dir.display());
-                    ExitCode::SUCCESS
+            let workspace_mode = args.iter().any(|a| a == "--workspace");
+            let dir = PathBuf::from(
+                args.get(1)
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("."),
+            );
+            let targets: Vec<PathBuf> = if workspace_mode {
+                match taut_syntax::resolve_workspace_member_dirs(&dir) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("{}", e);
-                    ExitCode::from(1)
+            } else {
+                vec![dir]
+            };
+            let mut failed = false;
+            for tdir in targets {
+                match taut_syntax::verify_lockfile(&tdir) {
+                    Ok(count) => {
+                        println!(
+                            "PASS: verified {} locked package(s) SHA-256 integrity in `{}`",
+                            count,
+                            tdir.display()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        failed = true;
+                    }
                 }
+            }
+            if failed {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
             }
         }
         "tree" => {

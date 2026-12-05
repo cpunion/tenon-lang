@@ -2,6 +2,35 @@
 
 All notable changes to **Taut** are documented in this file.
 
+## [Unreleased] — `v0.3.1` Prep
+
+Compiler architecture hardening, unified Typed SSA Lowered-IR, MIR Verifier Milestone 4–5, Stage-3 self-hosting expansion, TSan-verified concurrency runtime, GPU buffer-reuse & auto-tiling, and contract-aware API docs.
+
+### Highlights
+- **Compiler Architecture & Modularity (PR #71, #72)**:
+  - Deduplicated lowering verification (`inline_embedded_gpu_shaders_with_mir`, `prepare_program_for_codegen_with_mir`), pruned `taut-codegen` normal dependencies, and externalized `taut_wasm32_rt.c` & `taut_freestanding_rt.c` with Clang `-Wall -Werror` tests.
+  - Split the 5 remaining 4k–6k LOC monolithic Rust modules (`taut-evolve::sym_eval`, `taut-prove::mir_verify`, `taut-prove::smt`, `taut-syntax::comptime`, `taut-syntax::project`) into cohesive submodule directories.
+- **Fault-Tolerant Parser Recovery & Full `SemanticIndex` LSP (PR #73)**:
+  - Added fault-tolerant `parse_with_recovery` for incomplete expressions (`expr.`), statements, unclosed blocks, and top-level items.
+  - Added `expr_end_types` and `ScopedBindingDef` (`FN_VERIFY_CACHE_VERSION = "v5"`) for chained-receiver Hover/Go-to-Def/`.` completion (`wrap(21).describe()`) and lexical-scope-isolated local Rename/References in `taut lsp`.
+- **Unified Typed SSA Lowered-IR & Perceus FIP Drop-Reuse (PR #74)**:
+  - Added `taut-lower::ssa_ir` (`LoweredModule`, `LayoutTable`, explicit `RcInc`/`RcDec`/`MoveSlot`/`AllocReuseObj`, shared POD stack promotion, RC elision, and FIP drop-reuse passes) plus shared C11 `taut_rc_drop_reuse` across Cranelift JIT and LLVM AOT with 3-way differential parity (`Interpreter == JIT == LLVM AOT`, `live_objects == 0`).
+- **MIR Verifier Milestone 4–5 (PR #75)**:
+  - Added `verify_program_via_mir_m5` over `taut-mir` CFG + Z3 SMT with $O(N)$ fresh phi/rc DAG encoding covering nested records + `where` invariants, payload-bearing `enum` ADTs & exhaustive `match`, `List[T]` Fail-Closed bounds safety, exact IEEE-754 `Float`/`Float32`, self-recursive `pure fn` `@verify.decreases` termination, and `inout` + `old(...)` snapshots.
+- **Stage-3 Self-Hosting Compiler Expansion (PR #76)**:
+  - Expanded 0%-Rust `examples/bootstrap/stage3/taut_selfhost.taut` with payload `enum`/`match` destructuring, generic function/record monomorphization (`@s3_same__Int` vs `@s3_same__Text`), capturing closures (`@s3___clo_N`), Fail-Closed selective imports (`import mod.{sym}`), and L0 `requires`/call-site refinement checking (`E0402`) while keeping bit-exact SHA-256 Stage-3 == Stage-4 `.ll` & `.o` fixed point.
+- **Async OS Reactor Hardening, Multi-Channel `select2` & C11 TSan Verification (PR #77)**:
+  - Audited and eliminated all C11 data races under `-fsanitize=thread` in `taut_perceus_core.c` and `taut_sync.c` with zero hot-path overhead; added standalone TSan harness (`test_rt_tsan.c` / `c_runtime_tsan_concurrency_and_reactor`).
+  - Added kernel-parked zero-spin `taut_chan_select2_timeout`, fair `std.sync.sync.select2_recv_timeout`, and hardened macOS `kqueue` mask-downgrade (`EV_DELETE | EV_RECEIPT`) & `EINTR`-safe reactor waits across JIT and AOT.
+- **GPU `@gpu.graph` Buffer Liveness/Reuse & Cross-Backend Auto-Tiling (PR #78)**:
+  - Added `GraphMemoryPlan` (256B-aligned Best-Fit interval coloring + formal zero-aliasing-conflict verifier) wired into `CompiledTensorGraph` and MSL/CUDA/StableHLO emitters.
+  - Added architecture-aware `AutoTilePlan` across Apple Metal, NVIDIA CUDA Ampere+, AMD ROCm CDNA/RDNA, and Vulkan SPIR-V with bank-conflict-free shared-memory padding, cross-backend tiled GEMM kernel emission, and `< 1e-4` numerical parity simulators for GEMM & FlashAttention.
+- **Contract-Aware `taut doc`, Strict `taut pkg verify` & Release Readiness (PR #79)**:
+  - Upgraded `taut doc` (`crates/taut-cli/src/cli/doc.rs`) to emit static HTML (with live sidebar search), Markdown (`API.md`), and `search-index.json` including `///` doc comments, `requires`/`ensures`/`where` contracts, `@domain.attr` tags, `impl` methods, and `@ffi.repr(C)` byte-offset ABI layout tables.
+  - Hardened `taut pkg verify` with per-package SHA-256 mismatch diagnostics, placeholder digest rejection, `--workspace` support, and `verify_package_bundle_integrity`; added `packaging/scripts/check-ecosystem-sync.sh`.
+
+---
+
 ## [v0.3.0] — 2026-12-05
 
 Major compiler throughput, multi-core async structured concurrency, unlimited >64-field overflow Perceus RC, LSP IDE ergonomics, and standalone ecosystem repository launch.
