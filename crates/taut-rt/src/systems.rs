@@ -16,7 +16,9 @@ use crate::perceus::{
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, c_char};
+#[cfg(unix)]
+use std::ffi::{CString, c_void};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 #[cfg(unix)]
@@ -226,7 +228,7 @@ pub extern "C" fn taut_bytes_filled(len_bytes: i64, fill_byte: i64) -> i64 {
     let words = lb.div_ceil(8).max(1);
     let obj = taut_rc_alloc(TAG_BYTES, words as i64) as *mut ObjHeader;
     unsafe {
-        (*obj).len = lb;
+        (*obj).len = lb as i64;
         if lb > 0 {
             let dst = fields_ptr(obj) as *mut u8;
             std::ptr::write_bytes(dst, (fill_byte & 0xFF) as u8, lb);
@@ -240,7 +242,7 @@ pub extern "C" fn taut_bytes_len(b: i64) -> i64 {
     if b == 0 {
         return 0;
     }
-    unsafe { (*(b as *const ObjHeader)).len as i64 }
+    unsafe { (*(b as *const ObjHeader)).len }
 }
 
 #[unsafe(no_mangle)]
@@ -251,7 +253,7 @@ pub extern "C" fn taut_bytes_get(b: i64, idx: i64) -> i64 {
     unsafe {
         let hdr = b as *mut ObjHeader;
         let i = idx as usize;
-        if i >= (*hdr).len {
+        if i >= (*hdr).len.max(0) as usize {
             return 0;
         }
         *(fields_ptr(hdr) as *const u8).add(i) as i64
@@ -267,7 +269,7 @@ pub extern "C" fn taut_bytes_set(b: i64, idx: i64, byte_val: i64) -> i64 {
     unsafe {
         let hdr = uniq as *mut ObjHeader;
         let i = idx as usize;
-        if i < (*hdr).len {
+        if i < (*hdr).len.max(0) as usize {
             *(fields_ptr(hdr) as *mut u8).add(i) = (byte_val & 0xFF) as u8;
         }
     }
@@ -283,11 +285,11 @@ pub extern "C" fn taut_bytes_push(b: i64, byte_val: i64) -> i64 {
     }
     unsafe {
         let hdr = b as *mut ObjHeader;
-        let old_len = (*hdr).len;
-        let cap_bytes = (*hdr).cap * 8;
+        let old_len = (*hdr).len.max(0) as usize;
+        let cap_bytes = ((*hdr).cap.max(0) as usize).saturating_mul(8);
         if (*hdr).rc.load(Ordering::SeqCst) == 1 && old_len < cap_bytes {
             *(fields_ptr(hdr) as *mut u8).add(old_len) = bval;
-            (*hdr).len = old_len + 1;
+            (*hdr).len = (old_len + 1) as i64;
             return b;
         }
         let new_cap_bytes = if old_len >= cap_bytes {
@@ -297,7 +299,7 @@ pub extern "C" fn taut_bytes_push(b: i64, byte_val: i64) -> i64 {
         };
         let new_words = new_cap_bytes.div_ceil(8).max(1);
         let fresh = taut_rc_alloc(TAG_BYTES, new_words as i64) as *mut ObjHeader;
-        (*fresh).len = old_len + 1;
+        (*fresh).len = (old_len + 1) as i64;
         let dst = fields_ptr(fresh) as *mut u8;
         if old_len > 0 {
             std::ptr::copy_nonoverlapping(fields_ptr(hdr) as *const u8, dst, old_len);
@@ -316,7 +318,7 @@ pub extern "C" fn taut_bytes_read_u16_le(b: i64, off: i64) -> i64 {
     unsafe {
         let hdr = b as *mut ObjHeader;
         let o = off as usize;
-        if o + 2 > (*hdr).len {
+        if o + 2 > (*hdr).len.max(0) as usize {
             return 0;
         }
         let p = (fields_ptr(hdr) as *const u8).add(o);
@@ -332,7 +334,7 @@ pub extern "C" fn taut_bytes_read_u16_be(b: i64, off: i64) -> i64 {
     unsafe {
         let hdr = b as *mut ObjHeader;
         let o = off as usize;
-        if o + 2 > (*hdr).len {
+        if o + 2 > (*hdr).len.max(0) as usize {
             return 0;
         }
         let p = (fields_ptr(hdr) as *const u8).add(o);
@@ -348,7 +350,7 @@ pub extern "C" fn taut_bytes_read_u32_le(b: i64, off: i64) -> i64 {
     unsafe {
         let hdr = b as *mut ObjHeader;
         let o = off as usize;
-        if o + 4 > (*hdr).len {
+        if o + 4 > (*hdr).len.max(0) as usize {
             return 0;
         }
         let p = (fields_ptr(hdr) as *const u8).add(o);
@@ -366,7 +368,7 @@ pub extern "C" fn taut_bytes_read_u32_be(b: i64, off: i64) -> i64 {
     unsafe {
         let hdr = b as *mut ObjHeader;
         let o = off as usize;
-        if o + 4 > (*hdr).len {
+        if o + 4 > (*hdr).len.max(0) as usize {
             return 0;
         }
         let p = (fields_ptr(hdr) as *const u8).add(o);
@@ -384,7 +386,7 @@ pub extern "C" fn taut_bytes_read_u64_le(b: i64, off: i64) -> i64 {
     unsafe {
         let hdr = b as *mut ObjHeader;
         let o = off as usize;
-        if o + 8 > (*hdr).len {
+        if o + 8 > (*hdr).len.max(0) as usize {
             return 0;
         }
         let p = (fields_ptr(hdr) as *const u8).add(o);
@@ -402,7 +404,7 @@ pub extern "C" fn taut_bytes_read_u64_be(b: i64, off: i64) -> i64 {
     unsafe {
         let hdr = b as *mut ObjHeader;
         let o = off as usize;
-        if o + 8 > (*hdr).len {
+        if o + 8 > (*hdr).len.max(0) as usize {
             return 0;
         }
         let p = (fields_ptr(hdr) as *const u8).add(o);
@@ -421,7 +423,7 @@ pub extern "C" fn taut_bytes_write_u16_le(b: i64, off: i64, val: i64) -> i64 {
     unsafe {
         let hdr = uniq as *mut ObjHeader;
         let o = off as usize;
-        if o + 2 <= (*hdr).len {
+        if o + 2 <= (*hdr).len.max(0) as usize {
             let bs = (val as u16).to_le_bytes();
             std::ptr::copy_nonoverlapping(bs.as_ptr(), (fields_ptr(hdr) as *mut u8).add(o), 2);
         }
@@ -438,7 +440,7 @@ pub extern "C" fn taut_bytes_write_u16_be(b: i64, off: i64, val: i64) -> i64 {
     unsafe {
         let hdr = uniq as *mut ObjHeader;
         let o = off as usize;
-        if o + 2 <= (*hdr).len {
+        if o + 2 <= (*hdr).len.max(0) as usize {
             let bs = (val as u16).to_be_bytes();
             std::ptr::copy_nonoverlapping(bs.as_ptr(), (fields_ptr(hdr) as *mut u8).add(o), 2);
         }
@@ -455,7 +457,7 @@ pub extern "C" fn taut_bytes_write_u32_le(b: i64, off: i64, val: i64) -> i64 {
     unsafe {
         let hdr = uniq as *mut ObjHeader;
         let o = off as usize;
-        if o + 4 <= (*hdr).len {
+        if o + 4 <= (*hdr).len.max(0) as usize {
             let bs = (val as u32).to_le_bytes();
             std::ptr::copy_nonoverlapping(bs.as_ptr(), (fields_ptr(hdr) as *mut u8).add(o), 4);
         }
@@ -472,7 +474,7 @@ pub extern "C" fn taut_bytes_write_u32_be(b: i64, off: i64, val: i64) -> i64 {
     unsafe {
         let hdr = uniq as *mut ObjHeader;
         let o = off as usize;
-        if o + 4 <= (*hdr).len {
+        if o + 4 <= (*hdr).len.max(0) as usize {
             let bs = (val as u32).to_be_bytes();
             std::ptr::copy_nonoverlapping(bs.as_ptr(), (fields_ptr(hdr) as *mut u8).add(o), 4);
         }
@@ -489,7 +491,7 @@ pub extern "C" fn taut_bytes_write_u64_le(b: i64, off: i64, val: i64) -> i64 {
     unsafe {
         let hdr = uniq as *mut ObjHeader;
         let o = off as usize;
-        if o + 8 <= (*hdr).len {
+        if o + 8 <= (*hdr).len.max(0) as usize {
             let bs = (val as u64).to_le_bytes();
             std::ptr::copy_nonoverlapping(bs.as_ptr(), (fields_ptr(hdr) as *mut u8).add(o), 8);
         }
@@ -506,7 +508,7 @@ pub extern "C" fn taut_bytes_write_u64_be(b: i64, off: i64, val: i64) -> i64 {
     unsafe {
         let hdr = uniq as *mut ObjHeader;
         let o = off as usize;
-        if o + 8 <= (*hdr).len {
+        if o + 8 <= (*hdr).len.max(0) as usize {
             let bs = (val as u64).to_be_bytes();
             std::ptr::copy_nonoverlapping(bs.as_ptr(), (fields_ptr(hdr) as *mut u8).add(o), 8);
         }
@@ -520,7 +522,7 @@ pub extern "C" fn taut_bytes_slice(owner: i64, start: i64, end: i64) -> i64 {
     let olen = if owner == 0 {
         0
     } else {
-        unsafe { (*(owner as *const ObjHeader)).len as i64 }
+        unsafe { (*(owner as *const ObjHeader)).len }
     };
     let st = start.clamp(0, olen);
     let en = end.clamp(st, olen);
@@ -575,7 +577,7 @@ pub extern "C" fn taut_text_to_bytes(s: i64) -> i64 {
     let words = bs.len().div_ceil(8).max(1);
     let obj = taut_rc_alloc(TAG_BYTES, words as i64) as *mut ObjHeader;
     unsafe {
-        (*obj).len = bs.len();
+        (*obj).len = bs.len() as i64;
         if !bs.is_empty() {
             std::ptr::copy_nonoverlapping(bs.as_ptr(), fields_ptr(obj) as *mut u8, bs.len());
         }
@@ -757,7 +759,7 @@ pub extern "C" fn taut_cstruct_alloc(byte_size: i64) -> i64 {
     let words = bs.div_ceil(8).max(1);
     let obj = taut_rc_alloc(TAG_CSTRUCT, words as i64) as *mut ObjHeader;
     unsafe {
-        (*obj).len = bs;
+        (*obj).len = bs as i64;
     }
     obj as i64
 }
@@ -1839,7 +1841,7 @@ pub extern "C" fn taut_net_read(stream_handle: i64, max_bytes: i64) -> i64 {
             let words = n.div_ceil(8).max(1);
             let obj = taut_rc_alloc(TAG_BYTES, words as i64) as *mut ObjHeader;
             unsafe {
-                (*obj).len = n;
+                (*obj).len = n as i64;
                 if n > 0 {
                     std::ptr::copy_nonoverlapping(buf.as_ptr(), fields_ptr(obj) as *mut u8, n);
                 }
@@ -1868,7 +1870,7 @@ pub extern "C" fn taut_net_read_text(stream_handle: i64, max_bytes: i64) -> i64 
             let words = (n + 1).div_ceil(8).max(1);
             let obj = taut_rc_alloc(TAG_TEXT, words as i64) as *mut ObjHeader;
             unsafe {
-                (*obj).len = n;
+                (*obj).len = n as i64;
                 let dst = fields_ptr(obj) as *mut u8;
                 std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
                 *dst.add(n) = 0;
@@ -1972,7 +1974,7 @@ pub extern "C" fn taut_net_udp_recv_from(handle: i64, max_bytes: i64) -> i64 {
             let words = n.div_ceil(8).max(1);
             let obj = taut_rc_alloc(TAG_BYTES, words as i64) as *mut ObjHeader;
             unsafe {
-                (*obj).len = n;
+                (*obj).len = n as i64;
                 if n > 0 {
                     std::ptr::copy_nonoverlapping(buf.as_ptr(), fields_ptr(obj) as *mut u8, n);
                 }
@@ -2767,7 +2769,7 @@ fn simd_alloc(byte_size: usize) -> *mut ObjHeader {
     let words = byte_size.div_ceil(8).max(1);
     let obj = taut_rc_alloc(TAG_SIMD, words as i64) as *mut ObjHeader;
     unsafe {
-        (*obj).len = byte_size;
+        (*obj).len = byte_size as i64;
     }
     obj
 }
@@ -3136,7 +3138,7 @@ pub extern "C" fn taut_simd_bytes_cmpeq_mask16(buf: i64, off: i64, target: i64) 
     }
     unsafe {
         let hdr = buf as *mut ObjHeader;
-        let len = (*hdr).len;
+        let len = (*hdr).len.max(0) as usize;
         let o = off as usize;
         if o.saturating_add(16) > len {
             return 0;
@@ -3160,7 +3162,7 @@ pub extern "C" fn taut_simd_bytes_cmplt_mask16(buf: i64, off: i64, bound: i64) -
     }
     unsafe {
         let hdr = buf as *mut ObjHeader;
-        let len = (*hdr).len;
+        let len = (*hdr).len.max(0) as usize;
         let o = off as usize;
         if o.saturating_add(16) > len {
             return 0;
@@ -3184,7 +3186,7 @@ pub extern "C" fn taut_simd_bytes_cmpgt_mask16(buf: i64, off: i64, bound: i64) -
     }
     unsafe {
         let hdr = buf as *mut ObjHeader;
-        let len = (*hdr).len;
+        let len = (*hdr).len.max(0) as usize;
         let o = off as usize;
         if o.saturating_add(16) > len {
             return 0;
@@ -3209,7 +3211,7 @@ pub extern "C" fn taut_simd_u8x16_load_bytes(buf: i64, off: i64) -> i64 {
         std::ptr::write_bytes(po, 0, 16);
         if buf != 0 && off >= 0 {
             let hdr = buf as *mut ObjHeader;
-            let len = (*hdr).len;
+            let len = (*hdr).len.max(0) as usize;
             let o = off as usize;
             if o < len {
                 let avail = (len - o).min(16);
@@ -3303,7 +3305,7 @@ pub extern "C" fn taut_simd_f32x4_load(xs: i64, off: i64) -> i64 {
         }
         if xs != 0 && off >= 0 {
             let hdr = xs as *mut ObjHeader;
-            let len = (*hdr).len;
+            let len = (*hdr).len.max(0) as usize;
             let o = off as usize;
             if o < len {
                 let avail = (len - o).min(4);
@@ -3334,7 +3336,7 @@ pub extern "C" fn taut_simd_f64x4_load(xs: i64, off: i64) -> i64 {
         }
         if xs != 0 && off >= 0 {
             let hdr = xs as *mut ObjHeader;
-            let len = (*hdr).len;
+            let len = (*hdr).len.max(0) as usize;
             let o = off as usize;
             if o < len {
                 let avail = (len - o).min(4);
@@ -3414,7 +3416,7 @@ pub extern "C" fn taut_simd_f32x8_load(xs: i64, off: i64) -> i64 {
         }
         if xs != 0 && off >= 0 {
             let hdr = xs as *mut ObjHeader;
-            let len = (*hdr).len;
+            let len = (*hdr).len.max(0) as usize;
             let o = off as usize;
             if o < len {
                 let avail = (len - o).min(8);
