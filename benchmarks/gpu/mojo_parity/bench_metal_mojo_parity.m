@@ -1,6 +1,6 @@
 // benchmarks/gpu/mojo_parity/bench_metal_mojo_parity.m
 // Reproducible Physical Apple Silicon GPU Mojo-Parity Ceiling Benchmark:
-//   1. FP16 Tiled Double-Buffered `simdgroup_half8x8` GEMM (1024^3 & 2048^3) vs Apple MPSMatrixMultiplication
+//   1. Taut Tile-IR Autotuned FP16 `simdgroup_float8x8` GEMM (`std/gpu/metal/tile_gemm_f16_generated.h`, 1024^3 & 2048^3) vs Apple MPSMatrixMultiplication
 //   2. Taut Tile-IR Generated Fused FP32 `float4` SIMD RMSNorm (`std/gpu/metal/tile_rmsnorm_generated.h`)
 //   3. Taut Tile-IR Generated Quantized `Q4_0` GEMV (`std/gpu/metal/tile_q4_0_gemv_generated.h`)
 //
@@ -18,101 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../../std/gpu/metal/tile_gemm_f16_generated.h"
 #include "../../../std/gpu/metal/tile_rmsnorm_generated.h"
 #include "../../../std/gpu/metal/tile_q4_0_gemv_generated.h"
-
-static NSString* const kTautTileGemmF16Msl = @(
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "struct GemmArgs { uint M; uint N; uint K; };\n"
-    "// 64x64x32 Double-Buffered + 128-bit uint4 Coalesced + L2-Swizzled simdgroup_float8x8 GEMM\n"
-    "kernel void taut_tile_gemm_f16(\n"
-    "    device const half* A [[buffer(0)]],\n"
-    "    device const half* B [[buffer(1)]],\n"
-    "    device half* C [[buffer(2)]],\n"
-    "    constant GemmArgs& p [[buffer(3)]],\n"
-    "    uint2 tgid [[threadgroup_position_in_grid]],\n"
-    "    uint2 num_tg [[threadgroups_per_grid]],\n"
-    "    uint lid [[thread_index_in_threadgroup]],\n"
-    "    uint sg [[simdgroup_index_in_threadgroup]]\n"
-    ") {\n"
-    "    constexpr uint BM = 64, BN = 64, BK = 32;\n"
-    "    constexpr uint AS = 40, BS = 72; // 16-byte aligned + bank-conflict-free padding\n"
-    "    threadgroup half sA[2][BM * AS];\n"
-    "    threadgroup half sB[2][BK * BS];\n"
-    "    // 2D L2/SLC tile swizzling (GROUP_M = 8)\n"
-    "    uint linear_id = tgid.y * num_tg.x + tgid.x;\n"
-    "    constexpr uint GROUP_M = 8;\n"
-    "    uint group_size = GROUP_M * num_tg.x;\n"
-    "    uint group_id = linear_id / group_size;\n"
-    "    uint first_m = group_id * GROUP_M;\n"
-    "    uint rem_m = min(num_tg.y - first_m, GROUP_M);\n"
-    "    uint in_group = linear_id % group_size;\n"
-    "    uint tile_m = first_m + (in_group % rem_m);\n"
-    "    uint tile_n = in_group / rem_m;\n"
-    "    uint row_base = tile_m * BM;\n"
-    "    uint col_base = tile_n * BN;\n"
-    "    uint sg_r = (sg >> 1) * 32u;\n"
-    "    uint sg_c = (sg & 1u) * 32u;\n"
-    "    simdgroup_float8x8 acc[4][4];\n"
-    "    #pragma unroll\n"
-    "    for (uint i = 0; i < 4; ++i)\n"
-    "        #pragma unroll\n"
-    "        for (uint j = 0; j < 4; ++j)\n"
-    "            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
-    "    // 128 threads x 2 uint4 (8 halfs each) = 64*32 = 2048 halfs for A and B\n"
-    "    uint a_r0 = (lid >> 2); uint a_c0 = (lid & 3u) << 3;\n"
-    "    uint a_r1 = a_r0 + 32u;\n"
-    "    uint b_r0 = (lid >> 3); uint b_c0 = (lid & 7u) << 3;\n"
-    "    uint b_r1 = b_r0 + 16u;\n"
-    "    // Prefetch stage 0\n"
-    "    *(threadgroup uint4*)(&sA[0][a_r0 * AS + a_c0]) = *(device const uint4*)(&A[(row_base + a_r0) * p.K + a_c0]);\n"
-    "    *(threadgroup uint4*)(&sA[0][a_r1 * AS + a_c0]) = *(device const uint4*)(&A[(row_base + a_r1) * p.K + a_c0]);\n"
-    "    *(threadgroup uint4*)(&sB[0][b_r0 * BS + b_c0]) = *(device const uint4*)(&B[b_r0 * p.N + col_base + b_c0]);\n"
-    "    *(threadgroup uint4*)(&sB[0][b_r1 * BS + b_c0]) = *(device const uint4*)(&B[b_r1 * p.N + col_base + b_c0]);\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    uint stage = 0;\n"
-    "    for (uint k0 = 0; k0 < p.K; k0 += BK) {\n"
-    "        uint next_stage = stage ^ 1u;\n"
-    "        uint next_k = k0 + BK;\n"
-    "        if (next_k < p.K) {\n"
-    "            *(threadgroup uint4*)(&sA[next_stage][a_r0 * AS + a_c0]) = *(device const uint4*)(&A[(row_base + a_r0) * p.K + next_k + a_c0]);\n"
-    "            *(threadgroup uint4*)(&sA[next_stage][a_r1 * AS + a_c0]) = *(device const uint4*)(&A[(row_base + a_r1) * p.K + next_k + a_c0]);\n"
-    "            *(threadgroup uint4*)(&sB[next_stage][b_r0 * BS + b_c0]) = *(device const uint4*)(&B[(next_k + b_r0) * p.N + col_base + b_c0]);\n"
-    "            *(threadgroup uint4*)(&sB[next_stage][b_r1 * BS + b_c0]) = *(device const uint4*)(&B[(next_k + b_r1) * p.N + col_base + b_c0]);\n"
-    "        }\n"
-    "        #pragma unroll\n"
-    "        for (uint kk = 0; kk < BK; kk += 8) {\n"
-    "            simdgroup_half8x8 fa[4];\n"
-    "            simdgroup_half8x8 fb[4];\n"
-    "            #pragma unroll\n"
-    "            for (uint i = 0; i < 4; ++i)\n"
-    "                simdgroup_load(fa[i], &sA[stage][(sg_r + i * 8) * AS + kk], AS);\n"
-    "            #pragma unroll\n"
-    "            for (uint j = 0; j < 4; ++j)\n"
-    "                simdgroup_load(fb[j], &sB[stage][kk * BS + sg_c + j * 8], BS);\n"
-    "            #pragma unroll\n"
-    "            for (uint i = 0; i < 4; ++i)\n"
-    "                #pragma unroll\n"
-    "                for (uint j = 0; j < 4; ++j)\n"
-    "                    simdgroup_multiply_accumulate(acc[i][j], fa[i], fb[j], acc[i][j]);\n"
-    "        }\n"
-    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "        stage = next_stage;\n"
-    "    }\n"
-    "    threadgroup float scratch[4][64];\n"
-    "    uint lane = lid & 31u;\n"
-    "    #pragma unroll\n"
-    "    for (uint i = 0; i < 4; ++i) {\n"
-    "        #pragma unroll\n"
-    "        for (uint j = 0; j < 4; ++j) {\n"
-    "            simdgroup_store(acc[i][j], &scratch[sg][0], 8);\n"
-    "            uint er0 = (lane * 2u) >> 3; uint ec0 = (lane * 2u) & 7u;\n"
-    "            *(device half2*)(&C[(row_base + sg_r + i * 8 + er0) * p.N + col_base + sg_c + j * 8 + ec0]) = half2(scratch[sg][lane * 2u], scratch[sg][lane * 2u + 1u]);\n"
-    "        }\n"
-    "    }\n"
-    "}\n"
-);
 
 static int cmp_double(const void* a, const void* b) {
     double da = *(const double*)a, db = *(const double*)b;
@@ -150,11 +58,35 @@ static void bench_gemm(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePi
     MPSMatrixMultiplication* mps = [[MPSMatrixMultiplication alloc] initWithDevice:dev transposeLeft:NO transposeRight:NO resultRows:N resultColumns:N interiorColumns:N alpha:1.0 beta:0.0];
 
     GemmArgs args = { N, N, N };
-    MTLSize grid = MTLSizeMake(N / 64, N / 64, 1);
-    MTLSize tg = MTLSizeMake(128, 1, 1);
+    uint32_t gx = (N + kTautTileGemmF16BN - 1u) / kTautTileGemmF16BN;
+    uint32_t gy = (N + kTautTileGemmF16BM - 1u) / kTautTileGemmF16BM;
+    MTLSize grid = MTLSizeMake(gx, gy, 1);
+    MTLSize tg = MTLSizeMake(kTautTileGemmF16ThreadsPerTg, 1, 1);
+    (void)kTautTileGemmF16BK;
+    (void)kTautTileGemmF16SmemBytes;
 
-    const int warmup = 3;
-    const int reps = 11;
+    // Steady-state GPU DVFS pre-heat (single CB with back-to-back dispatches so both Taut & MPS
+    // execute at identical peak GPU boost clocks with zero mid-run P-state transition bias).
+    {
+        int preheat = (N <= 1024u) ? 48 : 12;
+        id<MTLCommandBuffer> pcb = [q commandBuffer];
+        for (int p = 0; p < preheat; ++p) {
+            [mps encodeToCommandBuffer:pcb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
+            id<MTLComputeCommandEncoder> enc = [pcb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bufA offset:0 atIndex:0];
+            [enc setBuffer:bufB offset:0 atIndex:1];
+            [enc setBuffer:bufC_taut offset:0 atIndex:2];
+            [enc setBytes:&args length:sizeof(args) atIndex:3];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            [enc endEncoding];
+        }
+        [pcb commit];
+        [pcb waitUntilCompleted];
+    }
+
+    const int warmup = 6;
+    const int reps = 15;
     double taut_ms[reps], mps_ms[reps];
 
     for (int r = -warmup; r < reps; ++r) {

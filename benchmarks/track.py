@@ -513,7 +513,7 @@ def render_markdown(
         lines.append("| --- | --- | ---: | ---: | ---: | ---: |")
         for g in gm.get("gemm_f16", []):
             lines.append(
-                f"| FP16 `simdgroup_float8x8` Double-Buf + `uint4` + L2-Swizzle GEMM | `{g['n']}×{g['n']}×{g['n']}` | "
+                f"| FP16 `simdgroup_float8x8` Tile-IR Autotuned GEMM (`tile_gemm_f16_generated.h`) | `{g['n']}×{g['n']}×{g['n']}` | "
                 f"`{g['taut_ms']:.4f} ms` | MPS `{g['mps_ms']:.4f} ms` | "
                 f"**`{g['taut_tflops']:.2f} TFLOPS`** (MPS `{g['mps_tflops']:.2f}`) | **`{g['pct_of_mps']:.1f}%` of MPS** (err `{g['max_err']:.4f}`) |"
             )

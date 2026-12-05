@@ -816,6 +816,85 @@ fn tile_ir_q4_0_gemv_config_normalizes_host_and_kernel_consistently() {
 }
 
 #[test]
+fn tile_ir_generated_metal_gemm_f16_header_is_byte_exact() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hdr_path = repo_root.join("std/gpu/metal/tile_gemm_f16_generated.h");
+    let cfg = emit_metal::TileGemmF16Config::apple_silicon_default();
+    let expected = emit_metal::emit_tile_gemm_f16_objc_header("taut_tile_gemm_f16", cfg);
+    if std::env::var("TAUT_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
+        std::fs::write(&hdr_path, &expected).expect("write generated tile_gemm_f16_generated.h");
+    }
+    let actual = std::fs::read_to_string(&hdr_path)
+        .unwrap_or_else(|e| {
+            panic!(
+                "missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1",
+                hdr_path.display(),
+                e
+            )
+        })
+        .replace("\r\n", "\n");
+    assert_eq!(
+        actual, expected,
+        "`std/gpu/metal/tile_gemm_f16_generated.h` drifted from `emit_tile_gemm_f16_objc_header` (must be zero-hand-edit)"
+    );
+    assert!(expected.contains("static const uint32_t kTautTileGemmF16BM = 32u;"));
+    assert!(expected.contains("static const uint32_t kTautTileGemmF16BN = 32u;"));
+    assert!(expected.contains("static const uint32_t kTautTileGemmF16ThreadsPerTg = 32u;"));
+    assert!(expected.contains("static const uint32_t kTautTileGemmF16SmemBytes = 4096u;"));
+    assert!(expected.contains("simdgroup_multiply_accumulate("));
+    assert!(expected.contains("simdgroup_barrier(mem_flags::mem_threadgroup);"));
+}
+
+#[test]
+fn tile_ir_gemm_f16_autotune_candidates_validate_smem_and_normalization() {
+    let cands = emit_metal::TileGemmF16Config::autotune_candidates();
+    assert!(cands.len() >= 5, "expected at least 5 Metal GEMM autotune candidates");
+    for (name, cfg) in cands {
+        let norm = cfg.normalized();
+        assert!(
+            norm.smem_bytes() <= 32 * 1024,
+            "candidate `{}` exceeds 32 KB Apple Metal threadgroup memory: {}B",
+            name,
+            norm.smem_bytes()
+        );
+        assert!(norm.threads_per_tg() >= 32 && norm.threads_per_tg() <= 128);
+        let hdr = emit_metal::emit_tile_gemm_f16_objc_header("taut_tile_gemm_f16", cfg);
+        assert!(
+            hdr.contains(&format!(
+                "static const uint32_t kTautTileGemmF16ThreadsPerTg = {}u;",
+                norm.threads_per_tg()
+            )),
+            "host threads_per_tg mismatch for candidate `{}`",
+            name
+        );
+        assert!(hdr.contains("simdgroup_float8x8 acc["));
+    }
+    let degenerate = emit_metal::TileGemmF16Config {
+        bm: 0,
+        bn: 0,
+        bk: 0,
+        sg_rows: 9,
+        sg_cols: 9,
+        double_buf: false,
+        unroll_k2: true,
+        pad_a: 3,
+        pad_b: 5,
+        group_m: 99,
+        serpentine: true,
+    }
+    .normalized();
+    assert_eq!(degenerate.bm, 32);
+    assert_eq!(degenerate.bn, 32);
+    assert_eq!(degenerate.bk, 16);
+    assert_eq!(degenerate.sg_rows, 1);
+    assert_eq!(degenerate.sg_cols, 1);
+    assert!(!degenerate.unroll_k2);
+    assert_eq!(degenerate.pad_a, 8);
+    assert_eq!(degenerate.pad_b, 8);
+    assert_eq!(degenerate.group_m, 16);
+}
+
+#[test]
 fn scale_uses_the_signed_literal_and_declines_an_unrepresented_factor() {
     let program = taut_syntax::parse(r#"
 import std.nn.gpu
