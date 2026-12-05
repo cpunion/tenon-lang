@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const TAG_ERR: i64 = 0;
@@ -579,14 +579,21 @@ pub extern "C" fn taut_rt_print_text_part(ptr: i64) -> i64 {
 
 #[repr(C)]
 pub(crate) struct ObjHeader {
-    pub(crate) rc: AtomicUsize,
+    pub(crate) rc: AtomicI64,
     pub(crate) tag: i64,
-    pub(crate) len: usize,
-    pub(crate) cap: usize,
+    pub(crate) len: i64,
+    pub(crate) cap: i64,
     pub(crate) rc_mask: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<ObjHeader>() == 40);
+const _: () = {
+    assert!(std::mem::size_of::<ObjHeader>() == 40);
+    assert!(std::mem::offset_of!(ObjHeader, rc) == 0);
+    assert!(std::mem::offset_of!(ObjHeader, tag) == 8);
+    assert!(std::mem::offset_of!(ObjHeader, len) == 16);
+    assert!(std::mem::offset_of!(ObjHeader, cap) == 24);
+    assert!(std::mem::offset_of!(ObjHeader, rc_mask) == 32);
+};
 
 pub(crate) unsafe fn fields_ptr(hdr: *mut ObjHeader) -> *mut i64 {
     unsafe { (hdr as *mut u8).add(std::mem::size_of::<ObjHeader>()) as *mut i64 }
@@ -598,7 +605,7 @@ pub fn read_text_bytes<'a>(ptr: i64) -> &'a [u8] {
     }
     unsafe {
         let hdr = ptr as *mut ObjHeader;
-        let blen = (*hdr).len;
+        let blen = (*hdr).len.max(0) as usize;
         std::slice::from_raw_parts(fields_ptr(hdr) as *const u8, blen)
     }
 }

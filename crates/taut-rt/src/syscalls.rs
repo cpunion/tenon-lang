@@ -42,7 +42,7 @@ fn make_bytes_from_slice(data: &[u8]) -> i64 {
     let words = n.div_ceil(8).max(1);
     let obj = taut_rc_alloc(TAG_BYTES, words as i64) as *mut ObjHeader;
     unsafe {
-        (*obj).len = n;
+        (*obj).len = n as i64;
         if n > 0 {
             std::ptr::copy_nonoverlapping(data.as_ptr(), fields_ptr(obj) as *mut u8, n);
         }
@@ -389,7 +389,7 @@ pub extern "C" fn taut_sys_exec_args(prog: i64, args_list: i64) -> i64 {
     if args_list != 0 {
         unsafe {
             let hdr = args_list as *mut ObjHeader;
-            let n = (*hdr).len;
+            let n = (*hdr).len.max(0) as usize;
             let fp = fields_ptr(hdr);
             for i in 0..n {
                 argv.push(read_text(*fp.add(i)));
