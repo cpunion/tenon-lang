@@ -171,6 +171,23 @@ impl LspServer {
             }
         }
 
+        // Preserve last-known-good AST & SemanticIndex across transient syntax errors
+        // (e.g., right after typing `b.` to invoke member completion).
+        if analyzed.parse_error.is_some() {
+            if let Some(prev) = self.analysis.get(uri) {
+                if analyzed.raw_program.is_none() {
+                    analyzed.raw_program = prev.raw_program.clone();
+                }
+                if analyzed.full_program.is_none() {
+                    analyzed.full_program = prev.full_program.clone();
+                    analyzed.active_file_id = prev.active_file_id;
+                }
+                if analyzed.report.is_none() {
+                    analyzed.report = prev.report.clone();
+                }
+            }
+        }
+
         self.analysis.insert(uri.to_string(), analyzed);
 
         let notif = json!({

@@ -45,7 +45,13 @@ impl LspServer {
         let Some(doc) = self.docs.get(uri) else {
             return json!([]);
         };
-        let Some(rep) = self.analysis.get(uri).and_then(|a| a.report.as_ref()) else {
+        let Some(analyzed) = self.analysis.get(uri) else {
+            return json!([]);
+        };
+        if analyzed.parse_error.is_some() {
+            return json!([]);
+        }
+        let Some(rep) = analyzed.report.as_ref() else {
             return json!([]);
         };
         let req_start_line = params

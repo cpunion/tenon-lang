@@ -3029,6 +3029,15 @@ pub fn emit_universal_stablehlo_opt(program: &Program, cfg: crate::tile_ir::GpuO
 /// `gpu_embedded_stablehlo()` / `gpu_embedded_plan()` AND 1-argument opt-spec variants
 /// `gpu_embedded_{msl,plan,cuda,stablehlo}_opt("...")` with compile-time synthesized sources!
 pub fn inline_embedded_gpu_shaders(prog: &mut Program) -> Result<(), String> {
+    inline_embedded_gpu_shaders_with_mir(prog, None)
+}
+
+/// Same as [`inline_embedded_gpu_shaders`], reusing a precomputed [`taut_verify::VerifiedMir`]
+/// when available to avoid re-running full program verification inside lowering.
+pub fn inline_embedded_gpu_shaders_with_mir(
+    prog: &mut Program,
+    precomputed_mir: Option<&taut_verify::VerifiedMir>,
+) -> Result<(), String> {
     let mut needs = [false; 5]; // [msl, wgsl, cuda, stablehlo, plan]
     let mut opt_specs: std::collections::BTreeSet<(u8, String)> = std::collections::BTreeSet::new();
     for item in &prog.items {
@@ -3046,13 +3055,20 @@ pub fn inline_embedded_gpu_shaders(prog: &mut Program) -> Result<(), String> {
         return Ok(());
     }
 
-    let mir = taut_verify::check_program(prog).mir;
-    validate_graph_export_precision(&mir)?;
+    let owned_mir;
+    let mir = match precomputed_mir {
+        Some(m) => m,
+        None => {
+            owned_mir = taut_verify::check_program(prog).mir;
+            &owned_mir
+        }
+    };
+    validate_graph_export_precision(mir)?;
 
-    let msl_src = if needs[0] { Some(emit_msl(prog, &mir)) } else { None };
-    let wgsl_src = if needs[1] { Some(emit_wgsl(prog, &mir)?) } else { None };
-    let cuda_src = if needs[2] { Some(emit_cuda(prog, &mir)) } else { None };
-    let shlo_src = if needs[3] { Some(emit_stablehlo(prog, &mir)?) } else { None };
+    let msl_src = if needs[0] { Some(emit_msl(prog, mir)) } else { None };
+    let wgsl_src = if needs[1] { Some(emit_wgsl(prog, mir)?) } else { None };
+    let cuda_src = if needs[2] { Some(emit_cuda(prog, mir)) } else { None };
+    let shlo_src = if needs[3] { Some(emit_stablehlo(prog, mir)?) } else { None };
     let plan_src = if needs[4] {
         Some(emit_universal_msl_and_plan(prog, crate::tile_ir::GpuOptConfig::from_env()).1)
     } else {

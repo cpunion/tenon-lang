@@ -11,6 +11,24 @@ pub(super) fn offset_to_line_col(text: &str, byte_off: usize) -> (u32, u32) {
     (line, col)
 }
 
+pub(super) fn line_start_offset(text: &str, line: usize) -> usize {
+    let mut off = 0usize;
+    for (idx, seg) in text.split_inclusive('\n').enumerate() {
+        if idx == line {
+            return off;
+        }
+        off += seg.len();
+    }
+    text.len()
+}
+
+pub(super) fn line_col_to_offset(text: &str, line: usize, col: usize) -> usize {
+    let lstart = line_start_offset(text, line);
+    let rest = &text[lstart..];
+    let line_len = rest.split('\n').next().map(|s| s.len()).unwrap_or(0);
+    (lstart + col.min(line_len)).min(text.len())
+}
+
 pub(super) fn find_word_occurrences(text: &str, word: &str) -> Vec<(u32, u32, u32)> {
     let mut out = Vec::new();
     if word.is_empty() {

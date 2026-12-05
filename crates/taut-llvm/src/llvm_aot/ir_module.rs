@@ -14,8 +14,16 @@ pub fn emit_llvm_ir_with_build_options(
     program: &Program,
     opts: &BuildOptions,
 ) -> Result<String, String> {
-    let mut units = emit_llvm_ir_units_with_build_options(program, opts, false)?;
-    Ok(units.pop().map(|(_, ir)| ir).unwrap_or_default())
+    let (ir, _prepared) = emit_llvm_ir_and_prepared(program, opts)?;
+    Ok(ir)
+}
+
+pub(crate) fn emit_llvm_ir_and_prepared(
+    program: &Program,
+    opts: &BuildOptions,
+) -> Result<(String, crate::lower_interfaces::PreparedProgram), String> {
+    let (mut units, prepared) = emit_llvm_ir_units_inner(program, opts, false)?;
+    Ok((units.pop().map(|(_, ir)| ir).unwrap_or_default(), prepared))
 }
 
 pub fn emit_llvm_ir_units_with_build_options(
@@ -23,6 +31,15 @@ pub fn emit_llvm_ir_units_with_build_options(
     opts: &BuildOptions,
     split_by_package: bool,
 ) -> Result<Vec<(u32, String)>, String> {
+    let (units, _prepared) = emit_llvm_ir_units_inner(program, opts, split_by_package)?;
+    Ok(units)
+}
+
+fn emit_llvm_ir_units_inner(
+    program: &Program,
+    opts: &BuildOptions,
+    split_by_package: bool,
+) -> Result<(Vec<(u32, String)>, crate::lower_interfaces::PreparedProgram), String> {
     let debug_info = opts.debug_info;
     let proved_safe_indices = &opts.proved_safe_indices;
     let proved_no_overflow = &opts.proved_no_overflow;
@@ -31,9 +48,11 @@ pub fn emit_llvm_ir_units_with_build_options(
     let last_use_move_spans = &opts.last_use_move_spans;
     let checked_overflow = opts.checked_overflow;
     let target_triple = opts.target_triple.as_deref();
-    let prepared = crate::lower_interfaces::prepare_program_for_codegen_with(
+    let precomputed_mir = opts.verified_mir.as_ref();
+    let prepared = crate::lower_interfaces::prepare_program_for_codegen_with_mir(
         program,
-        crate::gpu_shader::inline_embedded_gpu_shaders,
+        precomputed_mir,
+        |p| crate::gpu_shader::inline_embedded_gpu_shaders_with_mir(p, precomputed_mir),
     )?;
     let program = &prepared.program;
     let layouts = LayoutTable::compute(&prepared);
@@ -899,7 +918,7 @@ pub fn emit_llvm_ir_units_with_build_options(
         out_units.push((uid, ir));
     }
 
-    Ok(out_units)
+    Ok((out_units, prepared))
 }
 
 pub(super) fn escape_llvm_bytes(bytes: &[u8]) -> String {

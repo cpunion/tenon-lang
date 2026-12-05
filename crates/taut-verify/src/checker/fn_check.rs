@@ -272,6 +272,24 @@ impl CheckerCtx {
         }
 
         // 1. Register parameters, mutability, dyn object-safety, refinements, `old(...)` snapshots & record invariants
+        {
+            let mut fn_param_scope = BTreeMap::new();
+            for p in &f.params {
+                if let Some(clean_name) = unshadow_semantic_name(&p.name) {
+                    if let Some(disp) = semantic_display_type(&p.effective_type()) {
+                        fn_param_scope.insert(clean_name, disp);
+                    }
+                }
+            }
+            let fn_scope_span = Span {
+                file_id: f.span.file_id,
+                start: f.span.start,
+                end: f.body.span.end.max(f.span.end),
+                line: f.span.line,
+                col: f.span.col,
+            };
+            self.push_semantic_scope(fn_scope_span, fn_param_scope);
+        }
         for p in &f_canon.params {
             let eff_ty = p.effective_type();
             self.check_dyn_type_valid(&eff_ty, p.span);
@@ -1457,6 +1475,7 @@ impl CheckerCtx {
     ) -> Option<Expr> {
         let saved_outer_mut = self.cur_outer_mutable_vars.clone();
         self.cur_outer_mutable_vars = mutable_vars.clone();
+        let mut block_scope_vars: BTreeMap<String, String> = BTreeMap::new();
         for stmt in &blk.stmts {
             self.cur_outer_mutable_vars = mutable_vars.clone();
             if !self.cur_closure_mutated_vars.is_empty() {
@@ -1577,11 +1596,11 @@ impl CheckerCtx {
                         continue;
                     }
 
-                    {
-                        let disp = effective_ty.display_name();
-                        if !disp.is_empty() && !matches!(disp.as_str(), "Unknown" | "?" | "_") {
-                            self.semantic_local_types
-                                .insert(SemanticIndex::span_key(span.file_id, span.start), disp);
+                    if let Some(disp) = semantic_display_type(&effective_ty) {
+                        self.semantic_local_types
+                            .insert(SemanticIndex::span_key(span.file_id, span.start), disp.clone());
+                        if let Some(clean_name) = unshadow_semantic_name(name) {
+                            block_scope_vars.insert(clean_name, disp);
                         }
                     }
 
@@ -3045,6 +3064,11 @@ impl CheckerCtx {
                                     continue;
                                 }
                                 let ety = elems.get(i).cloned().unwrap_or_else(|| named_ty("Any"));
+                                if let (Some(clean_name), Some(disp)) =
+                                    (unshadow_semantic_name(n), semantic_display_type(&ety))
+                                {
+                                    block_scope_vars.insert(clean_name, disp);
+                                }
                                 var_types.insert(n.clone(), ety.clone());
                                 if *is_mut {
                                     mutable_vars.insert(n.clone());
@@ -3490,6 +3514,32 @@ impl CheckerCtx {
                             }
                         }
                     }
+                    {
+                        let mut for_scope_vars = BTreeMap::new();
+                        match binding {
+                            ForBinding::Ident(v) => {
+                                if let (Some(clean), Some(ty)) =
+                                    (unshadow_semantic_name(v), body_types.get(v))
+                                {
+                                    if let Some(disp) = semantic_display_type(ty) {
+                                        for_scope_vars.insert(clean, disp);
+                                    }
+                                }
+                            }
+                            ForBinding::Tuple(names) => {
+                                for n in names {
+                                    if let (Some(clean), Some(ty)) =
+                                        (unshadow_semantic_name(n), body_types.get(n))
+                                    {
+                                        if let Some(disp) = semantic_display_type(ty) {
+                                            for_scope_vars.insert(clean, disp);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.push_semantic_scope(body.span, for_scope_vars);
+                    }
                     if let Some(btail) = self.check_block(
                         body,
                         cur_fn,
@@ -3578,6 +3628,7 @@ impl CheckerCtx {
         } else {
             None
         };
+        self.push_semantic_scope(blk.span, block_scope_vars);
         self.cur_outer_mutable_vars = saved_outer_mut;
         ret_tail
     }

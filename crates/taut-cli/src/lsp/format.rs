@@ -160,11 +160,37 @@ pub(super) fn type_head_base(display: &str) -> &str {
     display.split('[').next().unwrap_or(display).trim()
 }
 
+pub(super) fn impl_matches_receiver_type(im: &taut_syntax::ImplDecl, receiver_ty: &str) -> bool {
+    let target = im.target_ty.display_name();
+    if target == receiver_ty {
+        return true;
+    }
+    let r_base = type_head_base(receiver_ty);
+    let t_base = type_head_base(&target);
+    if t_base != r_base {
+        return false;
+    }
+    !im.type_params.is_empty() || !target.contains('[') || !receiver_ty.contains('[')
+}
+
 pub(super) fn find_member_span(prog: &Program, receiver_ty: &str, member: &str) -> Option<Span> {
     let base = type_head_base(receiver_ty);
+    // Pass 1: exact impl target match (e.g. `impl Boxed[Int]` over `impl Boxed[Text]`)
+    for item in &prog.items {
+        if let Item::Impl(im) = item {
+            if im.target_ty.display_name() == receiver_ty {
+                for m in &im.methods {
+                    if m.name == member {
+                        return Some(m.span);
+                    }
+                }
+            }
+        }
+    }
+    // Pass 2: generic impl or record/union/bitfield/enum member by base type
     for item in &prog.items {
         match item {
-            Item::Impl(im) if type_head_base(&im.target_ty.display_name()) == base => {
+            Item::Impl(im) if impl_matches_receiver_type(im, receiver_ty) => {
                 for m in &im.methods {
                     if m.name == member {
                         return Some(m.span);
@@ -225,9 +251,22 @@ pub(super) fn format_member_hover(
     report: Option<&CheckReport>,
 ) -> Option<String> {
     let base = type_head_base(receiver_ty);
+    // Pass 1: exact impl target match (e.g. `impl Boxed[Int]` over `impl Boxed[Text]`)
+    for item in &prog.items {
+        if let Item::Impl(im) = item {
+            if im.target_ty.display_name() == receiver_ty {
+                for m in &im.methods {
+                    if m.name == member {
+                        return Some(format_fn_hover(m, Some(&im.target_ty.display_name()), report));
+                    }
+                }
+            }
+        }
+    }
+    // Pass 2: generic impl or record/bitfield field by base type
     for item in &prog.items {
         match item {
-            Item::Impl(im) if type_head_base(&im.target_ty.display_name()) == base => {
+            Item::Impl(im) if impl_matches_receiver_type(im, receiver_ty) => {
                 for m in &im.methods {
                     if m.name == member {
                         return Some(format_fn_hover(m, Some(&im.target_ty.display_name()), report));

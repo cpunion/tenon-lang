@@ -23,11 +23,24 @@ use taut_syntax::*;
 pub use taut_prove::diag::{CastVerdict, Diagnostic, ProofRecord, ProofTier};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScopedVarTypes {
+    pub file_id: u32,
+    pub start: usize,
+    pub end: usize,
+    pub vars: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SemanticIndex {
     /// Keyed by `((file_id as u64) << 32) | (span.start as u32 as u64)` -> authoritative
     /// compiler-inferred display type for `let`/`var` bindings.
     #[serde(default)]
     pub local_types: BTreeMap<u64, String>,
+    /// Lexically scoped variable/parameter type tables (`file_id`, `[start..=end]` byte range ->
+    /// `name -> TypeDisplay`) emitted directly by the typechecker for authoritative LSP hover,
+    /// go-to-definition, and `.` member completion.
+    #[serde(default)]
+    pub scopes: Vec<ScopedVarTypes>,
 }
 
 impl SemanticIndex {
@@ -45,6 +58,45 @@ impl SemanticIndex {
         self.local_types
             .get(&Self::span_key(file_id, byte_start))
             .map(|s| s.as_str())
+    }
+
+    /// Look up the authoritative compiler-inferred type of `name` at `(file_id, byte_offset)`,
+    /// preferring the tightest enclosing lexical scope that binds `name`.
+    pub fn lookup_var_type(&self, file_id: u32, byte_offset: usize, name: &str) -> Option<&str> {
+        self.scopes
+            .iter()
+            .filter(|s| {
+                s.file_id == file_id
+                    && s.start <= byte_offset
+                    && byte_offset <= s.end
+                    && s.vars.contains_key(name)
+            })
+            .min_by_key(|s| s.end.saturating_sub(s.start))
+            .and_then(|s| s.vars.get(name).map(|ty| ty.as_str()))
+    }
+}
+
+pub(super) fn unshadow_semantic_name(name: &str) -> Option<String> {
+    if let Some(rest) = name.strip_prefix("__sh_") {
+        if let Some((stem, suffix)) = rest.rsplit_once('_') {
+            if !stem.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                return Some(stem.to_string());
+            }
+        }
+        return None;
+    }
+    if name.is_empty() || name == "_" || name.starts_with("__") {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+pub(super) fn semantic_display_type(ty: &TypeExpr) -> Option<String> {
+    let disp = ty.display_name();
+    if disp.is_empty() || matches!(disp.as_str(), "Unknown" | "?" | "_") {
+        None
+    } else {
+        Some(disp)
     }
 }
 
@@ -289,6 +341,7 @@ pub(crate) fn check_program_with_options(
         mir,
         semantic: SemanticIndex {
             local_types: ctx.semantic_local_types,
+            scopes: ctx.semantic_scopes,
         },
     }
 }
@@ -875,6 +928,8 @@ pub(crate) struct ItemCheckDelta {
     pub refine_cast_types: BTreeMap<usize, TypeExpr>,
     #[serde(default)]
     pub semantic_local_types: BTreeMap<u64, String>,
+    #[serde(default)]
+    pub semantic_scopes: Vec<ScopedVarTypes>,
     pub non_escaping_vars: BTreeMap<String, BTreeSet<String>>,
     pub stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
     pub gpu_graphs: Vec<crate::gpu_graph::GpuGraphPlan>,
@@ -940,6 +995,7 @@ struct CheckerCtx {
     infallible_casts: BTreeSet<usize>,
     refine_cast_types: BTreeMap<usize, TypeExpr>,
     semantic_local_types: BTreeMap<u64, String>,
+    semantic_scopes: Vec<ScopedVarTypes>,
     non_escaping_vars: BTreeMap<String, BTreeSet<String>>,
     stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
     gpu_graphs: Vec<crate::gpu_graph::GpuGraphPlan>,
@@ -1618,6 +1674,7 @@ impl CheckerCtx {
             infallible_casts: BTreeSet::new(),
             refine_cast_types: BTreeMap::new(),
             semantic_local_types: BTreeMap::new(),
+            semantic_scopes: Vec::new(),
             non_escaping_vars: BTreeMap::new(),
             stack_promotable_vars: BTreeMap::new(),
             gpu_graphs: Vec::new(),
@@ -1685,6 +1742,7 @@ impl CheckerCtx {
             infallible_casts: BTreeSet::new(),
             refine_cast_types: BTreeMap::new(),
             semantic_local_types: BTreeMap::new(),
+            semantic_scopes: Vec::new(),
             non_escaping_vars: BTreeMap::new(),
             stack_promotable_vars: BTreeMap::new(),
             gpu_graphs: Vec::new(),
@@ -1706,6 +1764,7 @@ impl CheckerCtx {
             infallible_casts: std::mem::take(&mut self.infallible_casts),
             refine_cast_types: std::mem::take(&mut self.refine_cast_types),
             semantic_local_types: std::mem::take(&mut self.semantic_local_types),
+            semantic_scopes: std::mem::take(&mut self.semantic_scopes),
             non_escaping_vars: std::mem::take(&mut self.non_escaping_vars),
             stack_promotable_vars: std::mem::take(&mut self.stack_promotable_vars),
             gpu_graphs: std::mem::take(&mut self.gpu_graphs),
@@ -1726,6 +1785,7 @@ impl CheckerCtx {
         self.infallible_casts.extend(d.infallible_casts);
         self.refine_cast_types.extend(d.refine_cast_types);
         self.semantic_local_types.extend(d.semantic_local_types);
+        self.semantic_scopes.extend(d.semantic_scopes);
         self.non_escaping_vars.extend(d.non_escaping_vars);
         self.stack_promotable_vars.extend(d.stack_promotable_vars);
         self.gpu_graphs.extend(d.gpu_graphs);
@@ -1733,6 +1793,17 @@ impl CheckerCtx {
         self.fn_summaries.extend(d.fn_summaries);
         self.proofs.extend(d.proofs);
         self.diagnostics.extend(d.diagnostics);
+    }
+
+    pub(super) fn push_semantic_scope(&mut self, span: Span, vars: BTreeMap<String, String>) {
+        if span.end > span.start && !vars.is_empty() {
+            self.semantic_scopes.push(ScopedVarTypes {
+                file_id: span.file_id,
+                start: span.start,
+                end: span.end,
+                vars,
+            });
+        }
     }
 
     fn same_package(&self, file_a: u32, file_b: u32) -> bool {

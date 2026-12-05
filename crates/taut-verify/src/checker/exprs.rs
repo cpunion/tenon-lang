@@ -1253,8 +1253,14 @@ impl CheckerCtx {
                     for p in &arm.patterns {
                         collect_pattern_bindings(p, &mut bound_names);
                     }
+                    let mut arm_scope_vars = BTreeMap::new();
                     for bname in &bound_names {
                         if let Some(bty) = arm_vars.get(bname).cloned() {
+                            if let (Some(clean), Some(disp)) =
+                                (unshadow_semantic_name(bname), semantic_display_type(&bty))
+                            {
+                                arm_scope_vars.insert(clean, disp);
+                            }
                             self.assume_type_facts(
                                 bname,
                                 &bty,
@@ -1264,6 +1270,12 @@ impl CheckerCtx {
                             );
                         }
                     }
+                    let arm_scope_span = arm
+                        .guard
+                        .as_ref()
+                        .map(|g| g.span.merge(arm.body.span))
+                        .unwrap_or(arm.body.span);
+                    self.push_semantic_scope(arm_scope_span, arm_scope_vars);
                     if let Some(g) = &arm.guard {
                         let mut guard_muts = BTreeSet::new();
                         self.collect_mutated_targets_in_expr(g, &arm_vars, &mut guard_muts);
@@ -4439,6 +4451,7 @@ impl CheckerCtx {
             self.cur_used_idents.insert(reserved.to_string());
         }
         let mut lam_canon_map = BTreeMap::new();
+        let mut lam_scope_vars = BTreeMap::new();
         for (i, p) in params.iter().enumerate() {
             let pty = p
                 .ty
@@ -4446,6 +4459,11 @@ impl CheckerCtx {
                 .or_else(|| exp_params.get(i).cloned())
                 .unwrap_or_else(|| named_ty("Any"));
             if p.name != "_" {
+                if let (Some(clean), Some(disp)) =
+                    (unshadow_semantic_name(&p.name), semantic_display_type(&pty))
+                {
+                    lam_scope_vars.insert(clean, disp);
+                }
                 if self.consts.contains_key(&p.name) {
                     self.cur_shadowed_consts.insert(p.name.clone());
                 }
@@ -4463,6 +4481,7 @@ impl CheckerCtx {
                 self.assume_type_facts(&eff_name, &pty, &mut lam_env, &mut lam_smt_vars, &mut lam_premises);
             }
         }
+        self.push_semantic_scope(span, lam_scope_vars);
         let empty_old = BTreeMap::new();
         let alpha_lam_body =
             self.alpha_rename_expr_with_init(body, &lam_scope, &lam_canon_map, &empty_old);
