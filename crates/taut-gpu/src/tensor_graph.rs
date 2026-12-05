@@ -13,8 +13,10 @@
 //!   6. Unified code generation to **Google TPU StableHLO MLIR**, **NVIDIA CUDA C++**, and **Apple Metal MSL**!
 
 pub(crate) mod dense;
+pub mod mem_plan;
 use dense::{Attention, Target};
-use std::collections::BTreeMap;
+pub use mem_plan::{BufferLifetime, BufferPoolSlot, GraphMemoryPlan, plan_graph_memory};
+use std::collections::{BTreeMap, BTreeSet};
 use taut_syntax::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +240,7 @@ pub struct CompiledTensorGraph {
     pub raw_nodes: Vec<DataflowNode>,
     pub stages: Vec<FusedStage>,
     pub roofline: RooflineEstimate,
+    pub memory_plan: GraphMemoryPlan,
 }
 
 impl CompiledTensorGraph {
@@ -473,6 +476,8 @@ pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
 
         let stages = fuse_tensor_dataflow(&raw_nodes, &shapes, &return_var);
         let roofline = compute_roofline(&params, &raw_nodes, &stages, &shapes);
+        let param_set: BTreeSet<String> = params.iter().map(|(n, _)| n.clone()).collect();
+        let memory_plan = plan_graph_memory(&stages, &param_set, &return_var);
         graphs.push(CompiledTensorGraph {
             fn_name: f.name.clone(),
             params,
@@ -481,6 +486,7 @@ pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
             raw_nodes,
             stages,
             roofline,
+            memory_plan,
         });
     }
     graphs
@@ -1112,6 +1118,7 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
         r.rtx4090_t_min_ms,
         r.tpu_v5e_t_min_ms,
     ));
+    out.push_str(&g.memory_plan.format_plan_comment());
 
     let ps: Vec<String> = g
         .params
@@ -1313,6 +1320,7 @@ pub fn emit_tensor_graph_cuda(g: &CompiledTensorGraph) -> String {
         r.schedule_class,
         r.rtx4090_t_min_ms,
     );
+    out.push_str(&g.memory_plan.format_plan_comment());
     for (idx, st) in g.stages.iter().enumerate() {
         match st {
             FusedStage::FusedRmsNormQkv { seq, in_dim, q_dim, kv_dim, dtype, weight_dtype, .. } => {
@@ -1448,6 +1456,7 @@ pub fn emit_tensor_graph_msl(g: &CompiledTensorGraph) -> String {
         r.schedule_class,
         r.m4_max_t_min_ms,
     );
+    out.push_str(&g.memory_plan.format_plan_comment());
     for (idx, st) in g.stages.iter().enumerate() {
         match st {
             FusedStage::FusedRmsNormQkv { seq, in_dim, q_dim, kv_dim, dtype, weight_dtype, .. } => {
