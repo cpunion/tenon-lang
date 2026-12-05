@@ -1238,6 +1238,13 @@ def main() -> int:
         python_nogil_data = None
         if args.reuse_python_nogil and args.reuse_python_nogil.exists():
             python_nogil_data = json.loads(args.reuse_python_nogil.read_text())
+        elif args.output_json.exists():
+            try:
+                prev = json.loads(args.output_json.read_text())
+                if isinstance(prev.get("python_nogil"), dict):
+                    python_nogil_data = prev["python_nogil"]
+            except Exception:
+                pass
 
         gpu_mojo_data = None
         if args.reuse_gpu_mojo and args.reuse_gpu_mojo.exists():

@@ -787,6 +787,7 @@ fn emit_llvm_ir_units_inner(
         ("@llvm.maxnum.v4f64", "declare <4 x double> @llvm.maxnum.v4f64(<4 x double>, <4 x double>)\n"),
         ("@llvm.vector.reduce.fadd.v4f32", "declare float @llvm.vector.reduce.fadd.v4f32(float, <4 x float>)\n"),
         ("@llvm.vector.reduce.fadd.v8f32", "declare float @llvm.vector.reduce.fadd.v8f32(float, <8 x float>)\n"),
+        ("@llvm.fma.v2f64", "declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)\n"),
         ("@llvm.vector.reduce.fadd.v4f64", "declare double @llvm.vector.reduce.fadd.v4f64(double, <4 x double>)\n"),
         ("@llvm.vector.reduce.add.v4i32", "declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)\n"),
         ("@llvm.vector.reduce.add.v4i64", "declare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)\n"),
@@ -812,9 +813,9 @@ fn emit_llvm_ir_units_inner(
                 ir.push_str(decl);
             }
         }
-        ir.push_str("declare void @taut_rt_assert_fail(i64) cold\n");
-        ir.push_str("declare void @taut_rt_overflow_trap(i64) cold\n");
-        ir.push_str("declare i64 @taut_rt_panic(i64, i64, i64) cold\n");
+        ir.push_str("declare void @taut_rt_assert_fail(i64) cold noreturn\n");
+        ir.push_str("declare void @taut_rt_overflow_trap(i64) cold noreturn\n");
+        ir.push_str("declare i64 @taut_rt_panic(i64, i64, i64) cold noreturn\n");
         ir.push_str("declare void @taut_trace_push(i64, i64, i64)\n");
         ir.push_str("declare void @taut_trace_pop()\n");
         ir.push_str("declare i64 @taut_rt_print_int(i64)\n");
@@ -844,8 +845,8 @@ fn emit_llvm_ir_units_inner(
         ir.push_str("declare i64 @taut_list_filled(i64, i64, i64)\n");
         ir.push_str("declare i64 @taut_flat_list_filled(i64, i64, ptr)\n");
         ir.push_str("declare i64 @taut_flat_list_push(i64, i64, ptr) cold\n");
-        ir.push_str("declare i64 @taut_flat_pod_list_filled(i64, i64, ptr)\n");
-        ir.push_str("declare i64 @taut_flat_pod_list_push(i64, i64, ptr) cold\n");
+        ir.push_str("declare i64 @taut_flat_pod_list_filled(i64, i64, ptr) nounwind\n");
+        ir.push_str("declare i64 @taut_flat_pod_list_push(i64, i64, ptr) cold nounwind\n");
         ir.push_str("declare i64 @taut_arena_enter()\n");
         ir.push_str("declare void @taut_arena_exit(i64)\n");
         ir.push_str("declare i64 @taut_list_pop_shrink(i64) cold\n");

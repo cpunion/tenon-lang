@@ -588,9 +588,24 @@ impl<'a> LlvmFnGen<'a> {
                     self.code
                         .push_str(&format!("  store i64 {}, ptr {}{}\n", v, slot, dbg));
 
+                    let is_known_flat_pod = name != "_"
+                        && self.fresh_heap_unique_vars.contains(name)
+                        && self.flat_pod_record_list_info(&effective_ty).is_some()
+                        && match &value.kind {
+                            ExprKind::List(_) => true,
+                            ExprKind::Call { callee, args } => {
+                                matches!(&callee.kind, ExprKind::Ident(f) if f == "list_filled")
+                                    && args.len() == 2
+                            }
+                            _ => false,
+                        };
                     self.var_types.insert(name.clone(), effective_ty);
                     self.owned_rc_vars.remove(name);
                     self.borrowed_rc_vars.remove(name);
+                    self.known_flat_pod_list_vars.remove(name);
+                    if is_known_flat_pod {
+                        self.known_flat_pod_list_vars.insert(name.clone());
+                    }
                     if produces_rc {
                         self.owned_rc_vars.insert(name.clone());
                         self.rc_scopes[scope_idx].push((name.clone(), slot));
@@ -760,7 +775,19 @@ impl<'a> LlvmFnGen<'a> {
                                     let fptr = self.fresh_tmp();
                                     let slow_res = self.fresh_tmp();
                                     let res = self.fresh_tmp();
-                                    if is_always_uniq {
+                                    let is_fresh_pod = is_always_uniq
+                                        && self.known_flat_pod_list_vars.contains(name);
+                                    let cached_lc = if is_fresh_pod && nfields > 0 {
+                                        self.flat_pod_push_cache.get(name).cloned()
+                                    } else {
+                                        None
+                                    };
+                                    if is_fresh_pod {
+                                        self.code.push_str(&format!(
+                                            "  {} = inttoptr i64 {} to ptr\n  br label %{}\n",
+                                            obj, xs_val, chk_cap_l
+                                        ));
+                                    } else if is_always_uniq {
                                         self.code.push_str(&format!(
                                             "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 8\n  {} = load i64, ptr {}, align 8, !tbaa !7\n  {} = icmp eq i64 {}, 21\n  br i1 {}, label %{}, label %{}\n",
                                             nz, xs_val, nz, chk_tag_l, slow_l,
@@ -776,18 +803,32 @@ impl<'a> LlvmFnGen<'a> {
                                             chk_tag_l, tp, obj, tag, tp, tok, tag, tok, chk_cap_l, slow_l
                                         ));
                                     }
-                                    self.code.push_str(&format!(
-                                        "{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = getelementptr inbounds i8, ptr {}, i64 24\n  {} = load i64, ptr {}, align 8, !tbaa !12\n  {} = mul i64 {}, {}\n  {} = add i64 {}, {}\n  {} = shl i64 {}, 3\n  {} = icmp ule i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n  {} = mul i64 {}, {}\n",
-                                        chk_cap_l,
-                                        lp, obj, len_v, lp,
-                                        cp, obj, cap_v, cp,
-                                        off_b, len_v, elem_bytes,
-                                        end_b, off_b, elem_bytes,
-                                        cap_b, cap_v,
-                                        cok, end_b, cap_b,
-                                        cok, fast_l, slow_l,
-                                        fast_l, base, obj, elem_off, len_v, nfields
-                                    ));
+                                    let _ = (&off_b, &cap_b);
+                                    if let Some((ref len_slot, ref cap_slot)) = cached_lc {
+                                        self.code.push_str(&format!(
+                                            "{}:\n  {} = load i64, ptr {}, align 8\n  {} = load i64, ptr {}, align 8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = mul i64 {}, {}\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n",
+                                            chk_cap_l,
+                                            len_v, len_slot,
+                                            cap_v, cap_slot,
+                                            cok, len_v, cap_v,
+                                            cok, fast_l, slow_l,
+                                            fast_l,
+                                            elem_off, len_v, nfields,
+                                            base, obj
+                                        ));
+                                    } else {
+                                        self.code.push_str(&format!(
+                                            "{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = getelementptr inbounds i8, ptr {}, i64 24\n  {} = load i64, ptr {}, align 8, !tbaa !12\n  {} = mul i64 {}, {}\n  {} = add i64 {}, {}\n  {} = icmp ule i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n",
+                                            chk_cap_l,
+                                            lp, obj, len_v, lp,
+                                            cp, obj, cap_v, cp,
+                                            elem_off, len_v, nfields,
+                                            end_b, elem_off, nfields,
+                                            cok, end_b, cap_v,
+                                            cok, fast_l, slow_l,
+                                            fast_l, base, obj
+                                        ));
+                                    }
                                     for (fi, fv) in fvals.iter().enumerate() {
                                         let widx = if fi == 0 {
                                             elem_off.clone()
@@ -805,23 +846,55 @@ impl<'a> LlvmFnGen<'a> {
                                             dp, base, widx, fv, dp
                                         ));
                                     }
-                                    self.code.push_str(&format!(
-                                        "  {} = add nsw i64 {}, 1\n  store i64 {}, ptr {}, align 8, !tbaa !8\n  br label %{}\n{}:\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
-                                        nlen, len_v, nlen, lp, done_l,
-                                        slow_l, fptr, nfields, vslot
-                                    ));
-                                    for (fi, fv) in fvals.iter().enumerate() {
-                                        let sp = self.fresh_tmp();
+                                    if let Some((ref len_slot, ref cap_slot)) = cached_lc {
                                         self.code.push_str(&format!(
-                                            "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !10\n",
-                                            sp, fptr, fi, fv, sp
+                                            "  {} = add nsw i64 {}, 1\n  store i64 {}, ptr {}, align 8\n  br label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  store i64 {}, ptr {}, align 8, !tbaa !8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
+                                            nlen, len_v, nlen, len_slot, done_l,
+                                            slow_l, lp, obj, len_v, lp,
+                                            fptr, nfields, vslot
+                                        ));
+                                        for (fi, fv) in fvals.iter().enumerate() {
+                                            let sp = self.fresh_tmp();
+                                            self.code.push_str(&format!(
+                                                "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !10\n",
+                                                sp, fptr, fi, fv, sp
+                                            ));
+                                        }
+                                        let sobj = self.fresh_tmp();
+                                        let slp = self.fresh_tmp();
+                                        let slen = self.fresh_tmp();
+                                        let scp = self.fresh_tmp();
+                                        let scap_w = self.fresh_tmp();
+                                        let scap_e = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = call i64 @taut_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  store i64 {}, ptr {}, align 8\n  {} = getelementptr inbounds i8, ptr {}, i64 24\n  {} = load i64, ptr {}, align 8, !tbaa !12\n  {} = udiv i64 {}, {}\n  store i64 {}, ptr {}, align 8\n  br label %{}\n{}:\n  {} = phi i64 [ {}, %{} ], [ {}, %{} ]\n",
+                                            slow_res, xs_val, elem_bytes, fptr,
+                                            sobj, slow_res,
+                                            slp, sobj, slen, slp, slen, len_slot,
+                                            scp, sobj, scap_w, scp,
+                                            scap_e, scap_w, nfields, scap_e, cap_slot,
+                                            done_l,
+                                            done_l, res, xs_val, fast_l, slow_res, slow_l
+                                        ));
+                                    } else {
+                                        self.code.push_str(&format!(
+                                            "  {} = add nsw i64 {}, 1\n  store i64 {}, ptr {}, align 8, !tbaa !8\n  br label %{}\n{}:\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
+                                            nlen, len_v, nlen, lp, done_l,
+                                            slow_l, fptr, nfields, vslot
+                                        ));
+                                        for (fi, fv) in fvals.iter().enumerate() {
+                                            let sp = self.fresh_tmp();
+                                            self.code.push_str(&format!(
+                                                "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !10\n",
+                                                sp, fptr, fi, fv, sp
+                                            ));
+                                        }
+                                        self.code.push_str(&format!(
+                                            "  {} = call i64 @taut_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n  br label %{}\n{}:\n  {} = phi i64 [ {}, %{} ], [ {}, %{} ]\n",
+                                            slow_res, xs_val, elem_bytes, fptr, done_l,
+                                            done_l, res, xs_val, fast_l, slow_res, slow_l
                                         ));
                                     }
-                                    self.code.push_str(&format!(
-                                        "  {} = call i64 @taut_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n  br label %{}\n{}:\n  {} = phi i64 [ {}, %{} ], [ {}, %{} ]\n",
-                                        slow_res, xs_val, elem_bytes, fptr, done_l,
-                                        done_l, res, xs_val, fast_l, slow_res, slow_l
-                                    ));
                                     res
                                 } else {
                                     self.slot_id += 1;
@@ -2341,12 +2414,67 @@ impl<'a> LlvmFnGen<'a> {
                     let ex = self.fresh_lbl("wexit");
                     let prev_unique_vars = self.always_unique_vars.clone();
                     let prev_unique_fields = self.always_unique_fields.clone();
+                    let prev_flat_pod_cache = self.flat_pod_push_cache.clone();
+
+                    // Loop-level `(len, cap_elems)` register cache for fresh unique Flat POD lists
+                    // whose only use inside `while` is `xs = push(xs, PodLit { ... })` (no reads in
+                    // `cond`, no reads/escapes/returns/breaks in `body`). Promotes `obj->len` and
+                    // `obj->cap` out of heap memory into SSA registers across all iterations!
+                    let mut cached_flat_pods: Vec<(String, String, String)> = Vec::new();
+                    for v in self.known_flat_pod_list_vars.clone() {
+                        if !self.always_unique_vars.contains(&v)
+                            || self.inout_vars.contains(&v)
+                            || !self.var_ptrs.contains_key(&v)
+                            || self.flat_pod_push_cache.contains_key(&v)
+                        {
+                            continue;
+                        }
+                        let Some(pod_lay) = self
+                            .var_types
+                            .get(&v)
+                            .and_then(|t| self.flat_pod_record_list_info(t))
+                        else {
+                            continue;
+                        };
+                        let nfields = pod_lay.fields.len();
+                        if nfields == 0
+                            || count_ident_occurrences_expr(cond, &v) != 0
+                            || !block_only_pushes_pod_record_lit(body, &v)
+                        {
+                            continue;
+                        }
+                        self.slot_id += 1;
+                        let len_slot = format!("%fpod_len_{}", self.slot_id);
+                        let cap_slot = format!("%fpod_cap_{}", self.slot_id);
+                        self.entry_allocas.push_str(&format!(
+                            "  {} = alloca i64, align 8\n  {} = alloca i64, align 8\n",
+                            len_slot, cap_slot
+                        ));
+                        let init_xs = self.load_ident_val(&v)?;
+                        let init_obj = self.fresh_tmp();
+                        let init_lp = self.fresh_tmp();
+                        let init_len = self.fresh_tmp();
+                        let init_cp = self.fresh_tmp();
+                        let init_cap_w = self.fresh_tmp();
+                        let init_cap_e = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  store i64 {}, ptr {}, align 8\n  {} = getelementptr inbounds i8, ptr {}, i64 24\n  {} = load i64, ptr {}, align 8, !tbaa !12\n  {} = udiv i64 {}, {}\n  store i64 {}, ptr {}, align 8\n",
+                            init_obj, init_xs,
+                            init_lp, init_obj, init_len, init_lp, init_len, len_slot,
+                            init_cp, init_obj, init_cap_w, init_cp,
+                            init_cap_e, init_cap_w, nfields, init_cap_e, cap_slot
+                        ));
+                        self.flat_pod_push_cache
+                            .insert(v.clone(), (len_slot.clone(), cap_slot.clone()));
+                        cached_flat_pods.push((v, len_slot, cap_slot));
+                    }
 
                     if !hoist_vars.is_empty() || !hoist_fields.is_empty() {
                         let prehdr = self.fresh_lbl("wpre");
                         let mut e_temps = Vec::new();
                         let ec = self.lower_expr_borrowed(cond, &mut e_temps)?;
                         if self.terminated {
+                            self.flat_pod_push_cache = prev_flat_pod_cache;
                             break;
                         }
                         self.flush_temps(&e_temps);
@@ -2418,6 +2546,7 @@ impl<'a> LlvmFnGen<'a> {
                         if self.terminated {
                             self.always_unique_vars = prev_unique_vars;
                             self.always_unique_fields = prev_unique_fields;
+                            self.flat_pod_push_cache = prev_flat_pod_cache;
                             break;
                         }
                         self.flush_temps(&ctemps);
@@ -2431,6 +2560,7 @@ impl<'a> LlvmFnGen<'a> {
                         let mut ctemps = Vec::new();
                         let c = self.lower_expr_borrowed(cond, &mut ctemps)?;
                         if self.terminated {
+                            self.flat_pod_push_cache = prev_flat_pod_cache;
                             break;
                         }
                         self.flush_temps(&ctemps);
@@ -2451,6 +2581,7 @@ impl<'a> LlvmFnGen<'a> {
                     self.loop_stack.pop();
                     self.always_unique_vars = prev_unique_vars;
                     self.always_unique_fields = prev_unique_fields;
+                    self.flat_pod_push_cache = prev_flat_pod_cache;
                     if !self.terminated {
                         if self.cur_fn_preemptible {
                             let pf = self.fresh_tmp();
@@ -2466,6 +2597,16 @@ impl<'a> LlvmFnGen<'a> {
                     }
                     self.terminated = false;
                     self.code.push_str(&format!("{}:\n", ex));
+                    for (v, len_slot, _cap_slot) in &cached_flat_pods {
+                        let ex_xs = self.load_ident_val(v)?;
+                        let ex_obj = self.fresh_tmp();
+                        let ex_lp = self.fresh_tmp();
+                        let ex_len = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8\n  store i64 {}, ptr {}, align 8, !tbaa !8\n",
+                            ex_obj, ex_xs, ex_lp, ex_obj, ex_len, len_slot, ex_len, ex_lp
+                        ));
+                    }
                 }
                 Stmt::Expr { expr, .. } => {
                     last = self.lower_expr_discarded(expr)?;
