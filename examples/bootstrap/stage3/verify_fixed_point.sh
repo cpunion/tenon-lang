@@ -154,7 +154,30 @@ pub fn main() Int {
     let clo_res = apply_once(add_off, 32)
     assert clo_res == 42
 
-    let _ = println("Stage-4 Native Target (ADTs+Generics+Closures+SelectiveImport+L0): " ++ int_to_text(r + range_sum + cnt + shape_score(c) + shape_score(rc)))
+    // Atomic `mutate`, `phase(p)`, and LIFO `defer` cleanup blocks
+    var trace = 0
+    mutate p {
+        p.x = 20
+        p.y = 22
+    }
+    phase(p) {
+        trace = p.x + p.y
+    }
+    assert trace == 42
+    var lifo = 0
+    if true {
+        defer {
+            lifo = lifo * 10 + 1
+        }
+        defer {
+            lifo = lifo * 10 + 2
+        }
+        lifo = 3
+    }
+    // Execution order: lifo=3 -> second defer (32) -> first defer (321)
+    assert lifo == 321
+
+    let _ = println("Stage-4 Native Target (ADTs+Generics+Closures+SelectiveImport+Mutate+Phase+Defer+L0): " ++ int_to_text(r + range_sum + cnt + shape_score(c) + shape_score(rc)))
     return 0
 }
 EOF

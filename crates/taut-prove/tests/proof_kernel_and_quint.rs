@@ -195,6 +195,24 @@ impl StateMachine for CounterProto {
 
 #[test]
 fn mir_hybrid_summary_reports_exact_coverage_percentage() {
+    let synthetic = taut_prove::HybridVerifySummary {
+        mir_proved: 3,
+        mir_refuted: 1,
+        mir_unknown: 0,
+        mir_unsupported_fallback: 1,
+        ..Default::default()
+    };
+    assert_eq!(synthetic.total_checked(), 5);
+    assert!((synthetic.mir_coverage_pct() - 80.0).abs() < 1e-6);
+
+    let has_z3 = std::process::Command::new("z3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_z3 {
+        return;
+    }
+
     let src = r#"
 pub pure fn double_pos(x Int) Int
     requires x >= 0 && x <= 1000

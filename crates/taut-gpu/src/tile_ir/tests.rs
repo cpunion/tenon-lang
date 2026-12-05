@@ -720,9 +720,11 @@ fn tile_ir_generated_metal_rmsnorm_header_is_byte_exact() {
     if std::env::var("TAUT_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
         std::fs::write(&hdr_path, &expected).expect("write generated tile_rmsnorm_generated.h");
     }
-    let actual = std::fs::read_to_string(&hdr_path).unwrap_or_else(|e| {
-        panic!("missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1", hdr_path.display(), e)
-    });
+    let actual = std::fs::read_to_string(&hdr_path)
+        .unwrap_or_else(|e| {
+            panic!("missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1", hdr_path.display(), e)
+        })
+        .replace("\r\n", "\n");
     assert_eq!(
         actual, expected,
         "`std/gpu/metal/tile_rmsnorm_generated.h` drifted from `emit_tile_rmsnorm_objc_header` (must be zero-hand-edit)"
@@ -754,9 +756,11 @@ fn tile_ir_generated_metal_q4_0_gemv_header_is_byte_exact() {
     if std::env::var("TAUT_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
         std::fs::write(&hdr_path, &expected).expect("write generated tile_q4_0_gemv_generated.h");
     }
-    let actual = std::fs::read_to_string(&hdr_path).unwrap_or_else(|e| {
-        panic!("missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1", hdr_path.display(), e)
-    });
+    let actual = std::fs::read_to_string(&hdr_path)
+        .unwrap_or_else(|e| {
+            panic!("missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1", hdr_path.display(), e)
+        })
+        .replace("\r\n", "\n");
     assert_eq!(
         actual, expected,
         "`std/gpu/metal/tile_q4_0_gemv_generated.h` drifted from `emit_tile_q4_0_gemv_objc_header` (must be zero-hand-edit)"
