@@ -125,11 +125,11 @@ pub pure fn json_obj_set(obj JsonValue, key Text, val JsonValue) JsonValue {
 pub pure fn json_get(v JsonValue, key Text) Option[JsonValue] {
     match v {
         JObj(entries) => {
+            let n = entries.len()
             var i = 0
-            while i < entries.len() {
-                let e = entries[i]
-                if e.key == key {
-                    return Some(e.val)
+            while i < n {
+                if entries[i].key == key {
+                    return Some(entries[i].val)
                 }
                 i += 1
             }
@@ -272,8 +272,9 @@ impl JsonValue {
             JObj(entries) => {
                 var next List[JsonEntry] = entries
                 self = JNull
+                let n = next.len()
                 var i = 0
-                while i < next.len() {
+                while i < n {
                     if next[i].key == key {
                         next[i] = JsonEntry { key = key, val = val }
                         self = JObj(next)
@@ -337,10 +338,21 @@ pub pure fn json_write_escaped(b builder.TextBuilder, s Text) {
     var run_start = 0
     var i = 0
     while i < n {
+        while i + 16 <= n {
+            let m = simd_bytes_cmpeq_mask16(s, i, 34) | simd_bytes_cmpeq_mask16(s, i, 92) | simd_bytes_cmplt_mask16(s, i, 32)
+            if m != 0 {
+                i += ctz(m)
+                break
+            }
+            i += 16
+        }
+        if i >= n {
+            break
+        }
         let ch = byte_at(s, i)
-        if ch == 34 || ch == 92 || ch == 10 || ch == 13 || ch == 9 || (ch >= 0 && ch < 32) {
+        if ch == 34 || ch == 92 || (ch >= 0 && ch < 32) {
             if i > run_start {
-                b.push(str_slice(s, run_start, i))
+                buf_push_slice(b.handle, s, run_start, i)
             }
             if ch == 34 {
                 b.push("\\\"")
@@ -368,7 +380,7 @@ pub pure fn json_write_escaped(b builder.TextBuilder, s Text) {
             b.push(s)
         }
     } else if n > run_start {
-        b.push(str_slice(s, run_start, n))
+        buf_push_slice(b.handle, s, run_start, n)
     }
 }
 
@@ -385,7 +397,7 @@ pub pure fn json_write_value(b builder.TextBuilder, v JsonValue) {
             }
         }
         JInt(n) => {
-            b.push(n.to_text())
+            text.buf_push_int(b.handle, n)
         }
         JFloat(f) => {
             let s = float_to_text(f)
@@ -413,16 +425,16 @@ pub pure fn json_write_value(b builder.TextBuilder, v JsonValue) {
         }
         JObj(entries) => {
             b.push_byte(123)
+            let n = entries.len()
             var i = 0
-            while i < entries.len() {
+            while i < n {
                 if i > 0 {
                     b.push_byte(44)
                 }
-                let e = entries[i]
                 b.push_byte(34)
-                json_write_escaped(b, e.key)
+                json_write_escaped(b, entries[i].key)
                 b.push("\":")
-                json_write_value(b, e.val)
+                json_write_value(b, entries[i].val)
                 i += 1
             }
             b.push_byte(125)
@@ -463,15 +475,26 @@ pure fn json_push_codepoint_utf8(b builder.TextBuilder, cp types.NonNegative) {
     }
 }
 
-pure fn json_unescape_known(raw Text) Text {
-    let n = raw.len()
+@cold
+pure fn json_unescape_range(raw Text, start Int, end Int) Text {
     let b = builder.TextBuilder.new()
-    var run_start = 0
-    var i = 0
-    while i < n {
-        if byte_at(raw, i) == 92 && i + 1 < n {
+    var run_start = start
+    var i = start
+    while i < end {
+        while i + 16 <= end {
+            let m = simd_bytes_cmpeq_mask16(raw, i, 92)
+            if m != 0 {
+                i += ctz(m)
+                break
+            }
+            i += 16
+        }
+        if i >= end {
+            break
+        }
+        if byte_at(raw, i) == 92 && i + 1 < end {
             if i > run_start {
-                b.push(str_slice(raw, run_start, i))
+                buf_push_slice(b.handle, raw, run_start, i)
             }
             let esc = byte_at(raw, i + 1)
             if esc == 110 {
@@ -498,7 +521,7 @@ pure fn json_unescape_known(raw Text) Text {
             } else if esc == 102 {
                 b.push_byte(12)
                 i += 2
-            } else if esc == 117 && i + 5 < n {
+            } else if esc == 117 && i + 5 < end {
                 let h0 = types.parse_hex_digit_raw(byte_at(raw, i + 2))
                 let h1 = types.parse_hex_digit_raw(byte_at(raw, i + 3))
                 let h2 = types.parse_hex_digit_raw(byte_at(raw, i + 4))
@@ -524,8 +547,8 @@ pure fn json_unescape_known(raw Text) Text {
             i += 1
         }
     }
-    if n > run_start {
-        b.push(str_slice(raw, run_start, n))
+    if end > run_start {
+        buf_push_slice(b.handle, raw, run_start, end)
     }
     b.finish()
 }
@@ -533,17 +556,41 @@ pure fn json_unescape_known(raw Text) Text {
 pub pure fn json_unescape(raw Text) Text {
     let n = raw.len()
     var k = 0
+    while k + 16 <= n {
+        if simd_bytes_cmpeq_mask16(raw, k, 92) != 0 {
+            return json_unescape_range(raw, 0, n)
+        }
+        k += 16
+    }
     while k < n {
         if byte_at(raw, k) == 92 {
-            return json_unescape_known(raw)
+            return json_unescape_range(raw, 0, n)
         }
         k += 1
     }
     raw
 }
 
+@inline
 pure fn json_skip_ws_cursor(src Text, n Int, inout pos Int) {
+    if pos < n && byte_at(src, pos) > 32 {
+        return
+    }
     while pos < n {
+        if pos + 16 <= n && byte_at(src, pos) == 32 {
+            let m = simd_bytes_cmpeq_mask16(src, pos, 32)
+            if m == 65535 {
+                pos += 16
+                continue
+            }
+            let non_sp = 65535 ^ m
+            if non_sp != 0 {
+                pos += ctz(non_sp)
+            }
+        }
+        if pos >= n {
+            return
+        }
         let b = byte_at(src, pos)
         if b == 32 || b == 9 || b == 10 || b == 13 {
             pos += 1
@@ -563,6 +610,17 @@ pure fn json_parse_string_cursor(src Text, n Int, inout pos Int, inout err_pos I
     var i = start
     var has_esc = false
     while i < n {
+        while i + 16 <= n {
+            let m = simd_bytes_cmpeq_mask16(src, i, 34) | simd_bytes_cmpeq_mask16(src, i, 92)
+            if m != 0 {
+                i += ctz(m)
+                break
+            }
+            i += 16
+        }
+        if i >= n {
+            break
+        }
         let b = byte_at(src, i)
         if b == 92 {
             if i + 1 >= n {
@@ -576,11 +634,10 @@ pure fn json_parse_string_cursor(src Text, n Int, inout pos Int, inout err_pos I
         }
         if b == 34 {
             pos = i + 1
-            let raw = str_slice(src, start, i)
             if has_esc {
-                return json_unescape_known(raw)
+                return json_unescape_range(src, start, i)
             }
-            return raw
+            return str_slice(src, start, i)
         }
         i += 1
     }
@@ -603,17 +660,23 @@ pure fn json_parse_number_cursor(src Text, n Int, inout pos Int, inout err_pos I
         return JNull
     }
     var acc = 0
+    var nb = -1
     while i < n {
         let b = byte_at(src, i)
         if b >= 48 && b <= 57 {
             acc = acc * 10 + (b - 48)
             i += 1
         } else {
+            nb = b
             break
         }
     }
+    if nb != 46 && nb != 101 && nb != 69 {
+        pos = i
+        return if neg { JInt(-acc) } else { JInt(acc) }
+    }
     var is_float = false
-    if i < n && byte_at(src, i) == 46 {
+    if i < n && nb == 46 {
         is_float = true
         i += 1
         if i >= n || !types.is_digit_byte(byte_at(src, i)) {

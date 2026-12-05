@@ -38,6 +38,39 @@ pure fn buf_push_u8_digits(b Int, val Int, pad_eight Bool) {
     }
 }
 
+/// Writes base-10 integer digits directly into a `TextBuilder` handle with zero temporary `Text` allocation.
+pub pure fn buf_push_int(b Int, n Int) {
+    if n >= 0 && n < 10 {
+        buf_push_byte(b, 48 + n)
+        return
+    }
+    if n == -9223372036854775807 - 1 {
+        buf_push_str(b, "-9223372036854775808")
+        return
+    }
+    var v = n
+    if v < 0 {
+        buf_push_byte(b, 45)
+        v = -v
+    }
+    if v < 100000000 {
+        buf_push_u8_digits(b, v, false)
+    } else if v < 10000000000000000 {
+        let hi = v / 100000000
+        let lo = v - hi * 100000000
+        buf_push_u8_digits(b, hi, false)
+        buf_push_u8_digits(b, lo, true)
+    } else {
+        let top = v / 10000000000000000
+        let rem = v - top * 10000000000000000
+        let mid = rem / 100000000
+        let lo = rem - mid * 100000000
+        buf_push_u8_digits(b, top, false)
+        buf_push_u8_digits(b, mid, true)
+        buf_push_u8_digits(b, lo, true)
+    }
+}
+
 pub pure fn int_to_text(n Int) Text {
     if n >= 0 && n < 10 {
         return match n {
@@ -194,6 +227,45 @@ impl Text {
         str_slice_checked(self, s_ok, e_ok)
     }
 
+    pub pure fn find_byte(self, target Int) Option[types.NonNegative] {
+        let slen = len(self)
+        var i = 0
+        while i + 16 <= slen {
+            let m = simd_bytes_cmpeq_mask16(self, i, target)
+            if m != 0 {
+                return Some(types.clamp_non_neg(i + ctz(m)))
+            }
+            i += 16
+        }
+        while i < slen {
+            if byte_at(self, i) == target {
+                return Some(types.clamp_non_neg(i))
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn count_byte(self, target Int) types.NonNegative {
+        let slen = len(self)
+        var i = 0
+        var total = 0
+        while i + 16 <= slen {
+            let m = simd_bytes_cmpeq_mask16(self, i, target)
+            if m != 0 {
+                total += popcnt(m)
+            }
+            i += 16
+        }
+        while i < slen {
+            if byte_at(self, i) == target {
+                total += 1
+            }
+            i += 1
+        }
+        types.clamp_non_neg(total)
+    }
+
     pub pure fn find_from(self, needle Text, start types.NonNegative) Option[types.NonNegative] {
         let slen = len(self)
         let nlen = len(needle)
@@ -210,21 +282,45 @@ impl Text {
         var i = start
         let limit = slen - nlen
         while i <= limit {
-            if byte_at(self, i) == first {
-                var matched = true
-                var j = 1
-                while j < nlen {
-                    if byte_at(self, i + j) != byte_at(needle, j) {
-                        matched = false
-                        break
+            if i + 16 <= slen {
+                var m = simd_bytes_cmpeq_mask16(self, i, first)
+                while m != 0 {
+                    let cand = i + ctz(m)
+                    if cand > limit {
+                        return None
                     }
-                    j += 1
+                    var matched = true
+                    var j = 1
+                    while j < nlen {
+                        if byte_at(self, cand + j) != byte_at(needle, j) {
+                            matched = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if matched {
+                        return Some(types.clamp_non_neg(cand))
+                    }
+                    m = m & (m - 1)
                 }
-                if matched {
-                    return Some(types.clamp_non_neg(i))
+                i += 16
+            } else {
+                if byte_at(self, i) == first {
+                    var matched = true
+                    var j = 1
+                    while j < nlen {
+                        if byte_at(self, i + j) != byte_at(needle, j) {
+                            matched = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if matched {
+                        return Some(types.clamp_non_neg(i))
+                    }
                 }
+                i += 1
             }
-            i += 1
         }
         None
     }

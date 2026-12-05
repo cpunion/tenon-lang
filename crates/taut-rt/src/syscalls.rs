@@ -92,6 +92,22 @@ pub extern "C" fn taut_buf_push_str(handle: i64, s: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn taut_buf_push_slice(handle: i64, s: i64, start: i64, end: i64) -> i64 {
+    let bytes = read_text_bytes(s);
+    let len = bytes.len();
+    let st = if start < 0 { 0 } else { (start as usize).min(len) };
+    let en = if end < 0 { 0 } else { (end as usize).min(len) };
+    if let Some(buf) = buf_table().lock().unwrap().get_mut(&handle) {
+        if en > st {
+            buf.extend_from_slice(&bytes[st..en]);
+        }
+        buf.len() as i64
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn taut_buf_push_byte(handle: i64, b: i64) -> i64 {
     if let Some(buf) = buf_table().lock().unwrap().get_mut(&handle) {
         buf.push((b & 0xFF) as u8);

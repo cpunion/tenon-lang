@@ -85,6 +85,7 @@ impl JitProgram {
         jit_builder.symbol("taut_str_concat", syscalls::taut_str_concat as *const u8);
         jit_builder.symbol("taut_buf_new", syscalls::taut_buf_new as *const u8);
         jit_builder.symbol("taut_buf_push_str", syscalls::taut_buf_push_str as *const u8);
+        jit_builder.symbol("taut_buf_push_slice", syscalls::taut_buf_push_slice as *const u8);
         jit_builder.symbol("taut_buf_push_byte", syscalls::taut_buf_push_byte as *const u8);
         jit_builder.symbol("taut_buf_finish", syscalls::taut_buf_finish as *const u8);
         jit_builder.symbol("taut_int_to_float", syscalls::taut_int_to_float as *const u8);

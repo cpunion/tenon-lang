@@ -383,6 +383,7 @@ pub const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     // 1b. O(n) Byte buffer primitives (4)
     CoreSyscallSpec { taut_name: "buf_new", c_symbol: "taut_buf_new", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { taut_name: "buf_push_str", c_symbol: "taut_buf_push_str", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { taut_name: "buf_push_slice", c_symbol: "taut_buf_push_slice", arity: 4, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { taut_name: "buf_push_byte", c_symbol: "taut_buf_push_byte", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { taut_name: "buf_finish", c_symbol: "taut_buf_finish", arity: 1, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     // 1c. Minimal IEEE-754 Float64 primitives (6)

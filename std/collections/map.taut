@@ -1,8 +1,10 @@
 // Taut Standard Library — Layer 1: std/collections/map.taut
-// High-performance generic O(1) amortized Compact Open-Addressing Hash Map `Map[K Hash + Eq, V]`:
+// World-class generic O(1) amortized 16-Way SIMD SwissTable Hash Map `Map[K Hash + Eq, V]`:
+//   - 16-byte `UInt8x16` SIMD control-byte probing (`simd_bytes_cmpeq_mask16` + hardware `ctz`, 16-byte mirror tail)
+//   - 87.5% max load factor (`7/8`) with triangular probing over power-of-2 capacities (`>= 16`)
 //   - Monomorphized per concrete `(K, V)` pair with exact Perceus `rc_mask` (zero boxing, zero dispatch overhead)
-//   - Power-of-2 bucket index table (`& mask`, zero modulo), max 70% load factor
 //   - Dense SoA storage (`keys: List[K]`, `vals: List[V]`, `hashes: List[Int]`) with O(1) swap-remove
+//   - Zero `hashes[idx]` cache miss on lookups (7-bit H2 fingerprint in L1/L2-resident `ctrl` filters 99.2% of collisions)
 //   - Zero `Option` boxing in `has`/`contains_key`/`get_or` and zero discarded `Some` boxes in `remove`
 //   - Zero entry copying on `rehash`, O(1) COW `keys()` / `values()`, O(1) in-place `set`/`insert`/`remove` via Perceus `rc == 1`
 //   - Z3-verified `NonNegative` `count` / `used` invariants!
@@ -14,14 +16,16 @@ import std.text.text
 import std.mem
 
 pub record Map[K ops.Hash + ops.Eq, V] {
-    /// Open-addressing power-of-2 hash index table (4B Int32): -1 = empty, -2 = tombstone, >= 0 = dense slot index
+    /// 16-way SwissTable SIMD control bytes (`cap + 16` with 16-byte mirror tail): 128 = empty, 254 = deleted, 0..127 = H2
+    ctrl    Bytes
+    /// Open-addressing power-of-2 bucket index table (4B Int32): >= 0 = dense slot index
     buckets List[Int32]
     /// Dense SoA key storage (always `keys.len() == count`)
     keys    List[K]
     /// Dense SoA value storage parallel to `keys`
     vals    List[V]
-    /// Cached 63-bit hashes parallel to `keys` / `vals`
-    hashes  List[Int]
+    /// O(1) dense-index -> bucket-slot reverse index (4B Int32) for zero-probe swap-remove
+    back    List[Int32]
     /// Number of live key/value pairs
     count   types.NonNegative
     /// Number of occupied buckets (live + tombstones)
@@ -32,14 +36,14 @@ pub record Map[K ops.Hash + ops.Eq, V] {
 
 @mem.no_heap
 pub pure fn map_next_pow2_cap(min_cap types.NonNegative) types.Positive
-ensures result >= 8
+ensures result >= 16
 {
-    var cap = 8
+    var cap = 16
     while cap < min_cap {
         cap = cap * 2
     }
-    if cap < 8 {
-        return 8
+    if cap < 16 {
+        return 16
     }
     cap
 }
@@ -173,12 +177,13 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         let empty_buckets List[Int32] = []
         let empty_keys List[K] = []
         let empty_vals List[V] = []
-        let empty_hashes List[Int] = []
+        let empty_back List[Int32] = []
         Map {
+            ctrl = bytes_new(0),
             buckets = empty_buckets,
             keys = empty_keys,
             vals = empty_vals,
-            hashes = empty_hashes,
+            back = empty_back,
             count = 0,
             used = 0,
             seed = 0
@@ -190,12 +195,13 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         let empty_buckets List[Int32] = []
         let empty_keys List[K] = []
         let empty_vals List[V] = []
-        let empty_hashes List[Int] = []
+        let empty_back List[Int32] = []
         Map {
+            ctrl = bytes_new(0),
             buckets = empty_buckets,
             keys = empty_keys,
             vals = empty_vals,
-            hashes = empty_hashes,
+            back = empty_back,
             count = 0,
             used = 0,
             seed = if seed == 0 { 1 } else { seed }
@@ -207,18 +213,19 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         Map[K, V].with_seed(map_random_seed())
     }
 
-    /// Pre-allocates enough power-of-2 buckets for `expected_items` at <= 70% load factor (zero rehashes).
+    /// Pre-allocates enough power-of-2 buckets for `expected_items` at <= 87.5% load factor (zero rehashes).
     pub pure fn with_capacity(expected_items types.NonNegative) Map[K, V] {
-        let needed = types.clamp_non_neg((expected_items * 10) / 7 + 1)
+        let needed = types.clamp_non_neg((expected_items * 8) / 7 + 1)
         let cap = map_next_pow2_cap(needed)
         let empty_keys List[K] = []
         let empty_vals List[V] = []
-        let empty_hashes List[Int] = []
+        let empty_back List[Int32] = []
         Map {
+            ctrl = bytes_filled(cap + 16, 128),
             buckets = list_filled(cap, -1 as Int32),
             keys = empty_keys,
             vals = empty_vals,
-            hashes = empty_hashes,
+            back = empty_back,
             count = 0,
             used = 0,
             seed = 0
@@ -244,18 +251,24 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         }
         let mask = cap - 1
         let h = map_mix_hash(key.hash(), self.seed)
-        var slot Int = h & mask
-        var probes = 0
-        while probes < cap {
-            let idx = self.buckets[slot] as Int
-            if idx == -1 {
+        let h2 = (h >> 56) & 127
+        var pos Int = h & mask
+        var step = 0
+        while step < cap {
+            var m = simd_bytes_cmpeq_mask16(self.ctrl, pos, h2)
+            while m != 0 {
+                let slot = (pos + ctz(m)) & mask
+                let idx = self.buckets[slot] as Int
+                if self.keys[idx] == key {
+                    return Some(self.vals[idx])
+                }
+                m = m & (m - 1)
+            }
+            if simd_bytes_cmpeq_mask16(self.ctrl, pos, 128) != 0 {
                 return None
             }
-            if idx >= 0 && self.hashes[idx] == h && self.keys[idx] == key {
-                return Some(self.vals[idx])
-            }
-            slot = (slot + 1) & mask
-            probes += 1
+            step += 16
+            pos = (pos + step) & mask
         }
         None
     }
@@ -268,18 +281,24 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         }
         let mask = cap - 1
         let h = map_mix_hash(key.hash(), self.seed)
-        var slot Int = h & mask
-        var probes = 0
-        while probes < cap {
-            let idx = self.buckets[slot] as Int
-            if idx == -1 {
+        let h2 = (h >> 56) & 127
+        var pos Int = h & mask
+        var step = 0
+        while step < cap {
+            var m = simd_bytes_cmpeq_mask16(self.ctrl, pos, h2)
+            while m != 0 {
+                let slot = (pos + ctz(m)) & mask
+                let idx = self.buckets[slot] as Int
+                if self.keys[idx] == key {
+                    return self.vals[idx]
+                }
+                m = m & (m - 1)
+            }
+            if simd_bytes_cmpeq_mask16(self.ctrl, pos, 128) != 0 {
                 return default
             }
-            if idx >= 0 && self.hashes[idx] == h && self.keys[idx] == key {
-                return self.vals[idx]
-            }
-            slot = (slot + 1) & mask
-            probes += 1
+            step += 16
+            pos = (pos + step) & mask
         }
         default
     }
@@ -292,18 +311,24 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         }
         let mask = cap - 1
         let h = map_mix_hash(key.hash(), self.seed)
-        var slot Int = h & mask
-        var probes = 0
-        while probes < cap {
-            let idx = self.buckets[slot] as Int
-            if idx == -1 {
+        let h2 = (h >> 56) & 127
+        var pos Int = h & mask
+        var step = 0
+        while step < cap {
+            var m = simd_bytes_cmpeq_mask16(self.ctrl, pos, h2)
+            while m != 0 {
+                let slot = (pos + ctz(m)) & mask
+                let idx = self.buckets[slot] as Int
+                if self.keys[idx] == key {
+                    return true
+                }
+                m = m & (m - 1)
+            }
+            if simd_bytes_cmpeq_mask16(self.ctrl, pos, 128) != 0 {
                 return false
             }
-            if idx >= 0 && self.hashes[idx] == h && self.keys[idx] == key {
-                return true
-            }
-            slot = (slot + 1) & mask
-            probes += 1
+            step += 16
+            pos = (pos + step) & mask
         }
         false
     }
@@ -317,19 +342,35 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
     pub pure fn rehash(inout self, target_cap types.NonNegative) {
         let cap = map_next_pow2_cap(target_cap)
         let mask = cap - 1
+        var new_ctrl = bytes_filled(cap + 16, 128)
         var new_buckets = list_filled(cap, -1 as Int32)
-        let total = len(self.hashes)
+        let total = len(self.keys)
         var i = 0
         while i < total {
-            var slot = self.hashes[i] & mask
-            while (new_buckets[slot] as Int) != -1 {
-                slot = (slot + 1) & mask
+            let h = map_mix_hash(self.keys[i].hash(), self.seed)
+            let h2 = (h >> 56) & 127
+            var pos = h & mask
+            var step = 0
+            while step < cap {
+                let em = simd_bytes_cmpeq_mask16(new_ctrl, pos, 128)
+                if em != 0 {
+                    let target = (pos + ctz(em)) & mask
+                    new_ctrl = bytes_set(new_ctrl, target, h2)
+                    if target < 16 {
+                        new_ctrl = bytes_set(new_ctrl, target + cap, h2)
+                    }
+                    new_buckets[target] = i as Int32
+                    self.back[i] = target as Int32
+                    break
+                }
+                step += 16
+                pos = (pos + step) & mask
             }
-            new_buckets[slot] = i as Int32
             i += 1
         }
         let live_ok = types.clamp_non_neg(total)
         mutate self {
+            self.ctrl = new_ctrl
             self.buckets = new_buckets
             self.count = live_ok
             self.used = live_ok
@@ -338,7 +379,7 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
 
     /// Reserves bucket capacity for at least `additional` more entries without rehashing.
     pub pure fn reserve(inout self, additional types.NonNegative) {
-        let needed = types.clamp_non_neg(((self.count + additional) * 10) / 7 + 1)
+        let needed = types.clamp_non_neg(((self.count + additional) * 8) / 7 + 1)
         if needed > len(self.buckets) {
             self.rehash(needed)
         }
@@ -347,9 +388,9 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
     pub pure fn set(inout self, key K, val V) {
         let cur_cap = len(self.buckets)
         if cur_cap == 0 {
-            self.rehash(8)
-        } else if (self.used + 1) * 10 >= cur_cap * 7 {
-            if (self.count + 1) * 2 >= cur_cap {
+            self.rehash(16)
+        } else if (self.used + 1) * 8 > cur_cap * 7 {
+            if (self.count + 1) * 8 > cur_cap * 5 {
                 self.rehash(types.clamp_non_neg(cur_cap * 2))
             } else {
                 self.rehash(cur_cap)
@@ -358,26 +399,45 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         let cap = len(self.buckets)
         let mask = cap - 1
         let h = map_mix_hash(key.hash(), self.seed)
-        var slot Int = h & mask
+        let h2 = (h >> 56) & 127
+        var pos Int = h & mask
         var first_tombstone = -1
-        var probes = 0
-        while probes < cap {
-            let idx = self.buckets[slot] as Int
-            if idx == -1 {
-                let target = if first_tombstone >= 0 { first_tombstone } else { slot }
+        var step = 0
+        while step < cap {
+            var m = simd_bytes_cmpeq_mask16(self.ctrl, pos, h2)
+            while m != 0 {
+                let slot = (pos + ctz(m)) & mask
+                let idx = self.buckets[slot] as Int
+                if self.keys[idx] == key {
+                    self.vals[idx] = val
+                    return
+                }
+                m = m & (m - 1)
+            }
+            let em = simd_bytes_cmpeq_mask16(self.ctrl, pos, 128)
+            if em != 0 {
+                let target = if first_tombstone >= 0 { first_tombstone } else { (pos + ctz(em)) & mask }
                 let new_idx = len(self.keys)
                 if first_tombstone >= 0 {
                     mutate self {
                         self.keys = push(self.keys, key)
                         self.vals = push(self.vals, val)
-                        self.hashes = push(self.hashes, h)
+                        self.back = push(self.back, target as Int32)
+                        self.ctrl = bytes_set(self.ctrl, target, h2)
+                        if target < 16 {
+                            self.ctrl = bytes_set(self.ctrl, target + cap, h2)
+                        }
                         self.count += 1
                     }
                 } else {
                     mutate self {
                         self.keys = push(self.keys, key)
                         self.vals = push(self.vals, val)
-                        self.hashes = push(self.hashes, h)
+                        self.back = push(self.back, target as Int32)
+                        self.ctrl = bytes_set(self.ctrl, target, h2)
+                        if target < 16 {
+                            self.ctrl = bytes_set(self.ctrl, target + cap, h2)
+                        }
                         self.count += 1
                         self.used += 1
                     }
@@ -385,16 +445,14 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
                 self.buckets[target] = new_idx as Int32
                 return
             }
-            if idx == -2 {
-                if first_tombstone < 0 {
-                    first_tombstone = slot
+            if first_tombstone < 0 {
+                let dm = simd_bytes_cmpeq_mask16(self.ctrl, pos, 254)
+                if dm != 0 {
+                    first_tombstone = (pos + ctz(dm)) & mask
                 }
-            } else if self.hashes[idx] == h && self.keys[idx] == key {
-                self.vals[idx] = val
-                return
             }
-            slot = (slot + 1) & mask
-            probes += 1
+            step += 16
+            pos = (pos + step) & mask
         }
     }
 
@@ -402,9 +460,9 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
     pub pure fn insert(inout self, key K, val V) Option[V] {
         let cur_cap = len(self.buckets)
         if cur_cap == 0 {
-            self.rehash(8)
-        } else if (self.used + 1) * 10 >= cur_cap * 7 {
-            if (self.count + 1) * 2 >= cur_cap {
+            self.rehash(16)
+        } else if (self.used + 1) * 8 > cur_cap * 7 {
+            if (self.count + 1) * 8 > cur_cap * 5 {
                 self.rehash(types.clamp_non_neg(cur_cap * 2))
             } else {
                 self.rehash(cur_cap)
@@ -413,26 +471,46 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         let cap = len(self.buckets)
         let mask = cap - 1
         let h = map_mix_hash(key.hash(), self.seed)
-        var slot Int = h & mask
+        let h2 = (h >> 56) & 127
+        var pos Int = h & mask
         var first_tombstone = -1
-        var probes = 0
-        while probes < cap {
-            let idx = self.buckets[slot] as Int
-            if idx == -1 {
-                let target = if first_tombstone >= 0 { first_tombstone } else { slot }
+        var step = 0
+        while step < cap {
+            var m = simd_bytes_cmpeq_mask16(self.ctrl, pos, h2)
+            while m != 0 {
+                let slot = (pos + ctz(m)) & mask
+                let idx = self.buckets[slot] as Int
+                if self.keys[idx] == key {
+                    let prev = self.vals[idx]
+                    self.vals[idx] = val
+                    return Some(prev)
+                }
+                m = m & (m - 1)
+            }
+            let em = simd_bytes_cmpeq_mask16(self.ctrl, pos, 128)
+            if em != 0 {
+                let target = if first_tombstone >= 0 { first_tombstone } else { (pos + ctz(em)) & mask }
                 let new_idx = len(self.keys)
                 if first_tombstone >= 0 {
                     mutate self {
                         self.keys = push(self.keys, key)
                         self.vals = push(self.vals, val)
-                        self.hashes = push(self.hashes, h)
+                        self.back = push(self.back, target as Int32)
+                        self.ctrl = bytes_set(self.ctrl, target, h2)
+                        if target < 16 {
+                            self.ctrl = bytes_set(self.ctrl, target + cap, h2)
+                        }
                         self.count += 1
                     }
                 } else {
                     mutate self {
                         self.keys = push(self.keys, key)
                         self.vals = push(self.vals, val)
-                        self.hashes = push(self.hashes, h)
+                        self.back = push(self.back, target as Int32)
+                        self.ctrl = bytes_set(self.ctrl, target, h2)
+                        if target < 16 {
+                            self.ctrl = bytes_set(self.ctrl, target + cap, h2)
+                        }
                         self.count += 1
                         self.used += 1
                     }
@@ -440,17 +518,14 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
                 self.buckets[target] = new_idx as Int32
                 return None
             }
-            if idx == -2 {
-                if first_tombstone < 0 {
-                    first_tombstone = slot
+            if first_tombstone < 0 {
+                let dm = simd_bytes_cmpeq_mask16(self.ctrl, pos, 254)
+                if dm != 0 {
+                    first_tombstone = (pos + ctz(dm)) & mask
                 }
-            } else if self.hashes[idx] == h && self.keys[idx] == key {
-                let prev = self.vals[idx]
-                self.vals[idx] = val
-                return Some(prev)
             }
-            slot = (slot + 1) & mask
-            probes += 1
+            step += 16
+            pos = (pos + step) & mask
         }
         None
     }
@@ -461,7 +536,7 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         next
     }
 
-    /// O(1) swap-remove: moves the last dense entry into the freed slot, updates its bucket, and shrinks tails directly.
+    /// O(1) swap-remove: moves the last dense entry into the freed slot, updates its bucket via SIMD probing, and shrinks tails directly.
     pub pure fn remove(inout self, key K) Option[V] {
         let cap = len(self.buckets)
         if self.count == 0 || cap == 0 {
@@ -469,51 +544,53 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         }
         let mask = cap - 1
         let h = map_mix_hash(key.hash(), self.seed)
-        var slot Int = h & mask
-        var probes = 0
-        while probes < cap {
-            let idx = self.buckets[slot] as Int
-            if idx == -1 {
+        let h2 = (h >> 56) & 127
+        var pos Int = h & mask
+        var step = 0
+        while step < cap {
+            var m = simd_bytes_cmpeq_mask16(self.ctrl, pos, h2)
+            while m != 0 {
+                let slot = (pos + ctz(m)) & mask
+                let idx = self.buckets[slot] as Int
+                if self.keys[idx] == key {
+                    let old_val = self.vals[idx]
+                    let last_idx = len(self.keys) - 1
+                    mutate self {
+                        self.ctrl = bytes_set(self.ctrl, slot, 254)
+                        if slot < 16 {
+                            self.ctrl = bytes_set(self.ctrl, slot + cap, 254)
+                        }
+                    }
+                    if idx != last_idx {
+                        let last_slot = self.back[last_idx] as Int
+                        self.keys[idx] = self.keys[last_idx]
+                        self.vals[idx] = self.vals[last_idx]
+                        self.back[idx] = last_slot as Int32
+                        self.buckets[last_slot] = idx as Int32
+                    }
+                    if self.count > 0 {
+                        mutate self {
+                            self.keys = list_pop_shrink(self.keys)
+                            self.vals = list_pop_shrink(self.vals)
+                            self.back = list_pop_shrink(self.back)
+                            self.count -= 1
+                        }
+                    } else {
+                        mutate self {
+                            self.keys = list_pop_shrink(self.keys)
+                            self.vals = list_pop_shrink(self.vals)
+                            self.back = list_pop_shrink(self.back)
+                        }
+                    }
+                    return Some(old_val)
+                }
+                m = m & (m - 1)
+            }
+            if simd_bytes_cmpeq_mask16(self.ctrl, pos, 128) != 0 {
                 return None
             }
-            if idx >= 0 && self.hashes[idx] == h && self.keys[idx] == key {
-                let old_val = self.vals[idx]
-                let last_idx = len(self.keys) - 1
-                self.buckets[slot] = -2 as Int32
-                if idx != last_idx {
-                    let last_h = self.hashes[last_idx]
-                    self.keys[idx] = self.keys[last_idx]
-                    self.vals[idx] = self.vals[last_idx]
-                    self.hashes[idx] = last_h
-                    var b = last_h & mask
-                    var bp = 0
-                    while bp < cap {
-                        if (self.buckets[b] as Int) == last_idx {
-                            self.buckets[b] = idx as Int32
-                            break
-                        }
-                        b = (b + 1) & mask
-                        bp += 1
-                    }
-                }
-                if self.count > 0 {
-                    mutate self {
-                        self.keys = list_pop_shrink(self.keys)
-                        self.vals = list_pop_shrink(self.vals)
-                        self.hashes = list_pop_shrink(self.hashes)
-                        self.count -= 1
-                    }
-                } else {
-                    mutate self {
-                        self.keys = list_pop_shrink(self.keys)
-                        self.vals = list_pop_shrink(self.vals)
-                        self.hashes = list_pop_shrink(self.hashes)
-                    }
-                }
-                return Some(old_val)
-            }
-            slot = (slot + 1) & mask
-            probes += 1
+            step += 16
+            pos = (pos + step) & mask
         }
         None
     }
@@ -541,7 +618,6 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         let n = len(self.keys)
         var new_keys List[K] = []
         var new_vals List[V] = []
-        var new_hashes List[Int] = []
         var i = 0
         while i < n {
             let k = self.keys[i]
@@ -549,25 +625,26 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
             if pred(k, v) {
                 new_keys = push(new_keys, k)
                 new_vals = push(new_vals, v)
-                new_hashes = push(new_hashes, self.hashes[i])
             }
             i += 1
         }
         let keep = types.clamp_non_neg(len(new_keys))
+        let new_back = list_filled(keep, 0 as Int32)
         mutate self {
             self.keys = new_keys
             self.vals = new_vals
-            self.hashes = new_hashes
+            self.back = new_back
             self.count = keep
             self.used = keep
         }
         if keep == 0 {
             let empty_buckets List[Int32] = []
             mutate self {
+                self.ctrl = bytes_new(0)
                 self.buckets = empty_buckets
             }
         } else {
-            let needed = types.clamp_non_neg((keep * 10) / 7 + 1)
+            let needed = types.clamp_non_neg((keep * 8) / 7 + 1)
             self.rehash(needed)
         }
     }
@@ -599,12 +676,13 @@ impl[K ops.Hash + ops.Eq, V] Map[K, V] {
         let empty_buckets List[Int32] = []
         let empty_keys List[K] = []
         let empty_vals List[V] = []
-        let empty_hashes List[Int] = []
+        let empty_back List[Int32] = []
         mutate self {
+            self.ctrl = bytes_new(0)
             self.buckets = empty_buckets
             self.keys = empty_keys
             self.vals = empty_vals
-            self.hashes = empty_hashes
+            self.back = empty_back
             self.count = 0
             self.used = 0
         }
