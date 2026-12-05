@@ -10693,3 +10693,73 @@ pub fn bad_push(inout self SizedBag, v Int) {
             );
         }
     }
+
+    #[test]
+    fn zero_annotation_countdown_loops_and_farkas_kernel_audit_and_compound_nsw() {
+        // Ordinary idiomatic countdown loops & compound assignments with ZERO formal annotations:
+        // 1. `var i = len(xs) - 1; while i >= 0 { ... xs[i] ...; i -= 1 }` -> automatic bounds elision + Farkas audit
+        // 2. `var j = len(xs); while j > 0 { j -= 1; ... xs[j] ... }` -> automatic bounds elision
+        // 3. `c.count += 1` inside `if c.count < c.cap` -> automatic compound overflow-free proof (`nsw`)
+        let src = r#"
+pub record Counter {
+    count Int
+    cap Int
+    where count >= 0
+    where count <= cap
+}
+
+pub pure fn reverse_sum_post_dec(xs List[Int]) Int {
+    var acc = 0
+    var i = len(xs) - 1
+    while i >= 0 {
+        acc = acc + xs[i]
+        i -= 1
+    }
+    acc
+}
+
+pub pure fn reverse_sum_pre_dec(xs List[Int]) Int {
+    var acc = 0
+    var j = len(xs)
+    while j > 0 {
+        j -= 1
+        acc = acc + xs[j]
+    }
+    acc
+}
+
+pub pure fn bump_counter(inout c Counter) {
+    if c.count < c.cap {
+        mutate c {
+            c.count += 1
+        }
+    }
+}
+"#;
+        let rep = check_program(&parse(src).expect("parse zero-annotation countdown test"));
+        assert!(
+            rep.ok,
+            "expected zero-annotation countdown loops and compound field += to verify cleanly: {:?}",
+            rep.diagnostics
+        );
+        assert!(
+            rep.summary.bounds_checks_elided >= 2,
+            "expected BOTH countdown loop accesses `xs[i]` and `xs[j]` to be automatically bounds-proved with zero annotations, got summary={:?}",
+            rep.summary
+        );
+        assert!(
+            rep.summary.farkas_kernel_audited >= 1,
+            "expected minimal-TCB FarkasUnsat kernel to audit at least 1 bounds obligation, got summary={:?}",
+            rep.summary
+        );
+        assert!(
+            rep.summary.overflow_free_ops >= 2,
+            "expected compound assignments `i -= 1`, `j -= 1`, and `c.count += 1` to be proved overflow-free, got summary={:?}",
+            rep.summary
+        );
+        assert!(
+            rep.summary.zero_annotation_proofs >= rep.summary.bounds_checks_elided + rep.summary.overflow_free_ops,
+            "expected zero_annotation_proofs to aggregate automatic safety facts: {:?}",
+            rep.summary
+        );
+    }

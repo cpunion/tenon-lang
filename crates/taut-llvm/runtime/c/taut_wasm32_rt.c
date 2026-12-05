@@ -104,7 +104,7 @@ void taut_arena_exit(int64_t mark) {
 
 static inline TautObj* taut_rc_alloc_raw(int64_t tag, int64_t lu, int64_t cap) {
     TautObj* obj;
-    int64_t pad = (tag == 17 || tag == 18) ? 3 : 0;
+    int64_t pad = (tag == 17 || tag == 18 || tag == 21) ? 3 : 0;
     if (g_arena_depth > 0) {
         obj = (TautObj*)wasm_alloc(sizeof(TautObj) + (size_t)(cap + pad) * sizeof(int64_t));
         obj->rc = -2;
@@ -309,7 +309,7 @@ int64_t taut_rc_ensure_unique(int64_t ptr) {
     if (obj->tag == 21) {
         int64_t words = obj->cap < 4 ? 4 : obj->cap;
         TautObj* fresh = taut_rc_alloc_raw(21, obj->len, words);
-        memcpy(fresh->fields, obj->fields, (size_t)words * sizeof(int64_t));
+        memcpy(fresh->fields + 3, obj->fields + 3, (size_t)words * sizeof(int64_t));
         taut_rc_dec(ptr);
         return (int64_t)(uintptr_t)fresh;
     }
@@ -549,7 +549,7 @@ int64_t taut_list_filled(int64_t len, int64_t init_val, int64_t elem_is_rc) {
 int64_t taut_flat_list_filled(int64_t len, int64_t elem_bytes, const void* init_ptr) {
     int64_t n = len < 0 ? 0 : len;
     int64_t tag = (elem_bytes == 2) ? 20 : ((elem_bytes == 4) ? 19 : ((elem_bytes == 16) ? 17 : 18));
-    int64_t pad = (tag == 17 || tag == 18) ? 3 : 0;
+    int64_t pad = (tag == 17 || tag == 18 || tag == 21) ? 3 : 0;
     int64_t total_bytes = n * elem_bytes;
     int64_t words = (total_bytes + 7) / 8;
     if (words < 4) words = 4;
@@ -563,7 +563,7 @@ int64_t taut_flat_list_filled(int64_t len, int64_t elem_bytes, const void* init_
 int64_t taut_flat_list_push(int64_t ptr, int64_t elem_bytes, const void* val_ptr) {
     if (ptr == 0) return taut_flat_list_filled(1, elem_bytes, val_ptr);
     int64_t tag = (elem_bytes == 2) ? 20 : ((elem_bytes == 4) ? 19 : ((elem_bytes == 16) ? 17 : 18));
-    int64_t pad = (tag == 17 || tag == 18) ? 3 : 0;
+    int64_t pad = (tag == 17 || tag == 18 || tag == 21) ? 3 : 0;
     TautObj* obj = (TautObj*)(uintptr_t)ptr;
     if (obj->tag != tag && obj->len == 0) {
         taut_rc_dec(ptr);
@@ -594,7 +594,7 @@ int64_t taut_flat_pod_list_filled(int64_t len, int64_t elem_bytes, const void* i
     int64_t words = (total_bytes + 7) / 8;
     if (words < 4) words = 4;
     TautObj* fresh = taut_rc_alloc_raw(21, n, words);
-    uint8_t* dst = (uint8_t*)fresh->fields;
+    uint8_t* dst = (uint8_t*)(fresh->fields + 3);
     if (init_ptr == 0) { if (total_bytes > 0) memset(dst, 0, (size_t)total_bytes); }
     else { for (int64_t i = 0; i < n; i++) memcpy(dst + (size_t)(i * elem_bytes), init_ptr, (size_t)elem_bytes); }
     return (int64_t)(uintptr_t)fresh;
@@ -611,7 +611,7 @@ int64_t taut_flat_pod_list_push(int64_t ptr, int64_t elem_bytes, const void* val
     int64_t cap_elems = (obj->cap * 8) / elem_bytes;
     int shared = obj->rc > 1;
     if (!shared && old_len < cap_elems) {
-        memcpy((uint8_t*)obj->fields + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
+        memcpy((uint8_t*)(obj->fields + 3) + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
         obj->len = old_len + 1;
         return ptr;
     }
@@ -620,8 +620,8 @@ int64_t taut_flat_pod_list_push(int64_t ptr, int64_t elem_bytes, const void* val
     if (new_elems < 4) new_elems = 4;
     int64_t new_words = (new_elems * elem_bytes + 7) / 8;
     TautObj* fresh = taut_rc_alloc_raw(21, old_len + 1, new_words);
-    if (old_len > 0) memcpy(fresh->fields, obj->fields, (size_t)(old_len * elem_bytes));
-    memcpy((uint8_t*)fresh->fields + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
+    if (old_len > 0) memcpy(fresh->fields + 3, obj->fields + 3, (size_t)(old_len * elem_bytes));
+    memcpy((uint8_t*)(fresh->fields + 3) + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
     taut_rc_dec(ptr);
     return (int64_t)(uintptr_t)fresh;
 }

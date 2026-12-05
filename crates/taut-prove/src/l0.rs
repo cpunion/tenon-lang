@@ -2075,29 +2075,74 @@ impl L0Env {
             return;
         }
 
-        // Difference bound: `a <= b` => `a - b <= 0`, `a < b` => `a - b <= -1`
-        if let (Some(a), Some(b)) = (
-            expr_var_name(left, self_var),
-            expr_var_name(right, self_var),
-        ) {
-            match op {
-                BinOp::Le => {
-                    self.diffs.insert((a, b), 0);
+        // Difference bound: `a + ca <op> b + cb` (subsumes `a <= b`, `a < b`, `i == len(xs) - 1`, `j == len(xs)`)
+        let expr_var_offset = |e: &Expr| -> Option<(String, i128)> {
+            if let Some(v) = expr_var_name(e, self_var) {
+                return Some((v, 0));
+            }
+            if let ExprKind::Binary { op: bop, left: bl, right: br } = &e.kind {
+                match bop {
+                    BinOp::Add => {
+                        if let (Some(v), Some(c)) = (expr_var_name(bl, self_var), self.eval_const_int(br, self_var)) {
+                            return Some((v, c));
+                        }
+                        if let (Some(c), Some(v)) = (self.eval_const_int(bl, self_var), expr_var_name(br, self_var)) {
+                            return Some((v, c));
+                        }
+                    }
+                    BinOp::Sub => {
+                        if let (Some(v), Some(c)) = (expr_var_name(bl, self_var), self.eval_const_int(br, self_var)) {
+                            return c.checked_neg().map(|nc| (v, nc));
+                        }
+                    }
+                    _ => {}
                 }
-                BinOp::Lt => {
-                    self.diffs.insert((a, b), -1);
+            }
+            None
+        };
+        if let (Some((a, ca)), Some((b, cb))) = (expr_var_offset(left), expr_var_offset(right)) {
+            if a != b {
+                let mut tighten = |x: String, y: String, bound: i128| {
+                    self.diffs
+                        .entry((x, y))
+                        .and_modify(|cur| {
+                            if bound < *cur {
+                                *cur = bound;
+                            }
+                        })
+                        .or_insert(bound);
+                };
+                match op {
+                    BinOp::Le => {
+                        if let Some(d) = cb.checked_sub(ca) {
+                            tighten(a, b, d);
+                        }
+                    }
+                    BinOp::Lt => {
+                        if let Some(d) = cb.checked_sub(ca).and_then(|v| v.checked_sub(1)) {
+                            tighten(a, b, d);
+                        }
+                    }
+                    BinOp::Ge => {
+                        if let Some(d) = ca.checked_sub(cb) {
+                            tighten(b, a, d);
+                        }
+                    }
+                    BinOp::Gt => {
+                        if let Some(d) = ca.checked_sub(cb).and_then(|v| v.checked_sub(1)) {
+                            tighten(b, a, d);
+                        }
+                    }
+                    BinOp::Eq => {
+                        if let Some(d1) = cb.checked_sub(ca) {
+                            tighten(a.clone(), b.clone(), d1);
+                        }
+                        if let Some(d2) = ca.checked_sub(cb) {
+                            tighten(b, a, d2);
+                        }
+                    }
+                    _ => {}
                 }
-                BinOp::Ge => {
-                    self.diffs.insert((b, a), 0);
-                }
-                BinOp::Gt => {
-                    self.diffs.insert((b, a), -1);
-                }
-                BinOp::Eq => {
-                    self.diffs.insert((a.clone(), b.clone()), 0);
-                    self.diffs.insert((b, a), 0);
-                }
-                _ => {}
             }
         }
 

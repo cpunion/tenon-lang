@@ -1893,13 +1893,13 @@ pub fn main() Int {
              taut_rc_inc(lp);\n\
              int64_t clone = taut_rc_ensure_unique(lp);\n\
              TautObj* co = (TautObj*)(uintptr_t)clone;\n\
-             if (co->fields[0] != 1 || co->fields[1] != 2 || co->fields[2] != 3 || co->fields[3] != 4) {{\n\
-                 fprintf(stderr, \"cow fields=(%lld,%lld,%lld,%lld)\\n\", (long long)co->fields[0], (long long)co->fields[1], (long long)co->fields[2], (long long)co->fields[3]);\n\
+             if (co->fields[3] != 1 || co->fields[4] != 2 || co->fields[5] != 3 || co->fields[6] != 4) {{\n\
+                 fprintf(stderr, \"cow fields=(%lld,%lld,%lld,%lld)\\n\", (long long)co->fields[3], (long long)co->fields[4], (long long)co->fields[5], (long long)co->fields[6]);\n\
                  return 3;\n\
              }}\n\
-             co->fields[2] = 77; co->fields[3] = 88;\n\
+             co->fields[5] = 77; co->fields[6] = 88;\n\
              TautObj* orig = (TautObj*)(uintptr_t)lp;\n\
-             if (orig->fields[2] != 3 || orig->fields[3] != 4) {{ fprintf(stderr, \"cow mutated orig\\n\"); return 4; }}\n\
+             if (orig->fields[5] != 3 || orig->fields[6] != 4) {{ fprintf(stderr, \"cow mutated orig\\n\"); return 4; }}\n\
              clone = taut_flat_pod_list_push(clone, 16, rec3);\n\
              if (taut_rc_get_len(clone) != 3) {{ fprintf(stderr, \"grow push len\\n\"); return 5; }}\n\
              int64_t popped = taut_list_pop_shrink(clone);\n\
@@ -10383,6 +10383,112 @@ pub fn main() Int {{
         "AOT overflow RC bitmap failed: status={:?} stdout={} stderr={}",
         run.status,
         aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn llvm_aot_stack_cstruct_sroa_and_flat_pod_64b_aligned_cow_realloc() {
+    let src = r#"
+import std.ffi
+
+@ffi.packed
+pub record PktHdr {
+    ctrl UInt16
+    seq  UInt32
+    len  UInt16
+}
+
+pub record Order {
+    id    Int
+    price Int
+    qty   Int
+    side  Int
+}
+
+pub fn run_pkt(n Int) Int {
+    var h = PktHdr { ctrl = 0, seq = 0, len = 0 }
+    var acc = 0
+    var i = 0
+    while i < n {
+        h.ctrl = ((i & 255) as UInt16)
+        h.seq = ((i * 3) as UInt32)
+        h.len = (((i + 7) & 65535) as UInt16)
+        acc = acc + (h.ctrl as Int) + (h.seq as Int) + (h.len as Int)
+        i += 1
+    }
+    acc
+}
+
+pub fn run_pod_vec(n Int) Int {
+    var xs List[Order] = []
+    var i = 0
+    while i < n {
+        xs = push(xs, Order { id = i, price = i * 2 + 1, qty = (i & 7) + 1, side = i & 1 })
+        i += 1
+    }
+    // Share `xs` to exercise tag-21 64B-padded COW clone + in-place mutation isolation
+    let snap = xs
+    xs[10] = Order { id = 999, price = 1000, qty = 2, side = 1 }
+    var sum = 0
+    var j = 0
+    while j < len(xs) {
+        sum += xs[j].price
+        j += 1
+    }
+    sum - snap[10].price
+}
+
+pub fn main() Int {
+    let a = run_pkt(100)
+    let b = run_pod_vec(1024)
+    a + b
+}
+"#;
+    let prog = parse(src).expect("parse stack cstruct + flat pod 64B test");
+    let rep = taut_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    let mut opts = BuildOptions {
+        opt_level: "O3".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let ir = emit_llvm_ir_with_build_options(&prog, &opts).expect("emit LLVM IR");
+    let pkt_start = ir.find("define ").and_then(|_| ir.find("@taut_fn_run_pkt("));
+    assert!(pkt_start.is_some(), "expected @taut_fn_run_pkt in LLVM IR");
+    let pkt_ir = &ir[pkt_start.unwrap()..];
+    let pkt_end = pkt_ir.find("\n}\n").unwrap_or(pkt_ir.len());
+    let pkt_body = &pkt_ir[..pkt_end];
+    assert!(
+        !pkt_body.contains("@taut_cstruct_alloc") && !pkt_body.contains("@__tn_rc_ensure_unique"),
+        "expected non-escaping @ffi.packed PktHdr to be stack-promoted without heap alloc or COW checks:\n{}",
+        pkt_body
+    );
+
+    let aot_bin = std::env::temp_dir().join(format!(
+        "taut_pr101_cstruct_pod_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let (_, run) = compile_and_run_for_test(&prog, &aot_bin, &opts).expect("AOT compile+run");
+    let _ = fs::remove_file(&aot_bin);
+    let out = String::from_utf8_lossy(&run.stdout);
+    // Expected:
+    // run_pkt(100): sum_{i=0..99} (i + 3*i + i + 7) = 5*4950 + 700 = 25450
+    // run_pod_vec(1024): sum_{i=0..1023} (2i+1) = 1024^2 = 1048576;
+    //   xs[10].price changed from 21 -> 1000 (+979), then - snap[10].price (21) => 1048576 + 979 - 21 = 1049534
+    // total = 25450 + 1049534 = 1074984
+    assert!(
+        run.status.success()
+            && out.contains("main() => 1074984")
+            && out.contains("live_objects=0"),
+        "stack cstruct + 64B flat pod test failed: status={:?} stdout={} stderr={}",
+        run.status,
+        out,
         String::from_utf8_lossy(&run.stderr)
     );
 }

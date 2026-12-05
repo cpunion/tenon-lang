@@ -409,6 +409,80 @@ impl<'a> LlvmFnGen<'a> {
                                         }
                                         continue;
                                     }
+                                } else if let Some(c_lay) = &layout.c_layout {
+                                    // Stack-promote non-escaping C-layout (`@ffi.packed` / `@ffi.c`) locals
+                                    // whose only uses are direct field reads/writes -> 100% LLVM SROA into registers!
+                                    if c_lay.size <= 256
+                                        && layout.rc_mask == 0
+                                        && !layout.has_drop
+                                        && Self::stmts_allow_stack_cstruct(
+                                            &blk.stmts[stmt_idx + 1..],
+                                            blk.tail.as_deref(),
+                                            name,
+                                        )
+                                    {
+                                        if let ExprKind::RecordLit { fields, .. } = &value.kind {
+                                            let payload_words = (c_lay.size + 7).div_ceil(8).max(1);
+                                            let nwords = 5 + payload_words;
+                                            self.slot_id += 1;
+                                            let stk_arr = format!("%stkc_{}", self.slot_id);
+                                            self.entry_allocas.push_str(&format!(
+                                                "  {} = alloca [{} x i64], align 8\n",
+                                                stk_arr, nwords
+                                            ));
+                                            let p_rc = self.fresh_tmp();
+                                            let p_tag = self.fresh_tmp();
+                                            let p_len = self.fresh_tmp();
+                                            let p_cap = self.fresh_tmp();
+                                            let p_mask = self.fresh_tmp();
+                                            let data_ptr = self.fresh_tmp();
+                                            let obj = self.fresh_tmp();
+                                            self.code.push_str(&format!(
+                                                "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n  store i64 -2, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 1\n  store i64 12, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 2\n  store i64 {}, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 3\n  store i64 {}, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 4\n  store i64 0, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 5\n  {} = ptrtoint ptr {} to i64\n",
+                                                p_rc, nwords, stk_arr, p_rc,
+                                                p_tag, nwords, stk_arr, p_tag,
+                                                p_len, nwords, stk_arr, c_lay.size, p_len,
+                                                p_cap, nwords, stk_arr, payload_words, p_cap,
+                                                p_mask, nwords, stk_arr, p_mask,
+                                                data_ptr, nwords, stk_arr,
+                                                obj, stk_arr
+                                            ));
+                                            for wi in 0..payload_words {
+                                                let pw = self.fresh_tmp();
+                                                self.code.push_str(&format!(
+                                                    "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 {}\n  store i64 0, ptr {}, align 8\n",
+                                                    pw, nwords, stk_arr, 5 + wi, pw
+                                                ));
+                                            }
+                                            for (fname, fexpr) in fields {
+                                                if let Some(cfl) = c_lay.fields.iter().find(|f| f.name == *fname) {
+                                                    let mut temps = Vec::new();
+                                                    let v = self.lower_expr_borrowed(fexpr, &mut temps)?;
+                                                    if self.terminated {
+                                                        break;
+                                                    }
+                                                    self.emit_mem_store_ptr(&data_ptr, cfl.byte_offset as i64, &v, &cfl.ty, false)?;
+                                                    self.flush_temps(&temps);
+                                                }
+                                            }
+                                            if self.terminated {
+                                                break;
+                                            }
+                                            let slot = self.fresh_var_slot(name);
+                                            let dbg = self.dbg_suffix(*span);
+                                            self.code.push_str(&format!(
+                                                "  store i64 {}, ptr {}{}\n",
+                                                obj, slot, dbg
+                                            ));
+                                            self.var_types.insert(name.clone(), effective_ty);
+                                            self.owned_rc_vars.remove(name);
+                                            self.borrowed_rc_vars.insert(name.clone());
+                                            self.stack_promoted_locals.insert(name.clone());
+                                            self.stack_cstruct_allocas
+                                                .insert(name.clone(), (stk_arr, nwords));
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -523,7 +597,7 @@ impl<'a> LlvmFnGen<'a> {
                     }
                 }
                 Stmt::Assign {
-                    target, op, value, ..
+                    target, op, value, span,
                 } => match &target.kind {
                     ExprKind::Ident(name) => {
                         let consuming_push = *op == AssignOp::Set
@@ -703,7 +777,7 @@ impl<'a> LlvmFnGen<'a> {
                                         ));
                                     }
                                     self.code.push_str(&format!(
-                                        "{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = getelementptr inbounds i8, ptr {}, i64 24\n  {} = load i64, ptr {}, align 8, !tbaa !12\n  {} = mul i64 {}, {}\n  {} = add i64 {}, {}\n  {} = shl i64 {}, 3\n  {} = icmp ule i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                                        "{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = getelementptr inbounds i8, ptr {}, i64 24\n  {} = load i64, ptr {}, align 8, !tbaa !12\n  {} = mul i64 {}, {}\n  {} = add i64 {}, {}\n  {} = shl i64 {}, 3\n  {} = icmp ule i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n  {} = mul i64 {}, {}\n",
                                         chk_cap_l,
                                         lp, obj, len_v, lp,
                                         cp, obj, cap_v, cp,
@@ -915,7 +989,14 @@ impl<'a> LlvmFnGen<'a> {
                                         "  {} = load i64, ptr {}, align 8, !tbaa !14\n",
                                         cur, ap
                                     ));
-                                    self.emit_compound_op(&cur, &rhs, *op, is_flt, sk)
+                                    self.emit_compound_op_nsw(
+                                        &cur,
+                                        &rhs,
+                                        *op,
+                                        is_flt,
+                                        sk,
+                                        self.proved_no_overflow.contains(&span.start),
+                                    )
                                 };
                                 self.code.push_str(&format!(
                                     "  store i64 {}, ptr {}, align 8, !tbaa !14\n",
@@ -936,7 +1017,14 @@ impl<'a> LlvmFnGen<'a> {
                             } else {
                                 let cur = self.fresh_tmp();
                                 self.code.push_str(&format!("  {} = load i64, ptr {}\n", cur, slot));
-                                self.emit_compound_op(&cur, &rhs, *op, is_flt, sk)
+                                self.emit_compound_op_nsw(
+                                    &cur,
+                                    &rhs,
+                                    *op,
+                                    is_flt,
+                                    sk,
+                                    self.proved_no_overflow.contains(&span.start),
+                                )
                             };
                             self.code
                                 .push_str(&format!("  store i64 {}, ptr {}\n", new_v, slot));
@@ -959,38 +1047,73 @@ impl<'a> LlvmFnGen<'a> {
                                 if self.terminated {
                                     break;
                                 }
-                                let cur_h = self.load_ident_val(vname)?;
-                                let uniq = self.fresh_tmp();
-                                self.code.push_str(&format!(
-                                    "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
-                                    uniq, cur_h
-                                ));
-                                let slot = self.var_ptrs[vname].clone();
-                                if self.inout_vars.contains(vname) {
-                                    let addr_i = self.fresh_tmp();
-                                    let addr_p = self.fresh_tmp();
-                                    self.code.push_str(&format!(
-                                        "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
-                                        addr_i, slot, addr_p, addr_i, uniq, addr_p
-                                    ));
-                                } else {
-                                    self.code.push_str(&format!("  store i64 {}, ptr {}\n", uniq, slot));
-                                }
-                                let base = self.fresh_tmp();
-                                self.code.push_str(&format!(
-                                    "  {} = call i64 @__tn_cstruct_data_ptr(i64 {})\n",
-                                    base, uniq
-                                ));
                                 let sk = scalar_kind_of_ty(&cfl.ty, self.alias_bases);
                                 let is_flt = is_float_type_expr(&cfl.ty, self.alias_bases) || self.is_float_expr(value);
-                                let new_fv = if *op == AssignOp::Set {
-                                    rhs
+                                if let Some((stk_arr, nwords)) = self.stack_cstruct_allocas.get(vname).cloned() {
+                                    let dp = self.fresh_tmp();
+                                    self.code.push_str(&format!(
+                                        "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 5\n",
+                                        dp, nwords, stk_arr
+                                    ));
+                                    let new_fv = if *op == AssignOp::Set {
+                                        rhs
+                                    } else {
+                                        let cf = self.emit_mem_load_ptr(&dp, cfl.byte_offset as i64, &cfl.ty, false)?;
+                                        self.emit_compound_op_nsw(
+                                            &cf,
+                                            &rhs,
+                                            *op,
+                                            is_flt,
+                                            sk,
+                                            self.proved_no_overflow.contains(&span.start),
+                                        )
+                                    };
+                                    self.emit_mem_store_ptr(&dp, cfl.byte_offset as i64, &new_fv, &cfl.ty, false)?;
+                                    self.flush_temps(&temps);
                                 } else {
-                                    let cf = self.emit_mem_load(&base, cfl.byte_offset as i64, &cfl.ty, false)?;
-                                    self.emit_compound_op(&cf, &rhs, *op, is_flt, sk)
-                                };
-                                self.emit_mem_store(&base, cfl.byte_offset as i64, &new_fv, &cfl.ty, false)?;
-                                self.flush_temps(&temps);
+                                    let cur_h = self.load_ident_val(vname)?;
+                                    let uniq = if self.always_unique_vars.contains(vname) {
+                                        cur_h
+                                    } else {
+                                        let u = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                                            u, cur_h
+                                        ));
+                                        let slot = self.var_ptrs[vname].clone();
+                                        if self.inout_vars.contains(vname) {
+                                            let addr_i = self.fresh_tmp();
+                                            let addr_p = self.fresh_tmp();
+                                            self.code.push_str(&format!(
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}, align 8, !tbaa !14\n",
+                                                addr_i, slot, addr_p, addr_i, u, addr_p
+                                            ));
+                                        } else {
+                                            self.code.push_str(&format!("  store i64 {}, ptr {}\n", u, slot));
+                                        }
+                                        u
+                                    };
+                                    let base = self.fresh_tmp();
+                                    self.code.push_str(&format!(
+                                        "  {} = call i64 @__tn_cstruct_data_ptr(i64 {})\n",
+                                        base, uniq
+                                    ));
+                                    let new_fv = if *op == AssignOp::Set {
+                                        rhs
+                                    } else {
+                                        let cf = self.emit_mem_load(&base, cfl.byte_offset as i64, &cfl.ty, false)?;
+                                        self.emit_compound_op_nsw(
+                                            &cf,
+                                            &rhs,
+                                            *op,
+                                            is_flt,
+                                            sk,
+                                            self.proved_no_overflow.contains(&span.start),
+                                        )
+                                    };
+                                    self.emit_mem_store(&base, cfl.byte_offset as i64, &new_fv, &cfl.ty, false)?;
+                                    self.flush_temps(&temps);
+                                }
                             } else {
                                 let (fidx, fl) = self.resolve_field_layout(obj, field)?;
                                 let field_is_rc = fl.as_ref().is_some_and(|f| f.is_rc);
@@ -1289,7 +1412,14 @@ impl<'a> LlvmFnGen<'a> {
                                             "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n",
                                             cf, uniq, fidx
                                         ));
-                                        self.emit_compound_op(&cf, &rhs, *op, is_flt, sk)
+                                        self.emit_compound_op_nsw(
+                                            &cf,
+                                            &rhs,
+                                            *op,
+                                            is_flt,
+                                            sk,
+                                            self.proved_no_overflow.contains(&span.start),
+                                        )
                                     };
                                     let setter = if *op != AssignOp::Set {
                                         "@__tn_slot_set_prim"
@@ -1391,7 +1521,14 @@ impl<'a> LlvmFnGen<'a> {
                                     "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n",
                                     cf, cur_h, leaf_fidx
                                 ));
-                                self.emit_compound_op(&cf, &rhs, *op, is_flt, sk)
+                                self.emit_compound_op_nsw(
+                                    &cf,
+                                    &rhs,
+                                    *op,
+                                    is_flt,
+                                    sk,
+                                    self.proved_no_overflow.contains(&span.start),
+                                )
                             };
                             let setter = if *op != AssignOp::Set {
                                 "@__tn_slot_set_prim"

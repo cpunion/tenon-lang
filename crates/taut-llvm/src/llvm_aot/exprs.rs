@@ -67,6 +67,16 @@ impl<'a> LlvmFnGen<'a> {
                     _ => None,
                 };
                 if let Some(cfl) = c_field_info {
+                    if let ExprKind::Ident(vname) = &target.kind {
+                        if let Some((stk_arr, nwords)) = self.stack_cstruct_allocas.get(vname).cloned() {
+                            let dp = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 5\n",
+                                dp, nwords, stk_arr
+                            ));
+                            return self.emit_mem_load_ptr(&dp, cfl.byte_offset as i64, &cfl.ty, false);
+                        }
+                    }
                     let mut temps = Vec::new();
                     let obj = self.lower_expr_borrowed(target, &mut temps)?;
                     if self.terminated {
@@ -424,6 +434,20 @@ impl<'a> LlvmFnGen<'a> {
                     _ => None,
                 };
                 if let Some(cfl) = c_field_info {
+                    if let ExprKind::Ident(vname) = &target.kind {
+                        if let Some((stk_arr, nwords)) = self.stack_cstruct_allocas.get(vname).cloned() {
+                            let dp = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 5\n",
+                                dp, nwords, stk_arr
+                            ));
+                            let val = self.emit_mem_load_ptr(&dp, cfl.byte_offset as i64, &cfl.ty, false)?;
+                            if self.is_c_value_type(&cfl.ty) {
+                                temps.push(val.clone());
+                            }
+                            return Ok(val);
+                        }
+                    }
                     let obj = self.lower_expr_borrowed(target, temps)?;
                     if self.terminated {
                         return Ok("0".into());
@@ -1542,7 +1566,7 @@ impl<'a> LlvmFnGen<'a> {
                         let base = self.fresh_tmp();
                         let data = self.fresh_tmp();
                         self.code.push_str(&format!(
-                            "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n",
+                            "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 64\n",
                             base, obj, data, base
                         ));
                         self.temp_rc_scopes.push(vec![obj.clone()]);

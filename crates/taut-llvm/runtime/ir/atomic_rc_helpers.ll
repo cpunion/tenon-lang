@@ -219,7 +219,7 @@ chk_cap:
   %ok = icmp ule i64 %end, %cap_b
   br i1 %ok, label %fast, label %slow
 fast:
-  %base = getelementptr inbounds i8, ptr %obj, i64 40
+  %base = getelementptr inbounds i8, ptr %obj, i64 64
   %dst = getelementptr inbounds i8, ptr %base, i64 %off
   call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %vp, i64 %eb, i1 false)
   %nlen = add nsw i64 %len, 1

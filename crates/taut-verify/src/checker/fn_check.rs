@@ -1975,6 +1975,22 @@ impl CheckerCtx {
                         non_zero: existing.non_zero || pre_abs.non_zero,
                     };
                     env.set_int(name.clone(), refined);
+                    if self.is_int_ty(&effective_ty)
+                        && !expr_mentions_ident(value, name)
+                    {
+                        let bind_eq = Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Eq,
+                                left: Box::new(Expr {
+                                    kind: ExprKind::Ident(name.clone()),
+                                    span: *span,
+                                }),
+                                right: Box::new(value.clone()),
+                            },
+                            span: *span,
+                        };
+                        env.assume_expr(&bind_eq, None);
+                    }
                     if let Some(fsort) = self.float_sort_of_ty(&effective_ty) {
                         self.cur_float_sorts.insert(name.clone(), fsort);
                         if let Some(sk) = target_fscalar {
@@ -2192,6 +2208,16 @@ impl CheckerCtx {
                                             }
                                         }
                                     }
+                                    if matches!(bop, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                                        let lhs_ty = var_types.get(vname);
+                                        let lhs_is_float = lhs_ty.is_some_and(|t| self.is_float_ty(t));
+                                        if !lhs_is_float {
+                                            let target_sk = lhs_ty.and_then(|t| self.scalar_kind_of_ty(t));
+                                            if crate::mir::prove_binop_no_overflow(bop, target, value, target_sk, env) {
+                                                self.proved_no_overflow.insert(span.start);
+                                            }
+                                        }
+                                    }
                                     Expr {
                                         kind: ExprKind::Binary {
                                             op: bop,
@@ -2288,6 +2314,33 @@ impl CheckerCtx {
                                     }
                                 });
 
+                            // Snapshot shifted difference bounds for overflow-free `v += c` / `v -= c` BEFORE wiping `vname`!
+                            let shifted_diffs: Vec<((String, String), i128)> = {
+                                let delta_opt = match op {
+                                    AssignOp::AddSet => env.eval_const_int(value, None),
+                                    AssignOp::SubSet => env.eval_const_int(value, None).and_then(|c| c.checked_neg()),
+                                    _ => None,
+                                };
+                                let no_ov = self.proved_no_overflow.contains(&span.start);
+                                if let (Some(delta), true) = (delta_opt, no_ov) {
+                                    let mut out = Vec::new();
+                                    for ((a, b), &d) in &env.diffs {
+                                        if a == vname && b != vname {
+                                            if let Some(nd) = d.checked_add(delta) {
+                                                out.push(((vname.clone(), b.clone()), nd));
+                                            }
+                                        } else if b == vname && a != vname {
+                                            if let Some(nd) = d.checked_sub(delta) {
+                                                out.push(((a.clone(), vname.clone()), nd));
+                                            }
+                                        }
+                                    }
+                                    out
+                                } else {
+                                    Vec::new()
+                                }
+                            };
+
                             // Wipe stale L0 facts for `vname` (and `vname.*`) BEFORE writing post-assignment facts!
                             // Without this, `var x = 1.0; x = y` leaves `x` in `finite_floats` and `floats`!
                             env.remove_var_and_fields(vname);
@@ -2295,6 +2348,9 @@ impl CheckerCtx {
                                 env.float_precisions.insert(vname.clone(), sk);
                             }
                             env.set_int(vname.clone(), new_abs);
+                            for (k, d) in shifted_diffs {
+                                env.diffs.insert(k, d);
+                            }
                             if new_is_finite {
                                 env.finite_floats.insert(vname.clone());
                             }
@@ -2529,6 +2585,17 @@ impl CheckerCtx {
                                             },
                                         };
                                         let field_decl = rec.fields.iter().find(|f| f.name == *field);
+                                        if let Some(bop) = assign_op_to_binop(*op) {
+                                            if matches!(bop, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                                                let f_is_float = field_decl.is_some_and(|f| self.is_float_ty(&f.ty));
+                                                if !f_is_float {
+                                                    let target_sk = field_decl.and_then(|f| self.scalar_kind_of_ty(&f.ty));
+                                                    if crate::mir::prove_binop_no_overflow(bop, target, value, target_sk, env) {
+                                                        self.proved_no_overflow.insert(span.start);
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let f_sk = field_decl.and_then(|f| self.float_scalar_of_ty(&f.ty));
                                         let dst_lk = format!("__len__{}__{}", var, field);
                                         let old_field_len = env.get_int(&dst_lk);
@@ -2857,6 +2924,9 @@ impl CheckerCtx {
                                         )
                                     {
                                         self.proved_safe_indices.insert(target.span.start);
+                                        if self.try_audit_list_bounds_farkas(&lpath, index, env) {
+                                            self.farkas_kernel_audited += 1;
+                                        }
                                         self.proofs.push(ProofRecord {
                                             obligation: format!(
                                                 "in-bounds index write `{}[...]`",

@@ -146,19 +146,33 @@ pub fn prove_binop_no_overflow(
         }
     }
 
-    // 2. Symbolic relational proof for 64-bit signed `Int` loop counters & slices (`i < n => i + 1 <= n <= i64::MAX`,
-    //    `0 <= i <= n => 0 <= n - i <= i64::MAX`, `x >= c => x - c in [0, i64::MAX]`).
+    // 2. Symbolic relational proof for 64-bit signed `Int` loop counters, record fields & slices
+    //    (`i < n => i + 1 <= n <= i64::MAX`, `self.count < self.cap => self.count + 1 <= i64::MAX`,
+    //     `0 <= i <= n => 0 <= n - i <= i64::MAX`, `x >= 0, 0 <= c <= i64::MAX => x - c in [-c, i64::MAX]`).
     if matches!(target_sk, None | Some(ScalarKind::I64)) {
+        let diff_key = |e: &Expr| -> Option<String> {
+            match &e.kind {
+                ExprKind::Ident(v) => Some(v.clone()),
+                ExprKind::Field { target, field } => {
+                    if let ExprKind::Ident(o) = &target.kind {
+                        Some(format!("{}.{}", o, field))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
         match op {
             BinOp::Add => {
                 // `x + c` where `x >= 0`, `c > 0`, and there exists `y` with `x - y <= -c` (e.g. `x < y` and `c == 1`)
                 let check_var_plus_const = |var_expr: &Expr, c_val: i128, v_min: i128| -> bool {
                     if c_val > 0 && v_min >= 0 {
-                        if let ExprKind::Ident(v) = &var_expr.kind {
+                        if let Some(v) = diff_key(var_expr) {
                             return env
                                 .diffs
                                 .iter()
-                                .any(|((a, _b), &d)| a == v && d <= -c_val);
+                                .any(|((a, _b), &d)| a == &v && d <= -c_val);
                         }
                     }
                     false
@@ -176,17 +190,17 @@ pub fn prove_binop_no_overflow(
             }
             BinOp::Sub => {
                 // `y - x` where `0 <= x <= y` (i.e. `x - y <= 0`, `x >= 0`, `y >= 0`) -> fits in `[0, i64::MAX]`
-                if let (ExprKind::Ident(y), ExprKind::Ident(x)) = (&left.kind, &right.kind) {
+                if let (Some(y), Some(x)) = (diff_key(left), diff_key(right)) {
                     if li.min >= 0
                         && ri.min >= 0
-                        && env.diffs.get(&(x.clone(), y.clone())).is_some_and(|&d| d <= 0)
+                        && env.diffs.get(&(x, y)).is_some_and(|&d| d <= 0)
                     {
                         return true;
                     }
                 }
-                // `x - c` where `c >= 0` and `x >= c` -> fits in `[0, i64::MAX]`
+                // `x - c` where `x >= 0` and `0 <= c <= i64::MAX` -> fits in `[-i64::MAX, i64::MAX]` (never wraps i64!)
                 if let ExprKind::Int(c) = right.kind {
-                    if c >= 0 && li.min >= c as i128 {
+                    if c >= 0 && li.min >= 0 && li.max <= i64::MAX as i128 {
                         return true;
                     }
                 }

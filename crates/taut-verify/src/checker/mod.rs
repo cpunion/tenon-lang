@@ -144,6 +144,31 @@ pub(super) fn semantic_display_type(ty: &TypeExpr) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerificationSummary {
+    /// Total formal obligations recorded in `proofs` (`l0_fast_proofs + l1_smt_proofs`).
+    pub total_proofs: usize,
+    /// Obligations discharged instantaneously by L0 abstract interpretation (0 SMT calls).
+    pub l0_fast_proofs: usize,
+    /// Obligations discharged by L1 Z3 SMT solver.
+    pub l1_smt_proofs: usize,
+    /// Automatic safety facts proved on ordinary code with ZERO user annotations
+    /// (`bounds_checks_elided + overflow_free_ops + nonzero_divs_proved + infallible_casts`).
+    pub zero_annotation_proofs: usize,
+    /// Explicit contract/type/invariant/protocol proof obligations discharged.
+    pub contract_proofs: usize,
+    /// `target[index]` reads & writes statically proved in bounds (`0 <= i < len(target)`).
+    pub bounds_checks_elided: usize,
+    /// Integer arithmetic ops (`+`, `-`, `*`, `+=`, `-=`, `*=`) statically proved overflow-free (`nsw`).
+    pub overflow_free_ops: usize,
+    /// Integer divisions/modulos statically proved NonZero denominator.
+    pub nonzero_divs_proved: usize,
+    /// Refinement casts statically proved infallible.
+    pub infallible_casts: usize,
+    /// Bounds obligations independently audited in-process by the minimal-TCB `FarkasUnsat` kernel.
+    pub farkas_kernel_audited: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckReport {
     pub ok: bool,
@@ -165,6 +190,9 @@ pub struct CheckReport {
     /// Authoritative compiler-resolved semantic index for LSP inlay hints, hover, and tooling.
     #[serde(default)]
     pub semantic: SemanticIndex,
+    /// Structured verification metrics separating zero-annotation automatic proofs from explicit contracts.
+    #[serde(default)]
+    pub summary: VerificationSummary,
 }
 
 use crate::checker_builtins::{BUILTIN_SIGS, is_unsafe_builtin, lookup_builtin};
@@ -374,6 +402,37 @@ pub(crate) fn check_program_with_options(
     // Flush batched SMT VC disk cache once at the end of module verification (eliminates O(N^2) writes).
     crate::smt::flush_vc_disk_cache();
 
+    let l0_fast_proofs = ctx.proofs.iter().filter(|p| p.tier == ProofTier::L0Fast).count();
+    let l1_smt_proofs = ctx.proofs.iter().filter(|p| p.tier == ProofTier::L1Smt).count();
+    let bounds_checks_elided = ctx.proved_safe_indices.len();
+    let overflow_free_ops = ctx.proved_no_overflow.len();
+    let nonzero_divs_proved = ctx.proved_nonzero_divs.len();
+    let infallible_casts_count = ctx.infallible_casts.len();
+    let contract_proofs = ctx
+        .proofs
+        .iter()
+        .filter(|p| {
+            !p.obligation.contains("in bounds")
+                && !p.obligation.contains("in-bounds")
+                && !p.obligation.contains("division denominator")
+        })
+        .count();
+    let summary = VerificationSummary {
+        total_proofs: ctx.proofs.len(),
+        l0_fast_proofs,
+        l1_smt_proofs,
+        zero_annotation_proofs: bounds_checks_elided
+            + overflow_free_ops
+            + nonzero_divs_proved
+            + infallible_casts_count,
+        contract_proofs,
+        bounds_checks_elided,
+        overflow_free_ops,
+        nonzero_divs_proved,
+        infallible_casts: infallible_casts_count,
+        farkas_kernel_audited: ctx.farkas_kernel_audited,
+    };
+
     CheckReport {
         ok: ctx.diagnostics.is_empty(),
         proofs: ctx.proofs,
@@ -389,6 +448,7 @@ pub(crate) fn check_program_with_options(
             expr_end_types: ctx.semantic_expr_end_types,
             binding_defs: ctx.semantic_binding_defs,
         },
+        summary,
     }
 }
 
@@ -970,6 +1030,8 @@ pub(crate) struct ItemCheckDelta {
     pub proved_safe_indices: BTreeSet<usize>,
     pub proved_no_overflow: BTreeSet<usize>,
     pub proved_nonzero_divs: BTreeSet<usize>,
+    #[serde(default)]
+    pub farkas_kernel_audited: usize,
     pub infallible_casts: BTreeSet<usize>,
     pub refine_cast_types: BTreeMap<usize, TypeExpr>,
     #[serde(default)]
@@ -1044,6 +1106,7 @@ struct CheckerCtx {
     proved_safe_indices: BTreeSet<usize>,
     proved_no_overflow: BTreeSet<usize>,
     proved_nonzero_divs: BTreeSet<usize>,
+    farkas_kernel_audited: usize,
     infallible_casts: BTreeSet<usize>,
     refine_cast_types: BTreeMap<usize, TypeExpr>,
     semantic_local_types: BTreeMap<u64, String>,
@@ -1727,6 +1790,7 @@ impl CheckerCtx {
             proved_safe_indices: BTreeSet::new(),
             proved_no_overflow: BTreeSet::new(),
             proved_nonzero_divs: BTreeSet::new(),
+            farkas_kernel_audited: 0,
             infallible_casts: BTreeSet::new(),
             refine_cast_types: BTreeMap::new(),
             semantic_local_types: BTreeMap::new(),
@@ -1799,6 +1863,7 @@ impl CheckerCtx {
             proved_safe_indices: BTreeSet::new(),
             proved_no_overflow: BTreeSet::new(),
             proved_nonzero_divs: BTreeSet::new(),
+            farkas_kernel_audited: 0,
             infallible_casts: BTreeSet::new(),
             refine_cast_types: BTreeMap::new(),
             semantic_local_types: BTreeMap::new(),
@@ -1823,6 +1888,7 @@ impl CheckerCtx {
             proved_safe_indices: std::mem::take(&mut self.proved_safe_indices),
             proved_no_overflow: std::mem::take(&mut self.proved_no_overflow),
             proved_nonzero_divs: std::mem::take(&mut self.proved_nonzero_divs),
+            farkas_kernel_audited: std::mem::take(&mut self.farkas_kernel_audited),
             infallible_casts: std::mem::take(&mut self.infallible_casts),
             refine_cast_types: std::mem::take(&mut self.refine_cast_types),
             semantic_local_types: std::mem::take(&mut self.semantic_local_types),
@@ -1846,6 +1912,7 @@ impl CheckerCtx {
         self.proved_safe_indices.extend(d.proved_safe_indices);
         self.proved_no_overflow.extend(d.proved_no_overflow);
         self.proved_nonzero_divs.extend(d.proved_nonzero_divs);
+        self.farkas_kernel_audited += d.farkas_kernel_audited;
         self.infallible_casts.extend(d.infallible_casts);
         self.refine_cast_types.extend(d.refine_cast_types);
         self.semantic_local_types.extend(d.semantic_local_types);
