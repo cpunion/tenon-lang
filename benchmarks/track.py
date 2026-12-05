@@ -504,8 +504,50 @@ def render_markdown(
     lines.append("| NVIDIA RTX PRO 6000 Blackwell (SM 12.0) | CUDA PTX | `27.412 ms` | **`0.369 ms`** | **`74.3×`** | `benchmarks/gpu/hosted_mlp/results_colab_blackwell.json` |")
     lines.append("")
 
-    # Section 5: Reproducibility
-    lines.append("## 5. How to Reproduce & Update This Tracker")
+    # Section 5: Language Capabilities & Ergonomics Comparison
+    lines.append("## 5. Language Capabilities & Ergonomics Comparison")
+    lines.append("")
+    lines.append("| Dimension | **Taut** | **Rust** | **Go** | **Swift** | **Zig / C** | **MoonBit / Verus / Lean 4** | **Python / Mojo** |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    lines.append(
+        "| **Memory Model** | **MVS + Perceus RC + FBIP + `@mem.arena` + Generational `Store`/`Handle` + `phase(store)`** (zero GC, zero `'a`, `live_objects == 0` verified) | "
+        "Borrow checker + explicit `'a` lifetimes (zero GC) | Concurrent tri-color GC | ARC (shared mutable reference types) | Manual / explicit allocators | "
+        "MoonBit: GC; Verus: Rust borrows; Lean 4: Perceus RC | Python: GC; Mojo: Origin ownership |"
+    )
+    lines.append(
+        "| **Refinements & Formal Contracts** | **First-class built-in** (`where`, `requires`/`ensures`/`old()`, loop `invariant`/`decreases`, **Fail-Closed**) | "
+        "External only (Verus / Flux) | None | None | None | Lean 4 / Verus strongest (high proof burden); MoonBit via Why3 | None |"
+    )
+    lines.append(
+        "| **Proof Kernel & Protocol Checking** | **L0 fast + L1 Z3 + zero-dep minimal-TCB proof kernel** + **first-class Quint `.qnt` export** | "
+        "External tools | None | None | None | Lean 4 has minimal kernel; Quint is spec-only | None |"
+    )
+    lines.append(
+        "| **Effects & Capability Security** | **Explicit `pure` + fine-grained `io[Fs, Net, Clock, Db, ...]`** + lexical `phase(store)` | "
+        "None | None | None | None | Koka/Lean effects; Verus/MoonBit lack `io[Cap]` | None |"
+    )
+    lines.append(
+        "| **Schema / SemVer Evolution** | **Built-in `taut evolve` & `taut pkg` SemVer gate** + SMT-proved bidirectional lenses | "
+        "Manual | Manual | Manual | Manual | None | None |"
+    )
+    lines.append(
+        "| **Single-Source CPU + GPU / AI** | **`@gpu.kernel` / `@gpu.graph`** with E0843 race-free proofs → Metal / CUDA PTX / ROCm HIP / WGSL / SPIR-V / StableHLO | "
+        "External (`rust-gpu` / `cudarc`) | CGO only | Separate MSL shader language | Manual bindings | Limited (Bend 2 pure compute) | Mojo strong on MLIR GPU/MAX |"
+    )
+    lines.append(
+        "| **Typical Binary Size** | **`32.9–51.5 KB`** (matches C `-O3`) | `460–558 KB` | `2.3–3.6 MB` | `~1–5 MB` (runtime libs) | `32.7–49.1 KB` | Varies (WASM/native) | Interpreter / large MAX runtime |"
+    )
+    lines.append(
+        "| **Dev Ergonomics & Feedback** | Go/TS-like syntax, `6 ms` single-file check/JIT, `205 ms` 10k-LOC parallel verify (4,118 proofs) | "
+        "High borrow-checker learning curve; slower builds | Very fast builds, simple syntax, GC & verbose errors | Clean syntax, Apple-centric tooling | Fast compile, manual memory | High proof syntax overhead (Lean/Verus) | Python: top UX; Mojo: >1s compiles |"
+    )
+    lines.append(
+        "| **Ecosystem Maturity (Honest Trade-off)** | **Early** (pure-Taut stdlib + C/Python/DLPack/ObjC FFI; small 3P registry) | Very mature | Very mature | Mature (Apple) | Very mature (C) / growing (Zig) | Academic (Lean) / growing (MoonBit) | Python: #1 ecosystem |"
+    )
+    lines.append("")
+
+    # Section 6: Reproducibility
+    lines.append("## 6. How to Reproduce & Update This Tracker")
     lines.append("")
     lines.append("```sh")
     lines.append("# 1. Build release compiler")
@@ -614,11 +656,31 @@ def main() -> int:
     parser.add_argument("--sync-issue", type=int, help="Update GitHub tracking issue body with latest dashboard")
     parser.add_argument("--comment-issue", action="store_true", help="Also append a timestamped snapshot comment to --sync-issue")
     parser.add_argument("--branch-label", help="Override branch label in metadata (default: current git branch)")
+    parser.add_argument("--rerender-from-json", type=Path, help="Re-render Markdown and/or sync issue directly from an existing latest_perf.json")
     parser.add_argument("--verify-schema", action="store_true", help="Validate existing latest_perf.json & PERFORMANCE.md")
     args = parser.parse_args()
 
     if args.verify_schema:
         return verify_schema(args.output_json, args.output_md)
+
+    if args.rerender_from_json:
+        report = json.loads(args.rerender_from_json.read_text())
+        md_repo = render_markdown(report, issue_number=args.sync_issue or DEFAULT_ISSUE, link_base="../")
+        md_issue = render_markdown(
+            report,
+            issue_number=args.sync_issue or DEFAULT_ISSUE,
+            link_base=f"https://github.com/{args.repo}/blob/main/",
+        )
+        if not args.no_write:
+            args.output_md.write_text(md_repo)
+            print(f"Re-rendered {args.output_md} from {args.rerender_from_json}")
+        if args.sync_issue:
+            print(f"Syncing updated dashboard to {args.repo}#{args.sync_issue}...")
+            github_api("PATCH", f"/repos/{args.repo}/issues/{args.sync_issue}", {"body": md_issue})
+            if args.comment_issue:
+                comment = render_history_comment(report)
+                github_api("POST", f"/repos/{args.repo}/issues/{args.sync_issue}/comments", {"body": comment})
+        return 0
 
     taut_bin = find_taut_bin(args.taut)
 
