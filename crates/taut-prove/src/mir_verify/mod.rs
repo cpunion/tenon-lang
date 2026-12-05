@@ -1078,14 +1078,35 @@ pub fn run_mir_hybrid_pass(program: &Program) -> (Vec<crate::diag::Diagnostic>, 
         })
         .collect();
 
+    let mut enums: BTreeMap<String, &EnumDecl> = BTreeMap::new();
+    for item in &program.items {
+        if let Item::Enum(e) = item {
+            enums.insert(e.name.clone(), e);
+        }
+    }
+    let m5_ctx = m4_m5::M5Ctx {
+        decl_map: &decl_map,
+        type_aliases: &type_aliases,
+        records: &records,
+        enums: &enums,
+        consts: &global_consts,
+    };
+
     let mut handled_fns: BTreeSet<String> = BTreeSet::new();
     let mut effective_results: Vec<MirFnVerifyResult> = Vec::with_capacity(mir_rep.results.len());
     for r in mir_rep.results {
         handled_fns.insert(r.fn_name.clone());
         let final_outcome = match r.outcome {
             MirVerifyOutcome::Unsupported(_) => {
-                if let (Some(&fdecl), Some(&mf)) = (decl_map.get(&r.fn_name), mir_fn_map.get(&r.fn_name)) {
-                    crate::mir_verify_ext::verify_single_fn_via_mir_ext(fdecl, mf, &ext_ctx)
+                if let (Some(&fdecl), Some(&mf)) =
+                    (decl_map.get(&r.fn_name), mir_fn_map.get(&r.fn_name))
+                {
+                    let ext = crate::mir_verify_ext::verify_single_fn_via_mir_ext(fdecl, mf, &ext_ctx);
+                    if matches!(ext, MirVerifyOutcome::Unsupported(_)) {
+                        m4_m5::verify_single_fn_via_mir_m5_hybrid(fdecl, mf, &m5_ctx)
+                    } else {
+                        ext
+                    }
                 } else {
                     r.outcome
                 }
@@ -1097,7 +1118,7 @@ pub fn run_mir_hybrid_pass(program: &Program) -> (Vec<crate::diag::Diagnostic>, 
             outcome: final_outcome,
         });
     }
-    // Also cover functions with float/list/refined-record return refinements that Milestone-3 skipped!
+    // Also cover functions with float/list/refined-record/enum/recursive/inout contracts that Milestone-3 skipped!
     for mf in &mir_prog.functions {
         if handled_fns.contains(&mf.name) {
             continue;
@@ -1105,7 +1126,10 @@ pub fn run_mir_hybrid_pass(program: &Program) -> (Vec<crate::diag::Diagnostic>, 
         let Some(&fdecl) = decl_map.get(&mf.name) else {
             continue;
         };
-        let outcome = crate::mir_verify_ext::verify_single_fn_via_mir_ext(fdecl, mf, &ext_ctx);
+        let mut outcome = crate::mir_verify_ext::verify_single_fn_via_mir_ext(fdecl, mf, &ext_ctx);
+        if matches!(outcome, MirVerifyOutcome::Unsupported(_)) {
+            outcome = m4_m5::verify_single_fn_via_mir_m5_hybrid(fdecl, mf, &m5_ctx);
+        }
         if !matches!(outcome, MirVerifyOutcome::Unsupported(_)) {
             effective_results.push(MirFnVerifyResult {
                 fn_name: mf.name.clone(),
@@ -1162,7 +1186,9 @@ pub fn run_mir_hybrid_pass(program: &Program) -> (Vec<crate::diag::Diagnostic>, 
 mod concrete;
 mod contracts;
 mod driver;
+pub mod m4_m5;
 
+pub use m4_m5::verify_program_via_mir_m5;
 use concrete::*;
 use contracts::*;
 use driver::*;
