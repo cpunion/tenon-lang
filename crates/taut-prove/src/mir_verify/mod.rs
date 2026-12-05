@@ -1032,6 +1032,23 @@ pub struct HybridVerifySummary {
     pub mir_proved_fns: Vec<String>,
 }
 
+impl HybridVerifySummary {
+    /// Total functions inspected by the MIR verifier (proved + refuted + unknown + fallback).
+    pub fn total_checked(&self) -> usize {
+        self.mir_proved + self.mir_refuted + self.mir_unknown + self.mir_unsupported_fallback
+    }
+
+    /// Percentage of inspected functions directly decided by the MIR verifier (without AST fallback).
+    pub fn mir_coverage_pct(&self) -> f64 {
+        let total = self.total_checked();
+        if total == 0 {
+            100.0
+        } else {
+            ((self.mir_proved + self.mir_refuted) as f64) * 100.0 / (total as f64)
+        }
+    }
+}
+
 /// Runs the exact MIR CFG verifier alongside the full AST verifier (`check_program`):
 /// - Eligible functions proved by MIR are recorded in `HybridVerifySummary`.
 /// - Any function refuted by MIR immediately fails closed with an `M0401` diagnostic

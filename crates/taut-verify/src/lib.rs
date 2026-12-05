@@ -5,7 +5,7 @@ pub mod gpu_graph;
 pub mod gpu_writes;
 pub mod mir;
 
-pub use taut_prove::{ghost, l0, mir_verify, modelcheck, smt, sync_solver};
+pub use taut_prove::{ghost, l0, mir_verify, modelcheck, proof_kernel, smt, sync_solver};
 
 pub use checker::{
     CastVerdict, CheckReport, Diagnostic, ProofRecord, ProofTier, ScopedBindingDef, ScopedVarTypes,
@@ -27,9 +27,15 @@ pub use taut_prove::modelcheck::{
     FairnessConstraint, FairnessKind, LabeledEdge, LassoCounterexample, LivenessCheckResult,
     ModelCheckCaseResult, ModelCheckSuiteReport, ModelCheckVerdict, TraceEvent,
     TraceRefinementReport, check_builtin_liveness, check_liveness_leads_to,
-    check_program_protocols, export_program_tla_specs, export_tla_specs,
-    find_fair_liveness_counterexample, render_program_tla_specs, replay_trace_jsonl_file,
+    check_program_protocols, export_program_quint_specs, export_program_tla_specs,
+    export_quint_specs, export_tla_specs, find_fair_liveness_counterexample,
+    render_program_quint_specs, render_program_tla_specs, replay_trace_jsonl_file,
     run_all_protocol_checks, verify_runtime_trace,
+};
+pub use taut_prove::proof_kernel::{
+    KERNEL_PROOF_FORMAT, KernelCmp, KernelProofBundle, KernelProofCert, KernelRule,
+    build_kernel_proof_bundle, compute_kernel_cert_sha256, export_kernel_proof_bundle,
+    verify_kernel_cert, verify_kernel_proof_bundle_dir, verify_kernel_rule,
 };
 pub use taut_prove::smt::{
     ExportedProofCert, ProofAuditReport, begin_proof_recording, end_proof_recording,

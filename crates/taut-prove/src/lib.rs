@@ -10,6 +10,7 @@ pub mod l0;
 pub mod mir_verify;
 pub(crate) mod mir_verify_ext;
 pub mod modelcheck;
+pub mod proof_kernel;
 pub mod smt;
 pub mod sync_solver;
 
@@ -22,9 +23,15 @@ pub use modelcheck::{
     FairnessConstraint, FairnessKind, LabeledEdge, LassoCounterexample, LivenessCheckResult,
     ModelCheckCaseResult, ModelCheckSuiteReport, ModelCheckVerdict, TraceEvent,
     TraceRefinementReport, check_builtin_liveness, check_liveness_leads_to,
-    check_program_protocols, export_program_tla_specs, export_tla_specs,
-    find_fair_liveness_counterexample, render_program_tla_specs, replay_trace_jsonl_file,
+    check_program_protocols, export_program_quint_specs, export_program_tla_specs,
+    export_quint_specs, export_tla_specs, find_fair_liveness_counterexample,
+    render_program_quint_specs, render_program_tla_specs, replay_trace_jsonl_file,
     run_all_protocol_checks, verify_runtime_trace,
+};
+pub use proof_kernel::{
+    KERNEL_PROOF_FORMAT, KernelCmp, KernelProofBundle, KernelProofCert, KernelRule,
+    build_kernel_proof_bundle, compute_kernel_cert_sha256, export_kernel_proof_bundle,
+    verify_kernel_cert, verify_kernel_proof_bundle_dir, verify_kernel_rule,
 };
 pub use smt::{
     ExportedProofCert, ProofAuditReport, begin_proof_recording, end_proof_recording,
