@@ -86,7 +86,7 @@
               <pre><code id="cmd-sh">curl -fsSL https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.sh | sh
 
 # Optional: pin a release tag or install system Z3 + LLVM for L1 SMT &amp; AOT builds
-# TAUT_VERSION=v0.3.0 curl -fsSL .../install.sh | sh
+# TAUT_VERSION=v0.4.0 curl -fsSL .../install.sh | sh
 # macOS: brew install z3 llvm
 # Ubuntu/Debian: sudo apt-get install -y z3 llvm clang</code></pre>
             </div>
@@ -101,14 +101,14 @@
               <pre><code id="cmd-ps">irm https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.ps1 | iex
 
 # Optional: pin a release version
-# $env:TAUT_VERSION = "v0.3.0"; irm .../install.ps1 | iex</code></pre>
+# $env:TAUT_VERSION = "v0.4.0"; irm .../install.ps1 | iex</code></pre>
             </div>
           </div>
 
           <div id="inst-pkg" class="tab-panel" role="tabpanel" hidden>
             <div class="command-card">
               <div class="command-header">
-                <span>Homebrew, WinGet, Scoop, AUR, Gemfury APT/YUM &amp; direct <code>.deb</code>/<code>.rpm</code> (v0.3.0)</span>
+                <span>Homebrew, WinGet, Scoop, AUR, Gemfury APT/YUM &amp; direct <code>.deb</code>/<code>.rpm</code> (v0.4.0)</span>
                 <button class="copy-button" type="button" data-copy="cmd-pkg" hidden>Copy</button>
               </div>
               <pre><code id="cmd-pkg"># Homebrew (macOS &amp; Linux)
@@ -124,9 +124,9 @@ scoop install https://raw.githubusercontent.com/taut-lang/taut/main/packaging/sc
 echo "deb [trusted=yes] https://apt.fury.io/taut-lang/ /" | sudo tee /etc/apt/sources.list.d/taut.list
 sudo apt-get update &amp;&amp; sudo apt-get install -y taut
 
-# Direct .deb from GitHub Releases (v0.3.0)
-curl -LO https://github.com/taut-lang/taut/releases/download/v0.3.0/taut_0.3.0_amd64.deb
-sudo dpkg -i taut_0.3.0_amd64.deb</code></pre>
+# Direct .deb from GitHub Releases (v0.4.0)
+curl -LO https://github.com/taut-lang/taut/releases/download/v0.4.0/taut_0.4.0_amd64.deb
+sudo dpkg -i taut_0.4.0_amd64.deb</code></pre>
             </div>
           </div>
 
@@ -157,7 +157,7 @@ cargo build --release --bin taut
   - uses: actions/checkout@v4
   - uses: taut-lang/setup-taut@v1
     with:
-      version: v0.3.0
+      version: v0.4.0
       install-z3: "true"
       install-llvm: "false"
   - run: taut check src/main.taut

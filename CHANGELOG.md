@@ -2,49 +2,33 @@
 
 All notable changes to **Taut** are documented in this file.
 
-## [Unreleased] — `v0.3.1` Prep
+## [v0.4.0] — 2026-12-06
 
-Compiler architecture hardening, unified Typed SSA Lowered-IR, MIR Verifier Milestone 4–5, Stage-3 self-hosting expansion, TSan-verified concurrency runtime, GPU buffer-reuse & auto-tiling, and contract-aware API docs.
+Major milestone release spanning **45 PRs (#65–#110)**: **`0.91× C (-O3)`** / **`0.90× Rust (-O3)`** / **`0.52× Go`** across all 16 CPU, container & zero-GC cyclic-graph benchmarks (with **33.9 KB** median native binaries), **zero-annotation L0 DBM + minimal-TCB `FarkasUnsat` proof kernel** (`26×` cold-check speedup, `37.3 ms` median), **hardware-ceiling Metal & CUDA Tile-IR LLM operators** (GEMM `98.4%` MPS, FlashAttention-2 Fwd/Bwd, GQA FlashDecoding, MoE SwiGLU, RMSNorm, Q4_0 GEMV), **first-class SIMD across LLVM/JIT/Wasm32**, **PEP 703 Python 3.14t No-GIL wheels**, **Go-style shared global cache with per-package LRU GC**, and **auto-synced documentation website & browser WASM Playground**.
 
 ### Highlights
-- **Compiler Architecture & Modularity (PR #71, #72)**:
-  - Deduplicated lowering verification (`inline_embedded_gpu_shaders_with_mir`, `prepare_program_for_codegen_with_mir`), pruned `taut-codegen` normal dependencies, and externalized `taut_wasm32_rt.c` & `taut_freestanding_rt.c` with Clang `-Wall -Werror` tests.
-  - Split the 5 remaining 4k–6k LOC monolithic Rust modules (`taut-evolve::sym_eval`, `taut-prove::mir_verify`, `taut-prove::smt`, `taut-syntax::comptime`, `taut-syntax::project`) into cohesive submodule directories.
-- **Fault-Tolerant Parser Recovery & Full `SemanticIndex` LSP (PR #73)**:
-  - Added fault-tolerant `parse_with_recovery` for incomplete expressions (`expr.`), statements, unclosed blocks, and top-level items.
-  - Added `expr_end_types` and `ScopedBindingDef` (`FN_VERIFY_CACHE_VERSION = "v5"`) for chained-receiver Hover/Go-to-Def/`.` completion (`wrap(21).describe()`) and lexical-scope-isolated local Rename/References in `taut lsp`.
-- **Unified Typed SSA Lowered-IR & Perceus FIP Drop-Reuse (PR #74)**:
-  - Added `taut-lower::ssa_ir` (`LoweredModule`, `LayoutTable`, explicit `RcInc`/`RcDec`/`MoveSlot`/`AllocReuseObj`, shared POD stack promotion, RC elision, and FIP drop-reuse passes) plus shared C11 `taut_rc_drop_reuse` across Cranelift JIT and LLVM AOT with 3-way differential parity (`Interpreter == JIT == LLVM AOT`, `live_objects == 0`).
-- **MIR Verifier Milestone 4–5 (PR #75)**:
-  - Added `verify_program_via_mir_m5` over `taut-mir` CFG + Z3 SMT with $O(N)$ fresh phi/rc DAG encoding covering nested records + `where` invariants, payload-bearing `enum` ADTs & exhaustive `match`, `List[T]` Fail-Closed bounds safety, exact IEEE-754 `Float`/`Float32`, self-recursive `pure fn` `@verify.decreases` termination, and `inout` + `old(...)` snapshots.
-- **Stage-3 Self-Hosting Compiler Expansion (PR #76)**:
-  - Expanded 0%-Rust `examples/bootstrap/stage3/taut_selfhost.taut` with payload `enum`/`match` destructuring, generic function/record monomorphization (`@s3_same__Int` vs `@s3_same__Text`), capturing closures (`@s3___clo_N`), Fail-Closed selective imports (`import mod.{sym}`), and L0 `requires`/call-site refinement checking (`E0402`) while keeping bit-exact SHA-256 Stage-3 == Stage-4 `.ll` & `.o` fixed point.
-- **Async OS Reactor Hardening, Multi-Channel `select2` & C11 TSan Verification (PR #77)**:
-  - Audited and eliminated all C11 data races under `-fsanitize=thread` in `taut_perceus_core.c` and `taut_sync.c` with zero hot-path overhead; added standalone TSan harness (`test_rt_tsan.c` / `c_runtime_tsan_concurrency_and_reactor`).
-  - Added kernel-parked zero-spin `taut_chan_select2_timeout`, fair `std.sync.sync.select2_recv_timeout`, and hardened macOS `kqueue` mask-downgrade (`EV_DELETE | EV_RECEIPT`) & `EINTR`-safe reactor waits across JIT and AOT.
-- **GPU `@gpu.graph` Buffer Liveness/Reuse & Cross-Backend Auto-Tiling (PR #78)**:
-  - Added `GraphMemoryPlan` (256B-aligned Best-Fit interval coloring + formal zero-aliasing-conflict verifier) wired into `CompiledTensorGraph` and MSL/CUDA/StableHLO emitters.
-  - Added architecture-aware `AutoTilePlan` across Apple Metal, NVIDIA CUDA Ampere+, AMD ROCm CDNA/RDNA, and Vulkan SPIR-V with bank-conflict-free shared-memory padding, cross-backend tiled GEMM kernel emission, and `< 1e-4` numerical parity simulators for GEMM & FlashAttention.
-- **Contract-Aware `taut doc`, Strict `taut pkg verify` & Release Readiness (PR #79)**:
-  - Upgraded `taut doc` (`crates/taut-cli/src/cli/doc.rs`) to emit static HTML (with live sidebar search), Markdown (`API.md`), and `search-index.json` including `///` doc comments, `requires`/`ensures`/`where` contracts, `@domain.attr` tags, `impl` methods, and `@ffi.repr(C)` byte-offset ABI layout tables.
-  - Hardened `taut pkg verify` with per-package SHA-256 mismatch diagnostics, placeholder digest rejection, `--workspace` support, and `verify_package_bundle_integrity`; added `packaging/scripts/check-ecosystem-sync.sh`.
-- **Fine-Grained Capability Effects `io[Cap]` & Lexical `phase(store)` Blocks (PR #80)**:
-  - Added explicit capability effect sets `/ io[Fs, Net, Clock, Db, Env, Process, Stdio, Gpu]` and `/ io[]` with Fail-Closed subset enforcement (`E0860`) across syscalls, user callees, and effect-polymorphic callbacks.
-  - Added context-sensitive `phase(store) { ... }` / `phase store { ... }` short access blocks enforcing no `await` (`E0861`), no structural store mutation/reassignment (`E0862`), and no store/view escape (`E0863`) across JIT and LLVM AOT with zero runtime overhead and `live_objects == 0`.
-- **Minimal-TCB Proof Kernel, First-Class Quint Export & MIR Coverage Telemetry (PR #81)**:
-  - Added zero-external-dependency, WASM-compatible `crates/taut-prove/src/proof_kernel.rs` (`taut verify-proofs <dir> --solver kernel|all`) auditing SHA-256 committed algebraic proof steps (`IntervalContains`, `CongruenceAdd`, `BoundsIndexSafe`, `LinearCombination`, `OctagonTriangle`, `InductionTermination`, `SmtCertIntegrity`).
-  - Added first-class Quint (`.qnt` + `.scope.json`) protocol export (`taut modelcheck --export-quint <dir> --backend quint`) for user `impl StateMachine` and built-in distributed protocols, plus MIR verification coverage percentage reporting (`mir_coverage_pct()`).
-- **RPO Unified `ssa_ir` Expansion, Kernel-Parked N-Way `select` & `AsyncIterator` (PR #82)**:
-  - Upgraded `taut-lower::ssa_ir` to Reverse Post-Order (RPO) block lowering with `MirType::Any` merge-param refinement, adding full Tuple (`TAG_TUPLE = 9`) and payload `Enum` destructuring with 3-way differential parity (`Interpreter == Cranelift JIT == LLVM AOT`, `live_objects == 0`).
-  - Added kernel-parked fair round-robin `taut_chan_select_n_timeout` (TSan verified across 4 channels), `std.sync.sync.select_recv_any_timeout`, `std.core.iter.AsyncIterator`, and `ChannelStream[T]`.
-- **Package Evolution SemVer Gate, Multi-Node Raft-KV Substrate, OS Sandbox & `SyncArchetype` (PR #83)**:
-  - Integrated `taut_evolve::check_evolution` into `taut pkg publish --prev` and `taut pkg verify --evolve-against` (Fail-Closed blocking breaking schema changes without a major SemVer bump).
-  - Added multi-node deterministic Raft-KV consensus substrate (`crates/taut-dist/src/raft_substrate.rs`) with split-brain quorum fencing & snapshot recovery, symlink-hardened macOS Apple Seatbelt / Linux rlimit OS sandbox (`crates/taut-dist/src/sandbox.rs`), and extensible `pub interface SyncArchetype` in `std/sync/topology.taut`.
-- **Windows Native CI, Android/Windows ELF/COFF ABI Checks & Stage-3 Expansion (PR #84)**:
-  - Added native `windows-latest` CI job in `.github/workflows/ci.yml` and structural Android AArch64 ELF64 / Windows ARM64 & x86_64 COFF ABI symbol verification (`crates/taut-llvm/tests/cross_target_abi.rs`).
-  - Expanded 0%-Rust Stage-3 self-hosting compiler with `mutate`, `phase(store)`, and LIFO `defer` cleanup blocks while keeping bit-exact SHA-256 Stage-3 == Stage-4 `.ll` & `.o` fixed point.
-- **Multi-Device SPMD Collectives, BF16 Checkpoint Parity & Qualification Harness (PR #85)**:
-  - Added executable Ring-AllReduceSum / AllGather, Data-Parallel (DP=2/4/8), Megatron Tensor-Parallel (TP=2/4/8), and BF16 dynamic loss-scaling checkpoint/resume bit-exact parity verification in `crates/taut-gpu/src/tile_ir/ad_spmd.rs` + `tests/gpu/qualify_hetero.py`.
+- **Zero-Annotation Formal Verification Depth, Minimal-TCB `FarkasUnsat` Kernel & 26× Cold-Check Speedup (PR #80, #81, #98, #101, #108)**:
+  - Added fine-grained capability effect sets `io[Fs, Net, Clock, Db, Env, Process, Stdio, Gpu]` (`E0860`) and lexical `phase(store)` access blocks (`E0861`–`E0863`).
+  - Built zero-external-dependency, WASM-compatible `crates/taut-prove/src/proof_kernel.rs` (`taut verify-proofs --solver kernel|all`) with in-process `FarkasUnsat` proof auditing across offset-indexed multi-hop list bounds, `nsw` overflow freedom (`+`/`-`/`*`), and NonZero divisors (`811` stdlib kernel-audited proofs; `1,599` zero-annotation auto-proofs across all 16 benchmarks at `0.00%` annotation density).
+  - Added 4-hop L0 DBM relational bounds, difference-alias tracking (`m = hi - lo + 1`) with sound mutation invalidation, binary-search midpoint synthesis, exact pure-LIA shift encoding (`(mod (* x 2^k) 2^64)`), and speculative fast-budget bounds elision — cutting `12_list_sort` cold check `26.7×` (`1,650 ms -> 61.8 ms`) and median benchmark cold check to **`37.3 ms`**.
+  - Added first-class Quint (`.qnt` + `.scope.json`) protocol export (`taut modelcheck --export-quint`) and per-function LSP proof/counterexample diagnostics (PR #103).
+- **C-Class Native Performance & Zero-GC Stdlib Containers — `0.91× C (-O3)` Geomean (PR #90, #92–#97, #99, #101, #110)**:
+  - **First-Class Hardware SIMD**: Added `Float32x8`, zero-alloc 16B bitmask probes, vector load/select/shuffle, first-class SIMD operators, and hardware FMA (`@llvm.fma.v2f64` / `mul_add`) across **LLVM 22 AOT, Cranelift JIT, and Wasm32 `v128` (`-msimd128`)** (`07_simd_dot` at `1.01× C`, `0.98× Rust`).
+  - **LLVM AOT & Memory Optimizations**: Interprocedural uniqueness, stack-promoted `@ffi.packed` SROA, mutable record SROA, 64B-aligned Flat POD `List[Pod]` with loop-level `(len, cap)` register caching (`16_pod_record_vec` at `1.02× C`, `0.90× Rust`, `cow_clones=0`, `live_objects=0`), Apple Silicon ThinLTO `-mcpu=native`, and `cold noreturn` trap declarations (`@taut_rt_panic`/`@taut_rt_assert_fail`/`@taut_rt_overflow_trap`).
+  - **High-Performance Stdlib**: 16-way SwissTable `Map` (`0.90× C`), 32-way flat-arena B-Tree `OrderedMap` (`0.64× C`), 4-ary `MinHeap` (`0.77× C`), branchless Lomuto `pdqsort` (`0.44× C`), SIMD JSON/Text scanners, zero-GC generational `CyclicGraph` (`0.98× C`, `5.5×` faster than Go GC), and Slowloris-hardened C10K HTTP server.
+- **GPU / AI Tile-IR Closed Loop Across Apple Metal & NVIDIA CUDA (PR #78, #85, #91, #100, #102, #109)**:
+  - Added compiler-generated zero-hand-edit Metal & CUDA Tile-IR headers (7 Metal + 4 CUDA headers guarded by byte-exact CI drift checks) plus persistent hardware autotuning cache & pluggable Linalg+GPU MLIR dialect export.
+  - Physical Apple M4 Max parity: FP16 `simdgroup_float8x8` GEMM **`14.72 TFLOPS` (`98.4%` of Apple MPS)**, Causal FlashAttention-2 Fwd **`10.06 TFLOPS`**, zero-atomic FlashAttention-2 Bwd `dQ/dK/dV` **`2.48 TFLOPS`**, register-promoted GQA KV-Cache FlashDecoding **`393.6 GB/s`**, fused SwiGLU + Sparse MoE Top-K **`476.1 GB/s`**, fused FP32 RMSNorm **`463.7 GB/s`**, and quantized `Q4_0` GEMV **`634.3 GB/s`**.
+  - Added multi-device SPMD collectives (Ring-AllReduce/AllGather, DP/TP) and BF16 checkpoint parity verification.
+- **PEP 703 Free-Threaded Python 3.14t No-GIL & Self-Contained PEP 517 Wheels (PR #89, #103)**:
+  - Added `taut build --export python` producing self-contained PEP 517 wheels and PEP 703 No-GIL extensions with atomic shared RC and zero-copy Buffer/DLPack tensors (**`219.7×`** 1T speedup vs pure Python, **`7.76×`** 8-thread weak scaling, **`44.8×`** zero-copy dot product, `live_objects=0`).
+- **Go-Style Unified Global Cache & Auto-Synced Website / Playground (PR #87, #88, #104–#107)**:
+  - Added unified global cache root (`taut cache dir|status|gc|clean`) with two-tier per-package version LRU, variant buckets (`rt_mask` + monomorphized symbols) to prevent multi-repo thrashing, 24h working-set grace window, and detached async background GC.
+  - Added `scripts/sync_site.py` + `scripts/verify_site_and_examples.py` keeping `site/` (27 stdlib namespaces / 107 modules, 36 keywords, 48 domain attrs, 20 CLI commands, 83 error codes, 16 benchmarks), `README.md`, and the browser WASM Playground automatically synced and verified on every CI run.
+- **Compiler Architecture, Unified SSA-IR, Stage-3 Self-Hosting & Ecosystem Tooling (PR #65–#77, #79, #82–#84)**:
+  - Unified Perceus RC core (`taut_perceus_core.c`) and Typed SSA Lowered-IR (`taut-lower::ssa_ir`) with FIP drop-reuse across Cranelift JIT and LLVM AOT, split `taut-prove` / `taut-lower` / `taut-cli` modules, and added TSan-verified async OS reactor (`select2`/`select_n_timeout`, `AsyncIterator`).
+  - Expanded 0%-Rust Stage-3 self-hosting compiler (`ADTs`, monomorphized generics, closures, `mutate`, `phase(store)`, LIFO `defer`, L0 checks) maintaining bit-exact SHA-256 Stage-3 == Stage-4 fixed point (`4.8s`).
+  - Added MIR Verifier Milestone 4–5, fault-tolerant LSP parser recovery & `SemanticIndex`, contract-aware `taut doc`, `taut pkg verify --evolve-against` SemVer gate, Raft-KV substrate, Seatbelt/rlimit OS sandbox, and native Windows CI.
 
 ---
 

@@ -293,7 +293,7 @@ jobs:
           cat > release_notes.md <<EOF
           ## Taut ${TAG}
 
-          Multi-platform release of the **Taut** compiler toolchain (\`taut\`, \`taut-llm\`, \`taut-dist\`, and full 21-namespace \`std/\` library).
+          Multi-platform release of the **Taut** compiler toolchain (\`taut\`, \`taut-llm\`, \`taut-dist\`, and full 27-namespace \`std/\` library).
 
           ### Quick Install
           **Homebrew (macOS & Linux):**
