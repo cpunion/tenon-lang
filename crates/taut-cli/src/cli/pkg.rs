@@ -127,7 +127,7 @@ pub(crate) fn cmd_cache(args: &[String]) -> ExitCode {
             }
             let bg_pol = taut_syntax::cache::GcPolicy::from_env_background();
             println!(
-                "Total shared cache: {} files, {:.2} MiB  (auto-GC policy: budget={} MiB -> {}%, keep {} versions/pkg, max-age={}d)",
+                "Total shared cache: {} files, {:.2} MiB  (auto-GC policy: budget={} MiB -> {}%, keep={}/pkg [burst={}, grace={}h], max-age={}d)",
                 total_files,
                 total_bytes as f64 / (1024.0 * 1024.0),
                 bg_pol.max_bytes / (1024 * 1024),
@@ -135,6 +135,10 @@ pub(crate) fn cmd_cache(args: &[String]) -> ExitCode {
                 bg_pol
                     .keep_versions_per_bucket
                     .unwrap_or(taut_syntax::cache::DEFAULT_KEEP_VERSIONS_PER_BUCKET),
+                bg_pol
+                    .burst_keep_versions
+                    .unwrap_or(taut_syntax::cache::DEFAULT_BURST_KEEP_VERSIONS),
+                bg_pol.active_grace_age.as_secs() / 3600,
                 bg_pol
                     .max_age
                     .map(|d| d.as_secs() / 86_400)
@@ -169,6 +173,23 @@ pub(crate) fn cmd_cache(args: &[String]) -> ExitCode {
                 .and_then(|w| w[1].parse::<usize>().ok())
             {
                 policy.keep_versions_per_bucket = if k == 0 { None } else { Some(k) };
+                if let Some(bk) = policy.burst_keep_versions {
+                    policy.burst_keep_versions = Some(bk.max(k));
+                }
+            }
+            if let Some(bk) = args
+                .windows(2)
+                .find(|w| w[0] == "--burst-keep")
+                .and_then(|w| w[1].parse::<usize>().ok())
+            {
+                policy.burst_keep_versions = Some(bk);
+            }
+            if let Some(h) = args
+                .windows(2)
+                .find(|w| w[0] == "--grace-hours")
+                .and_then(|w| w[1].parse::<u64>().ok())
+            {
+                policy.active_grace_age = std::time::Duration::from_secs(h.saturating_mul(3600));
             }
             if let Some(days) = args
                 .windows(2)

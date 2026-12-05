@@ -305,6 +305,14 @@ pub fn compile_with_options(
             .unwrap_or_default()
     );
 
+    let rt_feat_mask: u8 = ((is_freestanding as u8) << 0)
+        | (((opts.optimize_size && !opts.debug_info) as u8) << 1)
+        | ((uses_sys_core as u8) << 2)
+        | ((uses_sync as u8) << 3)
+        | ((uses_net as u8) << 4)
+        | ((uses_os as u8) << 5)
+        | ((uses_http as u8) << 6);
+
     let flags_tag = taut_syntax::cache::short_stable_tag(&flags_sig);
 
     let mut cached_objects = 0usize;
@@ -314,7 +322,12 @@ pub fn compile_with_options(
     let rt_input_path = if opts.output_kind == OutputKind::Executable && is_host_target {
         if let Some(cd) = &cache_dir {
             let rt_key = sha256_hex_parts(&[b"rt-v1", rt_c.as_bytes(), flags_sig.as_bytes()]);
-            let rt_cache_obj = cd.join(format!("rt_{}__{}.o", flags_tag, &rt_key[..24]));
+            let rt_cache_obj = cd.join(format!(
+                "rt_f{:02x}_{}__{}.o",
+                rt_feat_mask,
+                flags_tag,
+                &rt_key[..24]
+            ));
             if rt_cache_obj.is_file() {
                 taut_syntax::cache::touch_if_stale(&rt_cache_obj);
                 cached_objects += 1;
@@ -664,9 +677,14 @@ pub fn compile_with_options(
                         handles.push(s.spawn(move || -> Result<(PathBuf, bool, bool), String> {
                             let ukey = sha256_hex_parts(&[b"ir-v1", unit_ir.as_bytes(), flags_sig_ref.as_bytes()]);
                             if let Some(cd) = cache_dir_ref {
+                                // Distinguish distinct monomorphized generic instantiations across repos
+                                // so Repo A (`Map[Text, Int]`) and Repo B (`Map[Int, Float]`) get separate
+                                // buckets and never evict each other, while identical instantiations share 100%!
+                                let sym_tag = unit_def_sym_tag(unit_ir);
                                 let cached_o = cd.join(format!(
-                                    "unit_{}_{}__{}.o",
+                                    "unit_{}_{}_{}__{}.o",
                                     unit_bucket,
+                                    sym_tag,
                                     flags_tag_ref,
                                     &ukey[..24]
                                 ));
@@ -1339,5 +1357,26 @@ pub fn compile_and_run_for_test(
         let _ = fs::remove_file(ebc);
     }
     Ok((art, out))
+}
+
+/// Computes a short deterministic tag of the LLVM function symbol names defined in `unit_ir`.
+/// Repos that monomorphize identical generic instantiations produce the same tag (100% cache
+/// sharing), while distinct instantiations (e.g. `Map[Text, Int]` vs `Map[Int, Float]`) land in
+/// separate GC buckets and never evict each other.
+fn unit_def_sym_tag(unit_ir: &str) -> String {
+    let mut syms: Vec<&str> = Vec::new();
+    for line in unit_ir.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("define ") {
+            if let Some(at_pos) = trimmed.find('@') {
+                let after = &trimmed[at_pos + 1..];
+                if let Some(lparen) = after.find('(') {
+                    syms.push(&after[..lparen]);
+                }
+            }
+        }
+    }
+    syms.sort_unstable();
+    taut_syntax::cache::short_stable_tag(&syms.join("\n"))
 }
 
