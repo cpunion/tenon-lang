@@ -534,6 +534,7 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
     let mut emit_cuda: Option<PathBuf> = None;
     let mut emit_spirv_glsl: Option<PathBuf> = None;
     let mut emit_stablehlo: Option<PathBuf> = None;
+    let mut emit_mlir: Option<PathBuf> = None;
     let mut emit_ts: Option<PathBuf> = None;
     let mut emit_mjs: Option<PathBuf> = None;
     let mut emit_swift: Option<PathBuf> = None;
@@ -590,6 +591,10 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
             }
             "--emit-stablehlo" if i + 1 < args.len() => {
                 emit_stablehlo = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--emit-mlir" if i + 1 < args.len() => {
+                emit_mlir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--gpu-opt" if i + 1 < args.len() => {
@@ -1000,6 +1005,23 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
         println!("Emitted Google TPU / XLA StableHLO MLIR ({} bytes) -> `{}`", mlir.len(), p.display());
+    }
+    if let Some(p) = &emit_mlir {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let mlir = taut_gpu::tile_ir::emit_mlir::emit_program_mlir(
+            &prog,
+            taut_gpu::tile_ir::GpuOptConfig::all(),
+            taut_gpu::tile_ir::emit_mlir::GpuArchTarget::NvidiaHopperSm90,
+        );
+        if let Err(error) = fs::write(p, &mlir) {
+            eprintln!("could not write MLIR to {}: {error}", p.display());
+            return ExitCode::from(1);
+        }
+        println!("Emitted Pluggable Linalg+GPU MLIR ({} bytes) -> `{}`", mlir.len(), p.display());
     }
     if let Some(p) = &emit_webgpu {
         if let Some(parent) = p.parent() {
