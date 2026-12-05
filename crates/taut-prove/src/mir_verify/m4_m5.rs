@@ -140,12 +140,12 @@ impl M5Sym {
     }
 }
 
-struct M5Ctx<'a> {
-    decl_map: &'a BTreeMap<String, &'a FnDecl>,
-    type_aliases: &'a BTreeMap<String, &'a TypeAliasDecl>,
-    records: &'a BTreeMap<String, &'a RecordDecl>,
-    enums: &'a BTreeMap<String, &'a EnumDecl>,
-    consts: &'a BTreeMap<String, &'a ConstDecl>,
+pub(super) struct M5Ctx<'a> {
+    pub(super) decl_map: &'a BTreeMap<String, &'a FnDecl>,
+    pub(super) type_aliases: &'a BTreeMap<String, &'a TypeAliasDecl>,
+    pub(super) records: &'a BTreeMap<String, &'a RecordDecl>,
+    pub(super) enums: &'a BTreeMap<String, &'a EnumDecl>,
+    pub(super) consts: &'a BTreeMap<String, &'a ConstDecl>,
 }
 
 struct M5SmtBuilder {
@@ -302,7 +302,14 @@ impl M5SmtBuilder {
         }
     }
 
-    fn merge_sym(&self, cond: &str, t: &M5Sym, e: &M5Sym) -> Result<M5Sym, String> {
+    fn bind_fresh(&mut self, prefix: &str, smt_ty: &str, expr: String) -> String {
+        let name = self.fresh(prefix);
+        self.decl_const(name.clone(), smt_ty, None);
+        self.assert_formula(format!("(= {} {})", name, expr));
+        name
+    }
+
+    fn merge_sym(&mut self, cond: &str, t: &M5Sym, e: &M5Sym) -> Result<M5Sym, String> {
         match (t, e) {
             (
                 M5Sym::Int {
@@ -311,13 +318,27 @@ impl M5SmtBuilder {
                     signed,
                 },
                 M5Sym::Int { term: rt, .. },
-            ) => Ok(M5Sym::Int {
-                term: format!("(ite {} {} {})", cond, lt, rt),
-                bits: *bits,
-                signed: *signed,
-            }),
+            ) => {
+                if lt == rt {
+                    return Ok(M5Sym::Int {
+                        term: lt.clone(),
+                        bits: *bits,
+                        signed: *signed,
+                    });
+                }
+                let term = self.bind_fresh("phi", "Int", format!("(ite {} {} {})", cond, lt, rt));
+                Ok(M5Sym::Int {
+                    term,
+                    bits: *bits,
+                    signed: *signed,
+                })
+            }
             (M5Sym::Bool(lt), M5Sym::Bool(rt)) => {
-                Ok(M5Sym::Bool(format!("(ite {} {} {})", cond, lt, rt)))
+                if lt == rt {
+                    return Ok(M5Sym::Bool(lt.clone()));
+                }
+                let term = self.bind_fresh("phi", "Bool", format!("(ite {} {} {})", cond, lt, rt));
+                Ok(M5Sym::Bool(term))
             }
             (
                 M5Sym::Float {
@@ -328,10 +349,21 @@ impl M5SmtBuilder {
                     term: rt,
                     is_f32: rf,
                 },
-            ) if lf == rf => Ok(M5Sym::Float {
-                term: format!("(ite {} {} {})", cond, lt, rt),
-                is_f32: *lf,
-            }),
+            ) if lf == rf => {
+                if lt == rt {
+                    return Ok(M5Sym::Float {
+                        term: lt.clone(),
+                        is_f32: *lf,
+                    });
+                }
+                let smt_ty = if *lf {
+                    "(_ FloatingPoint 8 24)"
+                } else {
+                    "(_ FloatingPoint 11 53)"
+                };
+                let term = self.bind_fresh("phi", smt_ty, format!("(ite {} {} {})", cond, lt, rt));
+                Ok(M5Sym::Float { term, is_f32: *lf })
+            }
             (
                 M5Sym::Record {
                     name: ln,
@@ -374,9 +406,14 @@ impl M5SmtBuilder {
                     }
                     merged_vs.push((vn.clone(), mps));
                 }
+                let tag = if lt == rt {
+                    lt.clone()
+                } else {
+                    self.bind_fresh("etag", "Int", format!("(ite {} {} {})", cond, lt, rt))
+                };
                 Ok(M5Sym::Enum {
                     name: ln.clone(),
-                    tag: format!("(ite {} {} {})", cond, lt, rt),
+                    tag,
                     variants: merged_vs,
                 })
             }
@@ -391,11 +428,28 @@ impl M5SmtBuilder {
                     len: rl,
                     arr: ra,
                 },
-            ) if le == re => Ok(M5Sym::List {
-                elem_shape: le.clone(),
-                len: format!("(ite {} {} {})", cond, ll, rl),
-                arr: format!("(ite {} {} {})", cond, la, ra),
-            }),
+            ) if le == re => {
+                let len = if ll == rl {
+                    ll.clone()
+                } else {
+                    self.bind_fresh("llen", "Int", format!("(ite {} {} {})", cond, ll, rl))
+                };
+                let arr = if la == ra {
+                    la.clone()
+                } else {
+                    let esmt = le.smt_scalar_sort().map(|(s, _)| s).unwrap_or("Int");
+                    self.bind_fresh(
+                        "larr",
+                        &format!("(Array Int {})", esmt),
+                        format!("(ite {} {} {})", cond, la, ra),
+                    )
+                };
+                Ok(M5Sym::List {
+                    elem_shape: le.clone(),
+                    len,
+                    arr,
+                })
+            }
             _ => Err(format!(
                 "incompatible branch merge shapes {:?} vs {:?}",
                 t.shape(),
@@ -933,7 +987,7 @@ pub fn verify_program_via_mir_m5(program: &Program) -> MirVerifyReport {
         let Some(decl) = decl_map.get(&mf.name).copied() else {
             continue;
         };
-        let outcome = verify_single_fn_m5(decl, mf, &ctx);
+        let outcome = verify_single_fn_m5(decl, mf, &ctx, false);
         results.push(MirFnVerifyResult {
             fn_name: mf.name.clone(),
             outcome,
@@ -942,7 +996,23 @@ pub fn verify_program_via_mir_m5(program: &Program) -> MirVerifyReport {
     MirVerifyReport { results }
 }
 
-fn verify_single_fn_m5(decl: &FnDecl, mf: &MirFunction, ctx: &M5Ctx<'_>) -> MirVerifyOutcome {
+pub(super) fn verify_single_fn_via_mir_m5_hybrid(
+    decl: &FnDecl,
+    mf: &MirFunction,
+    ctx: &M5Ctx<'_>,
+) -> MirVerifyOutcome {
+    verify_single_fn_m5(decl, mf, ctx, true)
+}
+
+fn verify_single_fn_m5(
+    decl: &FnDecl,
+    mf: &MirFunction,
+    ctx: &M5Ctx<'_>,
+    require_post_contract: bool,
+) -> MirVerifyOutcome {
+    if !decl.type_params.is_empty() || decl.is_ghost {
+        return MirVerifyOutcome::Unsupported("generic or ghost fn".into());
+    }
     if let Err(ir_errs) = verify_mir_fn(mf) {
         return MirVerifyOutcome::IrInvalid(ir_errs.into_iter().map(|e| e.message).collect());
     }
@@ -951,8 +1021,8 @@ fn verify_single_fn_m5(decl: &FnDecl, mf: &MirFunction, ctx: &M5Ctx<'_>) -> MirV
             "loops are verified by Milestone-3 loop driver; M5 covers DAG/ADT/List/Float/Recursion/Inout".into(),
         );
     }
-    if mf.blocks.is_empty() {
-        return MirVerifyOutcome::Unsupported("empty MIR function".into());
+    if mf.blocks.is_empty() || mf.blocks.len() > 256 {
+        return MirVerifyOutcome::Unsupported("empty or oversized MIR CFG in M5".into());
     }
     for bb in &mf.blocks {
         for inst in &bb.insts {
@@ -1011,6 +1081,17 @@ fn verify_single_fn_m5(decl: &FnDecl, mf: &MirFunction, ctx: &M5Ctx<'_>) -> MirV
         },
         None => None,
     };
+    let has_ret_refinement = ret_resolved
+        .as_ref()
+        .is_some_and(|(_, preds)| !preds.is_empty());
+    let decreases_expr = extract_decreases_attr(decl);
+    if require_post_contract
+        && decl.ensures.is_empty()
+        && !has_ret_refinement
+        && decreases_expr.is_none()
+    {
+        return MirVerifyOutcome::Unsupported("no postconditions or return refinement".into());
+    }
 
     for req in &decl.requires {
         match encode_m5_contract(req, &entry_env, None, None, ctx, &mut b) {
@@ -1022,7 +1103,6 @@ fn verify_single_fn_m5(decl: &FnDecl, mf: &MirFunction, ctx: &M5Ctx<'_>) -> MirV
         }
     }
 
-    let decreases_expr = extract_decreases_attr(decl);
     let entry_decreases_term: Option<String> = if let Some(ref dec_e) = decreases_expr {
         match encode_m5_contract(dec_e, &entry_env, None, None, ctx, &mut b)
             .and_then(|v| v.as_int().map(|s| s.to_string()))
@@ -1053,6 +1133,7 @@ fn verify_single_fn_m5(decl: &FnDecl, mf: &MirFunction, ctx: &M5Ctx<'_>) -> MirV
     let mut incoming: BTreeMap<usize, Vec<InEdge>> = BTreeMap::new();
     let mut val_syms: BTreeMap<MirVal, M5Sym> = BTreeMap::new();
     let mut obligations: Vec<(String, String)> = Vec::new();
+    let mut mul_obligations: Vec<(String, String)> = Vec::new();
     let mut returns: Vec<(String, Option<M5Sym>, BTreeMap<String, M5Sym>)> = Vec::new();
 
     for &bb_idx in &topo {
@@ -1069,14 +1150,15 @@ fn verify_single_fn_m5(decl: &FnDecl, mf: &MirFunction, ctx: &M5Ctx<'_>) -> MirV
             let rc = if edges.len() == 1 {
                 edges[0].cond.clone()
             } else {
-                format!(
+                let raw_or = format!(
                     "(or {})",
                     edges
                         .iter()
                         .map(|e| e.cond.as_str())
                         .collect::<Vec<_>>()
                         .join(" ")
-                )
+                );
+                b.bind_fresh("rc", "Bool", raw_or)
             };
             // Merge block params across incoming edges.
             for (pidx, bp) in bb.params.iter().enumerate() {
@@ -1194,7 +1276,15 @@ fn verify_single_fn_m5(decl: &FnDecl, mf: &MirFunction, ctx: &M5Ctx<'_>) -> MirV
                     let (Some(lv), Some(rv)) = (val_syms.get(lhs).cloned(), val_syms.get(rhs).cloned()) else {
                         return MirVerifyOutcome::Unsupported("missing binary operands".into());
                     };
-                    let res = match encode_m5_mir_binop(op, lv, rv, &rc, &mut b, &mut obligations) {
+                    let res = match encode_m5_mir_binop(
+                        op,
+                        lv,
+                        rv,
+                        &rc,
+                        &mut b,
+                        &mut obligations,
+                        &mut mul_obligations,
+                    ) {
                         Ok(v) => v,
                         Err(r) => return MirVerifyOutcome::Unsupported(r),
                     };
@@ -1642,8 +1732,8 @@ fn verify_single_fn_m5(decl: &FnDecl, mf: &MirFunction, ctx: &M5Ctx<'_>) -> MirV
                     Ok(s) => s,
                     Err(r) => return MirVerifyOutcome::Unsupported(r),
                 };
-                let tcond = conjoin_cond(&rc, cstr);
-                let econd = conjoin_cond(&rc, &format!("(not {})", cstr));
+                let tcond = b.bind_fresh("brt", "Bool", conjoin_cond(&rc, cstr));
+                let econd = b.bind_fresh("bre", "Bool", conjoin_cond(&rc, &format!("(not {})", cstr)));
                 let targs: Vec<M5Sym> = match then_args
                     .iter()
                     .map(|a| val_syms.get(a).cloned().ok_or("missing then arg".to_string()))
@@ -1700,6 +1790,19 @@ fn verify_single_fn_m5(decl: &FnDecl, mf: &MirFunction, ctx: &M5Ctx<'_>) -> MirV
                     clause: clause.clone(),
                     counterexample: clean_m5_model(ce),
                 };
+            }
+            SmtOutcome::Unknown(reason) => {
+                return MirVerifyOutcome::Unknown(format!("{} undetermined: {}", clause, reason));
+            }
+        }
+    }
+
+    // Check multiplication 64-bit bounds conservatively (`Unknown` if wrapping is possible, matching M3).
+    for (clause, ob) in &mul_obligations {
+        match b.check_obligation(ob) {
+            SmtOutcome::Proved => {}
+            SmtOutcome::Counterexample(_) => {
+                return MirVerifyOutcome::Unknown(format!("{} may overflow 64-bit signed Int (Fail-Closed)", clause));
             }
             SmtOutcome::Unknown(reason) => {
                 return MirVerifyOutcome::Unknown(format!("{} undetermined: {}", clause, reason));
@@ -1775,22 +1878,29 @@ fn encode_m5_mir_binop(
     rc: &str,
     b: &mut M5SmtBuilder,
     obligations: &mut Vec<(String, String)>,
+    mul_obligations: &mut Vec<(String, String)>,
 ) -> Result<M5Sym, String> {
     match (lv, rv) {
         (M5Sym::Int { term: l, .. }, M5Sym::Int { term: r, .. }) => match op {
-            "Add" | "+" => Ok(M5Sym::Int {
-                term: encode_wrap64_add(&l, &r),
-                bits: 64,
-                signed: true,
-            }),
-            "Sub" | "-" => Ok(M5Sym::Int {
-                term: encode_wrap64_sub(&l, &r),
-                bits: 64,
-                signed: true,
-            }),
+            "Add" | "+" => {
+                let term = b.bind_fresh("add", "Int", encode_wrap64_add(&l, &r));
+                Ok(M5Sym::Int {
+                    term,
+                    bits: 64,
+                    signed: true,
+                })
+            }
+            "Sub" | "-" => {
+                let term = b.bind_fresh("sub", "Int", encode_wrap64_sub(&l, &r));
+                Ok(M5Sym::Int {
+                    term,
+                    bits: 64,
+                    signed: true,
+                })
+            }
             "Mul" | "*" => {
-                let prod = format!("(* {} {})", l, r);
-                obligations.push((
+                let prod = b.bind_fresh("mul", "Int", format!("(* {} {})", l, r));
+                mul_obligations.push((
                     "integer multiplication overflow check".into(),
                     implies_cond(
                         rc,
