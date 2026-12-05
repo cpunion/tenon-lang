@@ -44,7 +44,10 @@ pub(crate) fn cmd_run(args: &[String]) -> ExitCode {
     #[cfg(feature = "jit")]
     {
     let mut jit_prog = prog.clone();
-    if let Err(e) = taut_gpu::gpu_shader::inline_embedded_gpu_shaders(&mut jit_prog) {
+    if let Err(e) = taut_gpu::gpu_shader::inline_embedded_gpu_shaders_with_mir(
+        &mut jit_prog,
+        Some(&report.mir),
+    ) {
         eprintln!("gpu shader inline error: {}", e);
         return ExitCode::from(1);
     }
@@ -247,7 +250,10 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
         #[cfg(feature = "jit")]
         {
         let mut jit_prog = prog.clone();
-        if let Err(e) = taut_gpu::gpu_shader::inline_embedded_gpu_shaders(&mut jit_prog) {
+        if let Err(e) = taut_gpu::gpu_shader::inline_embedded_gpu_shaders_with_mir(
+        &mut jit_prog,
+        Some(&report.mir),
+    ) {
             eprintln!("FAIL `{}` gpu shader inline error: {}", pkg.display(), e);
             total_failed += selected.len();
             continue;

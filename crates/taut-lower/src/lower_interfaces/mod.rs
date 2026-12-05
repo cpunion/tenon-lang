@@ -538,11 +538,24 @@ use exprs::{collect_free_vars_expr, find_mutably_captured_vars_in_block, program
 
 
 pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram, String> {
-    prepare_program_for_codegen_with(program, |_| Ok(()))
+    prepare_program_for_codegen_with_mir(program, None, |_| Ok(()))
 }
 
 pub fn prepare_program_for_codegen_with<F>(
     program: &Program,
+    pre_lower: F,
+) -> Result<PreparedProgram, String>
+where
+    F: FnOnce(&mut Program) -> Result<(), String>,
+{
+    prepare_program_for_codegen_with_mir(program, None, pre_lower)
+}
+
+/// Prepares a program for codegen, reusing precomputed [`taut_verify::VerifiedMir`] facts
+/// (such as statically proved `infallible_casts`) to avoid re-running full verification inside lowering.
+pub fn prepare_program_for_codegen_with_mir<F>(
+    program: &Program,
+    precomputed_mir: Option<&taut_verify::VerifiedMir>,
     pre_lower: F,
 ) -> Result<PreparedProgram, String>
 where
@@ -599,7 +612,9 @@ where
 
     let layout = LayoutEngine::from_program(&expanded);
     let comptime_ctx = ComptimeContext::from_program(&expanded);
-    let infallible_casts = if program_uses_refinement_casts(&expanded) {
+    let infallible_casts = if let Some(mir) = precomputed_mir {
+        mir.infallible_casts.clone()
+    } else if program_uses_refinement_casts(&expanded) {
         taut_verify::check_program(&expanded).infallible_casts
     } else {
         BTreeSet::new()

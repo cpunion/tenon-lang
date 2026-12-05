@@ -1253,3 +1253,141 @@ pub fn demo() Int {
             hints
         );
     }
+
+    #[test]
+    fn lsp_semantic_index_resolves_generic_receiver_hover_definition_and_completion() {
+        let src = r#"pub record Boxed[T] {
+    value T
+}
+
+pub pure fn wrap[T](x T) Boxed[T] {
+    Boxed { value = x }
+}
+
+impl Boxed[Text] {
+    pub pure fn describe(self) Text {
+        self.value
+    }
+}
+
+impl Boxed[Int] {
+    pub pure fn describe(self) Int {
+        self.value * 2
+    }
+}
+
+pub fn demo() Int {
+    let b = wrap(21)
+    let v = b.value
+    let d = b.describe()
+    v + d
+}
+"#;
+        // Edited buffer where the user just typed `b.` mid-edit (transient syntax error)
+        let edited_with_dot = src.replace("    v + d\n", "    b.\n");
+        let uri = "file:///tmp/taut_lsp_semantic_nav_test.taut";
+        let mut input = Vec::new();
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })));
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "taut", "version": 1, "text": src } }
+        })));
+        // 1. Hover on local `b` (line 22: `    let v = b.value`, col 12) -> `b: Boxed[Int]`
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 22, "character": 12 } }
+        })));
+        // 2. Hover on `b.describe` (line 23: `    let d = b.describe()`, col 16) -> MUST resolve `Boxed[Int].describe` (NOT `Boxed[Text].describe`!)
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 23, "character": 16 } }
+        })));
+        // 3. Go-to-definition on `b.describe` (line 23, col 16) -> line 15 (`impl Boxed[Int]`, NOT line 9 `impl Boxed[Text]`)
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 23, "character": 16 } }
+        })));
+        // 4. Go-to-definition on `b.value` (line 22, col 15) -> line 1 (`value T` in `Boxed[T]`)
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 22, "character": 15 } }
+        })));
+        // 5. Simulate live typing `b.` via didChange + completion at line 24, col 6 (after `    b.`)
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": 2 },
+                "contentChanges": [{ "text": edited_with_dot }]
+            }
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 24, "character": 6 } }
+        })));
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "method": "exit" })));
+
+        let mut out = Vec::new();
+        let mut srv = LspServer::new();
+        assert!(srv.run_loop(&mut input.as_slice(), &mut out));
+        let msgs = read_all_messages(&out);
+
+        // Check 1: Hover on local `b` reports `b: Boxed[Int]`
+        let h_local = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap()["result"]["contents"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(
+            h_local.contains("b: Boxed[Int]"),
+            "expected local hover `b: Boxed[Int]`, got: {}",
+            h_local
+        );
+
+        // Check 2: Hover on `b.describe` disambiguates `impl Boxed[Int]` over `impl Boxed[Text]`!
+        let h_method = msgs.iter().find(|m| m.get("id") == Some(&json!(3))).unwrap()["result"]["contents"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(
+            h_method.contains("Boxed[Int]") && h_method.contains("describe(self) Int"),
+            "expected specialized `Boxed[Int]` hover for `b.describe`, got: {}",
+            h_method
+        );
+
+        // Check 3: Go-to-definition on `b.describe` jumps to `impl Boxed[Int]` (line 15), NOT `impl Boxed[Text]` (line 9)!
+        let def_method = msgs.iter().find(|m| m.get("id") == Some(&json!(4))).unwrap()["result"].clone();
+        assert_eq!(
+            def_method["range"]["start"]["line"],
+            json!(15),
+            "expected definition of `b.describe` at line 15 (Boxed[Int]), got: {:?}",
+            def_method
+        );
+
+        // Check 4: Go-to-definition on `b.value` jumps to field `value T` (line 1)
+        let def_field = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap()["result"].clone();
+        assert_eq!(
+            def_field["range"]["start"]["line"],
+            json!(1),
+            "expected definition of `b.value` at line 1, got: {:?}",
+            def_field
+        );
+
+        // Check 5: `.` completion after live `b.` includes BOTH `value` field and `Boxed[Int]`'s `describe` (NOT `Boxed[Text]`!)
+        let comps = msgs.iter().find(|m| m.get("id") == Some(&json!(6))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            comps.iter().any(|c| c["label"] == json!("value")),
+            "expected field `value` in `b.` completion, got: {:?}",
+            comps
+        );
+        assert!(
+            comps.iter().any(|c| {
+                c["label"] == json!("describe")
+                    && c["detail"].as_str().unwrap_or("").contains("Int")
+            }),
+            "expected specialized `Boxed[Int]` method `describe(self) Int` in `b.` completion, got: {:?}",
+            comps
+        );
+    }

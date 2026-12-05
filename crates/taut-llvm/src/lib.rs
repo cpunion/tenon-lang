@@ -97,4 +97,50 @@ mod rt_asan_tests {
     fn c_runtime_asan_ubsan_jit_mode() {
         run_c_rt_harness(true, true);
     }
+
+    #[test]
+    fn c_runtime_freestanding_and_wasm32_clang_wall_clean() {
+        let clang = Command::new("clang").arg("--version").output();
+        if !matches!(clang, Ok(ref o) if o.status.success()) {
+            return;
+        }
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+        let fs_c = manifest_dir.join("runtime/c/taut_freestanding_rt.c");
+        let fs_out = Command::new("clang")
+            .args(["-std=c11", "-ffreestanding", "-Wall", "-Werror", "-fsyntax-only"])
+            .arg(&fs_c)
+            .output()
+            .expect("failed to invoke clang on taut_freestanding_rt.c");
+        assert!(
+            fs_out.status.success(),
+            "taut_freestanding_rt.c failed clang -Wall -Werror -fsyntax-only:\n{}",
+            String::from_utf8_lossy(&fs_out.stderr)
+        );
+
+        let wasm_c = manifest_dir.join("runtime/c/taut_wasm32_rt.c");
+        let wasm_out = Command::new("clang")
+            .args([
+                "--target=wasm32-unknown-unknown",
+                "-std=c11",
+                "-ffreestanding",
+                "-Wall",
+                "-Werror",
+                "-fsyntax-only",
+            ])
+            .arg(&wasm_c)
+            .output()
+            .expect("failed to invoke clang on taut_wasm32_rt.c");
+        if !wasm_out.status.success() {
+            let stderr = String::from_utf8_lossy(&wasm_out.stderr);
+            if stderr.contains("unable to create target")
+                || stderr.contains("unknown target triple")
+            {
+                return;
+            }
+            panic!(
+                "taut_wasm32_rt.c failed clang --target=wasm32-unknown-unknown -Wall -Werror -fsyntax-only:\n{stderr}"
+            );
+        }
+    }
 }

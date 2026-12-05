@@ -74,6 +74,9 @@ pub struct BuildOptions {
     pub optimize_size: bool,
     /// Strip local/debug symbols from the linked binary (`--strip`).
     pub strip_symbols: bool,
+    /// Optional precomputed verified MIR passed down from the caller to eliminate duplicate
+    /// verification passes during lowering and embedded GPU shader inlining.
+    pub verified_mir: Option<taut_verify::VerifiedMir>,
 }
 
 impl Default for BuildOptions {
@@ -102,6 +105,7 @@ impl Default for BuildOptions {
             build_cache_dir: None,
             optimize_size: false,
             strip_symbols: false,
+            verified_mir: None,
         }
     }
 }
@@ -113,6 +117,7 @@ impl BuildOptions {
         self.proved_no_overflow = mir.proved_no_overflow.clone();
         self.non_escaping_vars = mir.non_escaping_vars.clone();
         self.stack_promotable_vars = mir.stack_promotable_vars.clone();
+        self.verified_mir = Some(mir.clone());
     }
 
     /// Applies SSA/CFG liveness Last-Use Move spans from `taut_mir::MirProgram`.
@@ -508,6 +513,7 @@ mod stmts;
 
 pub use driver::{compile_and_run_for_test, compile_with_options, has_llvm_lli, run_c_driver_against_taut_lib_for_test};
 pub use ir_module::{emit_llvm_ir, emit_llvm_ir_units_with_build_options, emit_llvm_ir_with_build_options, emit_llvm_ir_with_options};
+pub(crate) use ir_module::emit_llvm_ir_and_prepared;
 use analysis::*;
 use c_abi::*;
 

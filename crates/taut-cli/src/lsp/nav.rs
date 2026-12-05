@@ -2,20 +2,54 @@ use super::format::{
     attribute_hover, builtin_hover, find_any_impl_method_span, find_attr_at_position,
     find_attr_decl, find_member_span, find_top_level_item_span, format_attr_decl_hover,
     format_attr_decl_sig, format_fn_hover, format_fn_sig, format_iface_method_sig,
-    format_item_hover, format_member_hover, infer_receiver_type, is_item_pub,
-    item_completion_info,
+    format_item_hover, format_member_hover, impl_matches_receiver_type, infer_receiver_type,
+    is_item_pub, item_completion_info, type_head_base,
 };
 use super::hints::{collect_call_sites_block, guess_var_type_in_source};
 use super::protocol::{
-    collect_workspace_tn_files, extract_text_doc_pos, find_word_occurrences,
-    line_prefix_before_cursor, make_doc_symbol, path_to_uri, span_file_uri, word_at_position,
+    collect_workspace_tn_files, extract_text_doc_pos, find_word_occurrences, line_col_to_offset,
+    line_prefix_before_cursor, line_start_offset, make_doc_symbol, path_to_uri, span_file_uri,
+    word_at_position,
 };
-use super::LspServer;
+use super::{AnalyzedDoc, LspServer};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use taut_syntax::{AttrDecl, Block, Item, LayoutEngine, Program, Span, parse_with_file_id};
 
 impl LspServer {
+    fn semantic_var_type(
+        analyzed: Option<&AnalyzedDoc>,
+        text: &str,
+        line: usize,
+        ch: usize,
+        name: &str,
+    ) -> Option<String> {
+        let an = analyzed?;
+        let rep = an.report.as_ref()?;
+        let cursor_off = line_col_to_offset(text, line, ch);
+        let lookup_at = |off: usize| {
+            rep.semantic
+                .lookup_var_type(an.active_file_id, off, name)
+                .or_else(|| {
+                    if an.active_file_id != 0 {
+                        rep.semantic.lookup_var_type(0, off, name)
+                    } else {
+                        None
+                    }
+                })
+        };
+        if let Some(ty) = lookup_at(cursor_off) {
+            return Some(ty.to_string());
+        }
+        if an.parse_error.is_some() {
+            let lstart = line_start_offset(text, line);
+            if let Some(ty) = lookup_at(lstart) {
+                return Some(ty.to_string());
+            }
+        }
+        None
+    }
+
     pub(super) fn handle_hover(&self, params: &Value) -> Value {
         let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
             return Value::Null;
@@ -71,8 +105,9 @@ impl LspServer {
                 if let Some(md) = format_item_hover(prog, &layout, report, &mangled) {
                     return json!({ "contents": { "kind": "markdown", "value": md } });
                 }
-                // 2. Receiver type member (`ctx.json_raw`, `conn.get`, `HttpResponse.text`)
-                let recv_ty = infer_receiver_type(&doc.text, pref, prog);
+                // 2. Receiver type member (`ctx.json_raw`, `conn.get`, `b.doubled`, `HttpResponse.text`)
+                let recv_ty = Self::semantic_var_type(analyzed, &doc.text, line, ch, pref)
+                    .or_else(|| infer_receiver_type(&doc.text, pref, prog));
                 if let Some(rty) = &recv_ty {
                     if let Some(md) = format_member_hover(prog, rty, &tok.word, report) {
                         return json!({ "contents": { "kind": "markdown", "value": md } });
@@ -129,6 +164,18 @@ impl LspServer {
                     );
                     return json!({ "contents": { "kind": "markdown", "value": md } });
                 }
+            }
+        }
+
+        // Compiler-resolved local binding / parameter hover via SemanticIndex
+        if tok.qual_prefix.is_none() {
+            if let Some(vty) = Self::semantic_var_type(analyzed, &doc.text, line, ch, &tok.word) {
+                return json!({
+                    "contents": {
+                        "kind": "markdown",
+                        "value": format!("```taut\n{}: {}\n```\n\nLocal binding / parameter.", tok.word, vty)
+                    }
+                });
             }
         }
 
@@ -197,7 +244,8 @@ impl LspServer {
 
         let found_span = if let Some(pref) = &tok.qual_prefix {
             let mangled = format!("{}__{}", pref, tok.word);
-            let recv_ty = infer_receiver_type(&doc.text, pref, prog);
+            let recv_ty = Self::semantic_var_type(Some(analyzed), &doc.text, line, ch, pref)
+                .or_else(|| infer_receiver_type(&doc.text, pref, prog));
             find_top_level_item_span(prog, &mangled)
                 .or_else(|| {
                     recv_ty
@@ -528,11 +576,17 @@ impl LspServer {
                         }
                     }
 
-                    // 2c. Infer local variable type from text (e.g. `ctx Context`, `let u = User { ... }`)
-                    if let Some(var_ty) = guess_var_type_in_source(&doc.text, &receiver_ident) {
+                    // 2c. Resolve local variable / parameter receiver type authoritatively via SemanticIndex,
+                    // falling back to text heuristics only if unavailable.
+                    if let Some(var_ty) =
+                        Self::semantic_var_type(analyzed, &doc.text, line, ch, &receiver_ident)
+                            .or_else(|| infer_receiver_type(&doc.text, &receiver_ident, prog))
+                            .or_else(|| guess_var_type_in_source(&doc.text, &receiver_ident))
+                    {
+                        let var_base = type_head_base(&var_ty);
                         for it in &prog.items {
                             match it {
-                                Item::Record(r) if r.name == var_ty => {
+                                Item::Record(r) if r.name == var_base => {
                                     for f in &r.fields {
                                         if seen.insert(f.name.clone()) {
                                             items.push(json!({
@@ -543,7 +597,7 @@ impl LspServer {
                                         }
                                     }
                                 }
-                                Item::Bitfield(b) if b.name == var_ty => {
+                                Item::Bitfield(b) if b.name == var_base => {
                                     for f in &b.fields {
                                         if seen.insert(f.name.clone()) {
                                             items.push(json!({
@@ -561,7 +615,7 @@ impl LspServer {
                                         }));
                                     }
                                 }
-                                Item::Union(u) if u.name == var_ty => {
+                                Item::Union(u) if u.name == var_base => {
                                     for f in &u.fields {
                                         if seen.insert(f.name.clone()) {
                                             items.push(json!({
@@ -572,7 +626,7 @@ impl LspServer {
                                         }
                                     }
                                 }
-                                Item::Impl(im) if im.target_ty.display_name() == var_ty => {
+                                Item::Impl(im) if impl_matches_receiver_type(im, &var_ty) => {
                                     for m in &im.methods {
                                         if seen.insert(m.name.clone()) {
                                             items.push(json!({
