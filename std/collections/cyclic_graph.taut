@@ -1,12 +1,13 @@
 // Taut Standard Library — Layer 1: std/collections/cyclic_graph.taut
-// High-Performance Zero-GC Dynamic Cyclic Graph (Packed 64-Bit Generational SlotMap + Flat Intrusive Edge Pool)
+// High-Performance Zero-GC Dynamic Cyclic Graph (16B Flat POD SlotMap + 16B Flat POD Edge Pool + Intrusive Freelists)
 //
 // Designed for the hardest non-GC workloads: highly dynamic, frequently cyclic, unclear-ownership
 // graphs (UI DOM trees + observers, ECS entity graphs, actor/dependency networks).
 //   - Zero GC, zero reference cycles, ZERO per-node or per-handle heap allocations (`live_objects == 0`, `cow_clones == 0`)
 //   - Packed 64-bit unboxed generational handle `NodeId = (gen << 32) | slot`: ABA-safe, 0 heap allocs, 0 RC traffic
-//   - O(1) insert / delete / handle validation / edge add with flat intrusive edge pool & freelist reuse
-//   - Lazy generational tombstone skipping during traversal + O(deg) edge compaction back to freelist
+//   - 16-byte flat POD `NodeSlot { val, gen_head }` (4 nodes/cache line) & 16-byte flat POD `EdgeSlot { to, next }`
+//     (4 edges/cache line): single cache-line read yields generation, payload, and adjacency head together
+//   - Intrusive O(1) LIFO freelists inside dead slots: ZERO freelist allocations or push/pop overhead during churn
 //   - Compatible with lexical `phase(g) { ... }` read-only traversal blocks
 
 import std.core.types
@@ -38,50 +39,48 @@ pub pure fn handle_to_node_id(h store.Handle) NodeId {
     pack_node_id(h.index, h.gen)
 }
 
+/// 16-byte flat POD node slot: `val` (64-bit payload) + `gen_head` (upper 32b signed head/next-free, lower 32b gen).
+pub record NodeSlot {
+    val      Int
+    gen_head Int
+}
+
+/// 16-byte flat POD edge slot: packed `NodeId` target + signed `next` edge (or next-free when recycled).
+pub record EdgeSlot {
+    to   Int
+    next Int
+}
+
 pub record CyclicGraph {
-    /// Per-slot generation (`> 0` monotonically increasing; odd = alive, even = free/dead)
-    slot_gen   List[Int32]
-    /// Per-slot payload value
-    node_val   List[Int]
-    /// Head index into flat edge pool (`-1` if no outgoing edges)
-    head_edge  List[Int32]
-    /// Reusable freed node slots
-    free_nodes List[Int32]
-    /// Flat intrusive edge pool: packed `NodeId` target `(gen << 32) | slot` and next edge index (`-1` end)
-    edge_to    List[Int]
-    edge_next  List[Int32]
-    /// Reusable freed edge indices
-    free_edges List[Int32]
-    live_nodes Int
-    live_edges Int
+    nodes          List[NodeSlot]
+    edges          List[EdgeSlot]
+    free_node_head Int
+    free_edge_head Int
+    live_nodes     Int
+    live_edges     Int
 }
 
 impl CyclicGraph {
+    @inline
     pub pure fn new() CyclicGraph {
-        let sg List[Int32] = []
-        let nv List[Int] = []
-        let he List[Int32] = []
-        let fn_ List[Int32] = []
-        let et List[Int] = []
-        let en List[Int32] = []
-        let fe List[Int32] = []
+        let nds List[NodeSlot] = []
+        let eds List[EdgeSlot] = []
         CyclicGraph {
-            slot_gen = sg,
-            node_val = nv,
-            head_edge = he,
-            free_nodes = fn_,
-            edge_to = et,
-            edge_next = en,
-            free_edges = fe,
+            nodes = nds,
+            edges = eds,
+            free_node_head = -1,
+            free_edge_head = -1,
             live_nodes = 0,
             live_edges = 0
         }
     }
 
+    @inline
     pub pure fn node_count(self) Int {
         self.live_nodes
     }
 
+    @inline
     pub pure fn edge_count(self) Int {
         self.live_edges
     }
@@ -89,22 +88,23 @@ impl CyclicGraph {
     @inline
     pub pure fn is_valid(self, id NodeId) Bool {
         let slot = id & 4294967295
-        if slot < 0 || slot >= len(self.slot_gen) {
+        if slot < 0 || slot >= len(self.nodes) {
             return false
         }
-        let g = self.slot_gen[slot] as Int
+        let g = self.nodes[slot].gen_head & 4294967295
         (g & 1) == 1 && g == ((id >> 32) & 4294967295)
     }
 
     @inline
     pub pure fn get_or(self, id NodeId, fallback Int) Int {
         let slot = id & 4294967295
-        if slot < 0 || slot >= len(self.slot_gen) {
+        if slot < 0 || slot >= len(self.nodes) {
             return fallback
         }
-        let g = self.slot_gen[slot] as Int
+        let nd = self.nodes[slot]
+        let g = nd.gen_head & 4294967295
         if (g & 1) == 1 && g == ((id >> 32) & 4294967295) {
-            return self.node_val[slot]
+            return nd.val
         }
         fallback
     }
@@ -112,37 +112,42 @@ impl CyclicGraph {
     @inline
     pub fn set_val(inout self, id NodeId, val Int) Bool {
         let slot = id & 4294967295
-        if slot < 0 || slot >= len(self.slot_gen) {
+        if slot < 0 || slot >= len(self.nodes) {
             return false
         }
-        let g = self.slot_gen[slot] as Int
+        let gh = self.nodes[slot].gen_head
+        let g = gh & 4294967295
         if (g & 1) != 1 || g != ((id >> 32) & 4294967295) {
             return false
         }
-        self.node_val[slot] = val
+        mutate self {
+            self.nodes[slot] = NodeSlot { val = val, gen_head = gh }
+        }
         true
     }
 
-    /// O(1) node insertion with freelist slot reuse and ABA-safe odd generation assignment (0 handle allocs).
+    /// O(1) node insertion with intrusive LIFO freelist reuse and ABA-safe odd generation assignment.
     @inline
     pub fn add_node(inout self, val Int) NodeId {
-        let fl_len = len(self.free_nodes)
-        if fl_len > 0 {
-            let slot = self.free_nodes[fl_len - 1] as Int
-            self.free_nodes = list_pop_shrink(self.free_nodes)
-            let next_g = (self.slot_gen[slot] as Int) + 1
-            self.slot_gen[slot] = next_g as Int32
-            self.node_val[slot] = val
-            self.head_edge[slot] = -1 as Int32
-            self.live_nodes += 1
-            return (next_g << 32) | slot
+        var out_id = 0
+        mutate self {
+            let fh = self.free_node_head
+            let nslots = len(self.nodes)
+            if fh >= 0 && fh < nslots {
+                let gh = self.nodes[fh].gen_head
+                self.free_node_head = gh >> 32
+                let next_g = (gh & 4294967295) + 1
+                self.nodes[fh] = NodeSlot { val = val, gen_head = (-1 << 32) | (next_g & 4294967295) }
+                self.live_nodes += 1
+                out_id = (next_g << 32) | fh
+            } else {
+                let slot = nslots
+                self.nodes = push(self.nodes, NodeSlot { val = val, gen_head = (-1 << 32) | 1 })
+                self.live_nodes += 1
+                out_id = (1 << 32) | slot
+            }
         }
-        let slot = len(self.slot_gen)
-        self.slot_gen = push(self.slot_gen, 1 as Int32)
-        self.node_val = push(self.node_val, val)
-        self.head_edge = push(self.head_edge, -1 as Int32)
-        self.live_nodes += 1
-        (1 << 32) | slot
+        out_id
     }
 
     /// O(1) directed edge insertion (allows arbitrary cycles, self-loops, and parent<->child links).
@@ -150,134 +155,169 @@ impl CyclicGraph {
     pub fn add_edge(inout self, from_id NodeId, to_id NodeId) Bool {
         let fs = from_id & 4294967295
         let ts = to_id & 4294967295
-        let nslots = len(self.slot_gen)
+        let nslots = len(self.nodes)
         if fs < 0 || fs >= nslots || ts < 0 || ts >= nslots {
             return false
         }
-        let fg = self.slot_gen[fs] as Int
-        let tg = self.slot_gen[ts] as Int
+        let fnd = self.nodes[fs]
+        let fgh = fnd.gen_head
+        let fg = fgh & 4294967295
+        let tg = self.nodes[ts].gen_head & 4294967295
         if (fg & 1) != 1 || fg != ((from_id >> 32) & 4294967295) || (tg & 1) != 1 || tg != ((to_id >> 32) & 4294967295) {
             return false
         }
-        let prev_head = self.head_edge[fs]
-        let fe_len = len(self.free_edges)
-        var eidx = 0
-        if fe_len > 0 {
-            eidx = self.free_edges[fe_len - 1] as Int
-            self.free_edges = list_pop_shrink(self.free_edges)
-            self.edge_to[eidx] = to_id
-            self.edge_next[eidx] = prev_head
-        } else {
-            eidx = len(self.edge_to)
-            self.edge_to = push(self.edge_to, to_id)
-            self.edge_next = push(self.edge_next, prev_head)
+        let prev_head = fgh >> 32
+        mutate self {
+            let feh = self.free_edge_head
+            let nedges = len(self.edges)
+            var eidx = 0
+            if feh >= 0 && feh < nedges {
+                eidx = feh
+                self.free_edge_head = self.edges[feh].next
+                self.edges[feh] = EdgeSlot { to = to_id, next = prev_head }
+            } else {
+                eidx = nedges
+                self.edges = push(self.edges, EdgeSlot { to = to_id, next = prev_head })
+            }
+            self.nodes[fs] = NodeSlot { val = fnd.val, gen_head = (eidx << 32) | fg }
+            self.live_edges += 1
         }
-        self.head_edge[fs] = eidx as Int32
-        self.live_edges += 1
         true
     }
 
     /// O(deg(id)) node deletion: bumps generation to even (invalidating ALL incoming cyclic edges
-    /// in O(1) with zero reverse-edge scan!) and recycles outgoing edge slots to `free_edges`.
+    /// in O(1) with zero reverse-edge scan!) and links outgoing edges into the intrusive freelist.
+    @inline
     pub fn remove_node(inout self, id NodeId) Bool {
         let slot = id & 4294967295
-        if slot < 0 || slot >= len(self.slot_gen) {
+        let nslots = len(self.nodes)
+        if slot < 0 || slot >= nslots {
             return false
         }
-        let g = self.slot_gen[slot] as Int
+        let gh = self.nodes[slot].gen_head
+        let g = gh & 4294967295
         if (g & 1) != 1 || g != ((id >> 32) & 4294967295) {
             return false
         }
-        var cur = self.head_edge[slot] as Int
-        while cur >= 0 {
-            let nxt = self.edge_next[cur] as Int
-            self.edge_to[cur] = -1
-            self.edge_next[cur] = -1 as Int32
-            self.free_edges = push(self.free_edges, cur as Int32)
-            self.live_edges -= 1
-            cur = nxt
+        mutate self {
+            var cur = gh >> 32
+            let nedges = len(self.edges)
+            var feh = self.free_edge_head
+            var removed = 0
+            while cur >= 0 && cur < nedges {
+                let nxt = self.edges[cur].next
+                self.edges[cur] = EdgeSlot { to = -1, next = feh }
+                feh = cur
+                removed += 1
+                cur = nxt
+            }
+            self.free_edge_head = feh
+            self.live_edges -= removed
+            let next_g = (g + 1) & 4294967295
+            self.nodes[slot] = NodeSlot { val = 0, gen_head = (self.free_node_head << 32) | next_g }
+            self.free_node_head = slot
+            self.live_nodes -= 1
         }
-        self.head_edge[slot] = -1 as Int32
-        self.slot_gen[slot] = (g + 1) as Int32
-        self.node_val[slot] = 0
-        self.free_nodes = push(self.free_nodes, slot as Int32)
-        self.live_nodes -= 1
         true
     }
 
     /// Compacts outgoing adjacency list of `id`, recycling stale edges whose target was deleted.
+    @inline
     pub fn compact_node_edges(inout self, id NodeId) Int {
         let slot = id & 4294967295
-        let nslots = len(self.slot_gen)
+        let nslots = len(self.nodes)
         if slot < 0 || slot >= nslots {
             return 0
         }
-        let g = self.slot_gen[slot] as Int
+        let nd = self.nodes[slot]
+        let gh = nd.gen_head
+        let g = gh & 4294967295
         if (g & 1) != 1 || g != ((id >> 32) & 4294967295) {
             return 0
         }
-        var prev = -1
-        var cur = self.head_edge[slot] as Int
         var pruned = 0
-        while cur >= 0 {
-            let nxt = self.edge_next[cur] as Int
-            let packed = self.edge_to[cur]
-            let ts = packed & 4294967295
-            let tg = (packed >> 32) & 4294967295
-            let alive = ts >= 0 && ts < nslots && (self.slot_gen[ts] as Int) == tg
-            if alive {
-                prev = cur
-            } else {
-                if prev < 0 {
-                    self.head_edge[slot] = nxt as Int32
+        mutate self {
+            var prev = -1
+            var head = gh >> 32
+            var cur = head
+            let nedges = len(self.edges)
+            var feh = self.free_edge_head
+            while cur >= 0 && cur < nedges {
+                let es = self.edges[cur]
+                let nxt = es.next
+                let packed = es.to
+                let ts = packed & 4294967295
+                let tg = (packed >> 32) & 4294967295
+                let alive = ts >= 0 && ts < nslots && (self.nodes[ts].gen_head & 4294967295) == tg
+                if alive {
+                    prev = cur
                 } else {
-                    self.edge_next[prev] = nxt as Int32
+                    if prev < 0 {
+                        head = nxt
+                    } else if prev < nedges {
+                        let pe = self.edges[prev]
+                        self.edges[prev] = EdgeSlot { to = pe.to, next = nxt }
+                    }
+                    self.edges[cur] = EdgeSlot { to = -1, next = feh }
+                    feh = cur
+                    pruned += 1
                 }
-                self.edge_to[cur] = -1
-                self.edge_next[cur] = -1 as Int32
-                self.free_edges = push(self.free_edges, cur as Int32)
-                self.live_edges -= 1
-                pruned += 1
+                cur = nxt
             }
-            cur = nxt
+            if pruned > 0 {
+                self.nodes[slot] = NodeSlot { val = nd.val, gen_head = (head << 32) | g }
+                self.free_edge_head = feh
+                self.live_edges -= pruned
+            }
         }
         pruned
     }
 
     /// Bounded 2-hop cyclic neighborhood read-only sum (safe on arbitrary cycles & stale edges).
+    @inline
     pub pure fn sum_2hop_from(self, start NodeId, max_edges Int) Int {
         let s0 = start & 4294967295
-        let nslots = len(self.slot_gen)
+        let nslots = len(self.nodes)
         if s0 < 0 || s0 >= nslots {
             return 0
         }
-        let g0 = self.slot_gen[s0] as Int
+        let n0 = self.nodes[s0]
+        let g0 = n0.gen_head & 4294967295
         if (g0 & 1) != 1 || g0 != ((start >> 32) & 4294967295) {
             return 0
         }
-        var acc = self.node_val[s0]
-        var e1 = self.head_edge[s0] as Int
+        let nedges = len(self.edges)
+        var acc = n0.val
+        var e1 = n0.gen_head >> 32
         var seen1 = 0
-        while e1 >= 0 && seen1 < max_edges {
-            let p1 = self.edge_to[e1]
+        while e1 >= 0 && e1 < nedges && seen1 < max_edges {
+            let es1 = self.edges[e1]
+            let p1 = es1.to
             let s1 = p1 & 4294967295
             let g1 = (p1 >> 32) & 4294967295
-            if s1 >= 0 && s1 < nslots && (self.slot_gen[s1] as Int) == g1 {
-                acc = wrapping_add(acc, self.node_val[s1])
-                var e2 = self.head_edge[s1] as Int
-                var seen2 = 0
-                while e2 >= 0 && seen2 < max_edges {
-                    let p2 = self.edge_to[e2]
-                    let s2 = p2 & 4294967295
-                    let g2 = (p2 >> 32) & 4294967295
-                    if s2 >= 0 && s2 < nslots && (self.slot_gen[s2] as Int) == g2 {
-                        acc = wrapping_add(acc, wrapping_mul(self.node_val[s2], 3))
+            if s1 >= 0 && s1 < nslots {
+                let n1 = self.nodes[s1]
+                if (n1.gen_head & 4294967295) == g1 {
+                    acc = wrapping_add(acc, n1.val)
+                    var e2 = n1.gen_head >> 32
+                    var seen2 = 0
+                    while e2 >= 0 && e2 < nedges && seen2 < max_edges {
+                        let es2 = self.edges[e2]
+                        let p2 = es2.to
+                        let s2 = p2 & 4294967295
+                        let g2 = (p2 >> 32) & 4294967295
+                        if s2 >= 0 && s2 < nslots {
+                            let n2 = self.nodes[s2]
+                            if (n2.gen_head & 4294967295) == g2 {
+                                acc = wrapping_add(acc, wrapping_mul(n2.val, 3))
+                            }
+                        }
+                        e2 = es2.next
+                        seen2 += 1
                     }
-                    e2 = self.edge_next[e2] as Int
-                    seen2 += 1
                 }
             }
-            e1 = self.edge_next[e1] as Int
+            e1 = es1.next
             seen1 += 1
         }
         acc

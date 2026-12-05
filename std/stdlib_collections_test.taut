@@ -249,18 +249,73 @@ pub fn test_algo_and_rng() Int {
 }
 
 pub fn test_ordered_map_lru_store_bytes() Int {
-    // OrderedMap (AVL tree): inserts, overwrites, removals, min/max/floor/ceil/range
+    // OrderedMap (32-way B-Tree): multi-level splits, overwrites, borrows, merges, root collapse, COW & RC keys
     var om = ordered_map.OrderedMap[Int, Int].new()
     var rng = rngmod.Rng.from_seed(42)
     var i = 0
-    while i < 150 {
-        let k = rng.range_int(0, 500)
+    while i < 1200 {
+        let k = rng.range_int(0, 2000)
         om.set(k, k * 2)
         i += 1
     }
     let ks = om.keys()
+    let vs = om.values()
     assert algo.is_sorted(ks)
-    assert len(ks) == om.len()
+    assert len(ks) == om.len() && len(vs) == om.len()
+    let snap_len = om.len()
+    var om_snap = om
+    // Delete every key (even indices forward, then odd indices backward) to exercise borrow-left,
+    // borrow-right, merge, internal node replacement & root collapse
+    var del_idx = 0
+    while del_idx < len(ks) {
+        let dk = ks[del_idx]
+        let popped = om.remove(dk)
+        assert popped.unwrap_or(-1) == dk * 2
+        del_idx += 2
+    }
+    assert algo.is_sorted(om.keys())
+    var odd_idx = if (len(ks) % 2) == 0 { len(ks) - 1 } else { len(ks) - 2 }
+    while odd_idx >= 1 {
+        let dk = ks[odd_idx]
+        let popped = om.remove(dk)
+        assert popped.unwrap_or(-1) == dk * 2
+        odd_idx -= 2
+    }
+    assert om.is_empty() && om.len() == 0 && om.min_entry().is_none() && om.max_entry().is_none()
+    // COW snapshot must remain completely intact and sorted
+    assert om_snap.len() == snap_len
+    assert algo.is_sorted(om_snap.keys())
+    var iter_cnt = 0
+    var prev_k = -1
+    var it = om_snap.iter()
+    while true {
+        match it.next() {
+            Some(pair) => {
+                assert pair.0 > prev_k && pair.1 == pair.0 * 2
+                prev_k = pair.0
+                iter_cnt += 1
+            }
+            None => { break }
+        }
+    }
+    assert iter_cnt == snap_len
+    // Re-insert into emptied tree (tests freelist reuse after root collapse)
+    var rj = 0
+    while rj < 80 {
+        om.set(rj * 3, rj)
+        rj += 1
+    }
+    assert om.len() == 80 && algo.is_sorted(om.keys())
+    assert len(om.range_keys(30, 90)) == 21
+    // RC keys/values zero-leak check
+    var omt = ordered_map.OrderedMap[Text, Text].new()
+    var tj = 0
+    while tj < 45 {
+        omt.set("k" ++ text.int_to_text(tj), "v" ++ text.int_to_text(tj))
+        tj += 1
+    }
+    assert omt.len() == 45 && omt.get_or("k20", "") == "v20"
+    assert omt.remove("k20").unwrap_or("") == "v20" && omt.len() == 44
 
     var om2 = ordered_map.OrderedMap[Int, Int].new()
     om2.set(50, 500)
