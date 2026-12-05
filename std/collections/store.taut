@@ -100,6 +100,39 @@ impl[T] Store[T] {
         Some(self.items[d])
     }
 
+    /// Direct O(1) lookup with fallback (zero `Option` boxing on hot traversal paths).
+    @inline
+    pub pure fn get_or(self, h Handle, fallback T) T {
+        if !self.is_valid(h) {
+            return fallback
+        }
+        let d = self.sparse[h.index] as Int
+        self.items[d]
+    }
+
+    /// Resolves a generational handle to its dense index (`-1` if invalid/stale).
+    @inline
+    pub pure fn resolve_dense(self, h Handle) Int {
+        if h.index < 0 || h.index >= len(self.sparse) {
+            return -1
+        }
+        let d = self.sparse[h.index] as Int
+        if d >= 0 && self.gens[h.index] == h.gen {
+            return d
+        }
+        -1
+    }
+
+    @inline
+    pub pure fn get_dense(self, dense_idx Int) T {
+        self.items[dense_idx]
+    }
+
+    @inline
+    pub fn set_dense(inout self, dense_idx Int, val T) {
+        self.items[dense_idx] = val
+    }
+
     pub fn set(inout self, h Handle, val T) Bool {
         if !self.is_valid(h) {
             return false

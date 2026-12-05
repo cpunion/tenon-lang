@@ -1,0 +1,77 @@
+// Benchmark 17 (Taut): Highly Dynamic, Frequently Cyclic, Unclear-Ownership Graph Churn
+// Uses zero-GC `std.collections.cyclic_graph.CyclicGraph` (generational SlotMap + flat intrusive edge pool)
+// and lexical `phase(g)` read-only cyclic traversal (`live_objects == 0`, `cow_clones == 0`).
+
+import std.collections.cyclic_graph as cg
+
+pub pure fn next_lcg(state Int) Int {
+    wrapping_add(wrapping_mul(state, 6364136223846793005), 1442695040888963407) & 9223372036854775807
+}
+
+pub fn main() Int {
+    let n = 40000
+    let churn = 120000
+    var g = cg.CyclicGraph.new()
+    var handles List[Int] = []
+    var rng = 123456789012345
+
+    var i = 0
+    while i < n {
+        let h = g.add_node((i * 131 + 17) & 65535)
+        handles = push(handles, h)
+        i += 1
+    }
+
+    var e = 0
+    while e < n {
+        let nxt = if e + 1 == n { 0 } else { e + 1 }
+        let prv = if e == 0 { n - 1 } else { e - 1 }
+        rng = next_lcg(rng)
+        let rnd = (rng >> 16) % n
+        let _ = g.add_edge(handles[e], handles[nxt])
+        let _ = g.add_edge(handles[e], handles[prv])
+        let _ = g.add_edge(handles[e], handles[rnd])
+        e += 1
+    }
+
+    var checksum = 0
+    var step = 0
+    while step < churn {
+        rng = next_lcg(rng)
+        let idx = (rng >> 16) % n
+        let old_h = handles[idx]
+        let _ = g.remove_node(old_h)
+        let new_h = g.add_node(((step * 37) ^ idx) & 65535)
+        handles[idx] = new_h
+
+        rng = next_lcg(rng)
+        let t1 = (rng >> 16) % n
+        rng = next_lcg(rng)
+        let t2 = (rng >> 16) % n
+        let _ = g.add_edge(new_h, handles[t1])
+        let _ = g.add_edge(handles[t1], new_h)
+        let _ = g.add_edge(new_h, handles[t2])
+
+        if (step & 31) == 0 {
+            let _ = g.compact_node_edges(handles[t1])
+            var s = 0
+            phase(g) {
+                s = g.sum_2hop_from(new_h, 8)
+            }
+            checksum = wrapping_add(checksum, s)
+        }
+        step += 1
+    }
+
+    phase(g) {
+        var k = 0
+        while k < n {
+            checksum = wrapping_add(checksum, g.sum_2hop_from(handles[k], 8))
+            k += 8
+        }
+        checksum = wrapping_add(checksum, g.node_count())
+    }
+
+    print(checksum)
+    0
+}

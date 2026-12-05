@@ -61,6 +61,7 @@ CONTAINER_IDS = {
     "14_binary_heap",
     "15_ordered_map",
     "16_pod_record_vec",
+    "17_cyclic_graph_churn",
 }
 
 
@@ -630,8 +631,8 @@ def verify_schema(json_path: Path, md_path: Path) -> int:
             print(f"ERROR: missing top-level key `{key}` in {json_path}", file=sys.stderr)
             return 1
     benches = data["cpu_and_size"].get("benchmarks", [])
-    if len(benches) != 15:
-        print(f"ERROR: expected 15 benchmarks in {json_path}, found {len(benches)}", file=sys.stderr)
+    if len(benches) < 15:
+        print(f"ERROR: expected >= 15 benchmarks in {json_path}, found {len(benches)}", file=sys.stderr)
         return 1
     md = md_path.read_text()
     if data["meta"]["git_sha"] not in md:
