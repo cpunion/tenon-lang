@@ -509,11 +509,13 @@ mod driver;
 mod exprs;
 mod fn_gen;
 mod ir_module;
+pub mod lowered_emit;
 mod stmts;
 
 pub use driver::{compile_and_run_for_test, compile_with_options, has_llvm_lli, run_c_driver_against_taut_lib_for_test};
 pub use ir_module::{emit_llvm_ir, emit_llvm_ir_units_with_build_options, emit_llvm_ir_with_build_options, emit_llvm_ir_with_options};
 pub(crate) use ir_module::emit_llvm_ir_and_prepared;
+pub use lowered_emit::{compile_and_run_lowered_aot, emit_llvm_ir_from_lowered};
 use analysis::*;
 use c_abi::*;
 

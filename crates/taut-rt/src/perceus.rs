@@ -168,6 +168,7 @@ unsafe extern "C" {
     pub safe fn taut_rc_inc(ptr: i64) -> i64;
     pub safe fn taut_rc_dec(ptr: i64);
     pub safe fn taut_rc_ensure_unique(ptr: i64) -> i64;
+    pub safe fn taut_rc_drop_reuse(ptr: i64, tag: i64, len: i64, rc_mask: i64) -> i64;
     pub safe fn taut_rc_get_field(ptr: i64, idx: i64) -> i64;
     pub safe fn taut_rc_set_field(ptr: i64, idx: i64, val: i64);
     pub safe fn taut_rc_set_field_raw(ptr: i64, idx: i64, val: i64);

@@ -1151,6 +1151,43 @@ int64_t taut_rc_ensure_unique(int64_t ptr) {
     return taut_rc_cow_clone_slow(obj);
 }
 
+int64_t taut_rc_drop_reuse(int64_t ptr, int64_t tag, int64_t len, int64_t rc_mask) {
+    if (TAUT_LIKELY(ptr != 0)) {
+        TautObj* obj = (TautObj*)(uintptr_t)ptr;
+#if defined(TAUT_JIT_RUNTIME) || defined(TAUT_THREAD_SAFE)
+        int uniq = (obj->rc > 0 && taut_rc_is_unique_mt(obj));
+#else
+        int uniq = (obj->rc == 1);
+#endif
+        if (TAUT_LIKELY(uniq && obj->cap >= len && obj->tag != 11 && obj->tag != 12 && obj->rc_mask != TAUT_RC_MASK_OVERFLOW)) {
+            int64_t old_len = obj->len;
+            for (int64_t i = 0; i < old_len; i++) {
+                if (taut_rc_slot_is_rc(obj, i)) {
+                    int64_t child = obj->fields[i];
+                    obj->fields[i] = 0;
+                    taut_rc_dec(child);
+                }
+            }
+            obj->tag = tag;
+            obj->len = len;
+            obj->rc_mask = (uint64_t)rc_mask;
+            for (int64_t i = 0; i < len; i++) {
+                obj->fields[i] = 0;
+            }
+#if defined(TAUT_JIT_RUNTIME) || defined(TAUT_THREAD_SAFE)
+            TAUT_ATOMIC_ADD64(&g_reuse, 1);
+#else
+            g_reuse++;
+#endif
+            return ptr;
+        }
+        taut_rc_dec(ptr);
+    }
+    int64_t fresh = taut_rc_alloc(tag, len);
+    taut_rc_set_rc_mask(fresh, rc_mask);
+    return fresh;
+}
+
 int64_t taut_rc_get_field(int64_t ptr, int64_t idx) {
     if (TAUT_UNLIKELY(ptr == 0 || idx < 0)) return 0;
     TautObj* obj = (TautObj*)(uintptr_t)ptr;

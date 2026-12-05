@@ -17,7 +17,10 @@ use taut_syntax::*;
 
 mod compile;
 mod exprs;
+pub mod lowered_emit;
 mod stmts;
+
+pub use lowered_emit::jit_compile_and_run_lowered;
 
 use taut_lower::layout::{EnumVariantLayout, FieldLayout, FnMeta, LayoutTable, RecordLayout};
 
