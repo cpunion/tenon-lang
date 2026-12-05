@@ -52,16 +52,28 @@ pub fn compile_with_options(
         }
     };
 
+    // Logical program & package bucket slugs so per-package version LRU can evict
+    // superseded edits of the same package without touching unchanged stable packages!
+    let prog_primary = program
+        .source_files
+        .first()
+        .map(|s| s.as_str())
+        .unwrap_or("anon");
+    let prog_stem = Path::new(prog_primary)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app");
+    let prog_bucket = taut_syntax::cache::bucket_slug(prog_stem, prog_primary);
+    let fast_opt_tag = fast_opt_flag.trim_start_matches('-').to_ascii_lowercase();
+
     // Whole-build fast-path cache: when program AST, MIR hints, build flags & companion C sources
     // are 100% unchanged, skip `lower_interfaces`, LLVM IR emission, `clang -c`, and linking!
     let fast_bin_paths: Option<(PathBuf, PathBuf)> = if split_by_package {
         resolve_build_cache_dir(opts).map(|cd| {
             let _ = fs::create_dir_all(&cd);
             let fkey = compute_fast_whole_build_key(program, opts, fast_opt_flag);
-            (
-                cd.join(format!("fastbin_v1_{}.out", &fkey[..24])),
-                cd.join(format!("fastbin_v1_{}.meta", &fkey[..24])),
-            )
+            let stem = format!("fastbin_v1_{}_{}__{}", prog_bucket, fast_opt_tag, &fkey[..24]);
+            (cd.join(format!("{}.out", stem)), cd.join(format!("{}.meta", stem)))
         })
     } else {
         None
@@ -76,9 +88,14 @@ pub fn compile_with_options(
                 && let (Ok(ir_bytes), Ok(total_units)) =
                     (ir_s.parse::<usize>(), units_s.parse::<usize>())
             {
+                taut_syntax::cache::touch_if_stale(fbin);
+                taut_syntax::cache::touch_if_stale(fmeta);
                 if let Some(parent) = output_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
+                // Unlink destination first so macOS ARM64 AMFI assigns a fresh Mach-O inode
+                // instead of invalidating the cached code signature via in-place O_TRUNC!
+                let _ = fs::remove_file(output_path);
                 fs::copy(fbin, output_path).map_err(|e| e.to_string())?;
                 #[cfg(unix)]
                 {
@@ -288,6 +305,8 @@ pub fn compile_with_options(
             .unwrap_or_default()
     );
 
+    let flags_tag = taut_syntax::cache::short_stable_tag(&flags_sig);
+
     let mut cached_objects = 0usize;
     let mut compiled_objects = 0usize;
     let mut temp_objs_to_clean: Vec<PathBuf> = Vec::new();
@@ -295,8 +314,9 @@ pub fn compile_with_options(
     let rt_input_path = if opts.output_kind == OutputKind::Executable && is_host_target {
         if let Some(cd) = &cache_dir {
             let rt_key = sha256_hex_parts(&[b"rt-v1", rt_c.as_bytes(), flags_sig.as_bytes()]);
-            let rt_cache_obj = cd.join(format!("rt_{}.o", &rt_key[..24]));
+            let rt_cache_obj = cd.join(format!("rt_{}__{}.o", flags_tag, &rt_key[..24]));
             if rt_cache_obj.is_file() {
+                taut_syntax::cache::touch_if_stale(&rt_cache_obj);
                 cached_objects += 1;
                 rt_cache_obj
             } else {
@@ -602,13 +622,41 @@ pub fn compile_with_options(
                 && (cache_dir.is_some() || ir_units.len() > 1);
 
             if use_obj_cache {
+                // Precompute stable per-package logical buckets from canonical source file paths
+                // so unchanged packages (e.g. stdlib) share one cross-project bucket and survive GC!
+                let mut pkg_files: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+                for (fid, sf) in program.source_files.iter().enumerate() {
+                    let pid_key = program.file_packages.get(fid).copied().unwrap_or(0);
+                    pkg_files.entry(pid_key).or_default().push(sf.clone());
+                }
+                let unit_buckets: Vec<String> = ir_units
+                    .iter()
+                    .map(|(pkg_id, _)| {
+                        if let Some(files) = pkg_files.get(pkg_id) {
+                            let mut sorted = files.clone();
+                            sorted.sort();
+                            let first = sorted.first().map(|s| s.as_str()).unwrap_or("pkg");
+                            let stem = Path::new(first)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("pkg");
+                            let canon = sorted.join("|");
+                            taut_syntax::cache::bucket_slug(stem, &canon)
+                        } else {
+                            format!("{}_p{}", prog_bucket, pkg_id)
+                        }
+                    })
+                    .collect();
+
                 // Parallel compilation of uncached IR package units & companion C/ObjC sources!
                 let ir_results: Vec<Result<(PathBuf, bool, bool), String>> = std::thread::scope(|s| {
                     let mut handles = Vec::with_capacity(ir_units.len());
                     for (u_idx, (pkg_id, unit_ir)) in ir_units.iter().enumerate() {
                         let pkg_id = *pkg_id;
                         let unit_ir = unit_ir.as_str();
+                        let unit_bucket = unit_buckets[u_idx].as_str();
                         let flags_sig_ref = flags_sig.as_str();
+                        let flags_tag_ref = flags_tag.as_str();
                         let cache_dir_ref = cache_dir.as_ref();
                         let target_args_ref = &target_clang_args;
                         let sysroot_ref = opts.sysroot.as_ref();
@@ -616,8 +664,14 @@ pub fn compile_with_options(
                         handles.push(s.spawn(move || -> Result<(PathBuf, bool, bool), String> {
                             let ukey = sha256_hex_parts(&[b"ir-v1", unit_ir.as_bytes(), flags_sig_ref.as_bytes()]);
                             if let Some(cd) = cache_dir_ref {
-                                let cached_o = cd.join(format!("unit_{}_{}.o", pkg_id, &ukey[..24]));
+                                let cached_o = cd.join(format!(
+                                    "unit_{}_{}__{}.o",
+                                    unit_bucket,
+                                    flags_tag_ref,
+                                    &ukey[..24]
+                                ));
                                 if cached_o.is_file() {
+                                    taut_syntax::cache::touch_if_stale(&cached_o);
                                     return Ok((cached_o, true, false));
                                 }
                                 let tmp_u_ll = cd.join(format!("unit_tmp_{}_{}_{}.ll", pid, seq, u_idx));
@@ -710,6 +764,7 @@ pub fn compile_with_options(
                     let mut handles = Vec::with_capacity(all_c_sources.len());
                     for (c_idx, csrc) in all_c_sources.iter().enumerate() {
                         let flags_sig_ref = flags_sig.as_str();
+                        let flags_tag_ref = flags_tag.as_str();
                         let cache_dir_ref = cache_dir.as_ref();
                         let target_args_ref = &target_clang_args;
                         let sysroot_ref = opts.sysroot.as_ref();
@@ -723,8 +778,22 @@ pub fn compile_with_options(
                                 let mut visited = BTreeSet::new();
                                 hash_c_source_tree(csrc, &mut visited, &mut h);
                                 let ckey = format!("{:x}", h.finalize());
-                                let cached_co = cd.join(format!("csrc_{}.o", &ckey[..24]));
+                                let cstem = csrc
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("csrc");
+                                let cbucket = taut_syntax::cache::bucket_slug(
+                                    cstem,
+                                    &csrc.to_string_lossy(),
+                                );
+                                let cached_co = cd.join(format!(
+                                    "csrc_{}_{}__{}.o",
+                                    cbucket,
+                                    flags_tag_ref,
+                                    &ckey[..24]
+                                ));
                                 if cached_co.is_file() {
+                                    taut_syntax::cache::touch_if_stale(&cached_co);
                                     return Ok((cached_co, true));
                                 }
                                 let tmp_co = cd.join(format!("csrc_tmp_{}_{}_{}.o", pid, seq, c_idx));
@@ -905,7 +974,7 @@ pub fn compile_with_options(
                     ));
                     let joined = parts.join("\n");
                     let bkey = sha256_hex_parts(&[joined.as_bytes()]);
-                    cd.join(format!("bin_{}.out", &bkey[..24]))
+                    cd.join(format!("bin_{}_{}__{}.out", prog_bucket, flags_tag, &bkey[..24]))
                 })
             } else {
                 None
@@ -913,6 +982,8 @@ pub fn compile_with_options(
             if let Some(ref cbin) = cached_bin_path
                 && cbin.is_file()
             {
+                taut_syntax::cache::touch_if_stale(cbin);
+                let _ = fs::remove_file(output_path);
                 fs::copy(cbin, output_path).map_err(|e| e.to_string())?;
                 #[cfg(unix)]
                 {

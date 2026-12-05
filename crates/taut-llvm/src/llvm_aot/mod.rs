@@ -175,89 +175,27 @@ fn sha256_hex_parts(parts: &[&[u8]]) -> String {
     format!("{:x}", h.finalize())
 }
 
-/// Returns the default persistent `.o` incremental build cache directory.
+/// Returns the default persistent `.o` / `fastbin` incremental build cache directory
+/// (`TAUT_BUILD_CACHE_DIR` or `<TAUT_CACHE_DIR|OS user cache>/build`).
 pub fn default_build_cache_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("TAUT_BUILD_CACHE_DIR") {
-        if !d.trim().is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    std::env::temp_dir().join("taut_build_cache")
+    taut_syntax::cache::build_cache_dir()
 }
 
-/// Computes `(file_count, total_bytes)` for an intermediate/cache directory.
+/// Recursively computes `(file_count, total_bytes)` for an intermediate/cache directory.
 pub fn cache_dir_stats(dir: &Path) -> (usize, u64) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_file() {
-            files += 1;
-            bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
-        }
-    }
-    (files, bytes)
+    taut_syntax::cache::cache_tree_stats(dir)
 }
 
-/// Prunes orphan `*_tmp_*` intermediate files and LRU-evicts oldest cache entries until total
-/// directory size is `<= max_bytes`. Returns `(removed_files, freed_bytes)`.
+/// Prunes orphan `*_tmp_*` / `*.tmp` / `*.ll` intermediate files and enforces `max_bytes`
+/// via two-tier per-bucket + access-LRU eviction. Returns `(removed_files, freed_bytes)`.
 pub fn prune_build_cache(dir: &Path, max_bytes: u64) -> Result<(usize, u64), String> {
-    if !dir.is_dir() {
-        return Ok((0, 0));
-    }
-    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut removed_files = 0usize;
-    let mut freed_bytes = 0u64;
-    let mut total_bytes = 0u64;
-
-    let rd = fs::read_dir(dir).map_err(|e| format!("failed to read `{}`: {}", dir.display(), e))?;
-    for e in rd.flatten() {
-        let p = e.path();
-        if !p.is_file() {
-            continue;
-        }
-        let meta = match e.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let sz = meta.len();
-        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if fname.contains("_tmp_") || fname.ends_with(".tmp") || fname.ends_with(".ll") {
-            if fs::remove_file(&p).is_ok() {
-                removed_files += 1;
-                freed_bytes += sz;
-            }
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        total_bytes += sz;
-        entries.push((p, sz, mtime));
-    }
-
-    if total_bytes > max_bytes {
-        // Evict oldest modified entries first (LRU)
-        entries.sort_by_key(|(_, _, mtime)| *mtime);
-        for (p, sz, _) in entries {
-            if total_bytes <= max_bytes {
-                break;
-            }
-            if fs::remove_file(&p).is_ok() {
-                removed_files += 1;
-                freed_bytes += sz;
-                total_bytes = total_bytes.saturating_sub(sz);
-            }
-        }
-    }
-    Ok((removed_files, freed_bytes))
+    let policy = taut_syntax::cache::GcPolicy::manual_budget(max_bytes, None);
+    let stats = taut_syntax::cache::prune_cache_tree(dir, &policy)?;
+    Ok((stats.removed_files, stats.freed_bytes))
 }
 
 fn resolve_build_cache_dir(opts: &BuildOptions) -> Option<PathBuf> {
-    if std::env::var("TAUT_NO_CACHE").is_ok_and(|v| v == "1")
-        || std::env::var("TAUT_NO_DISK_CACHE").is_ok_and(|v| v == "1")
-    {
+    if taut_syntax::cache::disk_cache_disabled() {
         return None;
     }
     if let Some(d) = &opts.build_cache_dir {

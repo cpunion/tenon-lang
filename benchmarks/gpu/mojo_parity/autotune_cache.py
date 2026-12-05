@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,15 @@ def default_cache_path() -> Path:
     env = os.environ.get("TAUT_GPU_AUTOTUNE_CACHE")
     if env:
         return Path(env).expanduser()
-    return Path.home() / ".cache" / "taut" / "gpu_autotune_v1.json"
+    taut_cache = os.environ.get("TAUT_CACHE_DIR")
+    if taut_cache and taut_cache.strip():
+        return Path(taut_cache).expanduser() / "gpu" / "gpu_autotune_v1.json"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg and xdg.strip():
+        return Path(xdg).expanduser() / "taut" / "gpu" / "gpu_autotune_v1.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "taut" / "gpu" / "gpu_autotune_v1.json"
+    return Path.home() / ".cache" / "taut" / "gpu" / "gpu_autotune_v1.json"
 
 
 def make_cache_key(device: str, kernel: str, shape: str, version: str = TILE_IR_CACHE_VERSION) -> str:
