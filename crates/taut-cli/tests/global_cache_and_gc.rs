@@ -10,6 +10,18 @@ fn taut_bin() -> &'static str {
     env!("CARGO_BIN_EXE_taut")
 }
 
+/// Spawns `taut` with an isolated `TAUT_CACHE_DIR` and strips any CI-wide cache-disable env vars
+/// (`TAUT_NO_CACHE`, `TAUT_NO_DISK_CACHE`, `TAUT_BUILD_CACHE_DIR`, `TAUT_CACHE_NO_AUTO_GC`).
+fn taut_cmd(shared_cache: &Path) -> Command {
+    let mut cmd = Command::new(taut_bin());
+    cmd.env_remove("TAUT_NO_CACHE")
+        .env_remove("TAUT_NO_DISK_CACHE")
+        .env_remove("TAUT_BUILD_CACHE_DIR")
+        .env_remove("TAUT_CACHE_NO_AUTO_GC")
+        .env("TAUT_CACHE_DIR", shared_cache);
+    cmd
+}
+
 fn list_files_recursive(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     fn walk(d: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -53,9 +65,8 @@ pub fn main() Int {
     .unwrap();
 
     // 1. `taut cache dir` prints our configured shared root
-    let dir_out = Command::new(taut_bin())
+    let dir_out = taut_cmd(&shared_cache)
         .args(["cache", "dir"])
-        .env("TAUT_CACHE_DIR", &shared_cache)
         .output()
         .expect("run taut cache dir");
     assert!(dir_out.status.success());
@@ -65,10 +76,9 @@ pub fn main() Int {
     );
 
     // 2. Run `taut check` + `taut build --opt O2` inside `proj`
-    let chk = Command::new(taut_bin())
+    let chk = taut_cmd(&shared_cache)
         .args(["check", src_path.to_str().unwrap()])
         .current_dir(&proj)
-        .env("TAUT_CACHE_DIR", &shared_cache)
         .env("TAUT_CACHE_NO_AUTO_GC", "1")
         .output()
         .expect("run taut check");
@@ -80,7 +90,7 @@ pub fn main() Int {
     );
 
     let bin_out = proj.join("hello_bin");
-    let bld = Command::new(taut_bin())
+    let bld = taut_cmd(&shared_cache)
         .args([
             "build",
             src_path.to_str().unwrap(),
@@ -90,7 +100,6 @@ pub fn main() Int {
             bin_out.to_str().unwrap(),
         ])
         .current_dir(&proj)
-        .env("TAUT_CACHE_DIR", &shared_cache)
         .env("TAUT_CACHE_NO_AUTO_GC", "1")
         .output()
         .expect("run taut build");
@@ -129,7 +138,7 @@ pub fn main() Int {
     );
 
     // Second build must hit whole-build fastbin cache
-    let bld2 = Command::new(taut_bin())
+    let bld2 = taut_cmd(&shared_cache)
         .args([
             "build",
             src_path.to_str().unwrap(),
@@ -139,7 +148,6 @@ pub fn main() Int {
             bin_out.to_str().unwrap(),
         ])
         .current_dir(&proj)
-        .env("TAUT_CACHE_DIR", &shared_cache)
         .env("TAUT_CACHE_NO_AUTO_GC", "1")
         .output()
         .expect("run second taut build");
@@ -152,10 +160,9 @@ pub fn main() Int {
     );
 
     // `taut cache status` succeeds and reports the shared root
-    let st = Command::new(taut_bin())
+    let st = taut_cmd(&shared_cache)
         .args(["cache", "status"])
         .current_dir(&proj)
-        .env("TAUT_CACHE_DIR", &shared_cache)
         .output()
         .expect("run taut cache status");
     assert!(st.status.success());
@@ -195,7 +202,7 @@ fn taut_async_background_gc_evicts_superseded_versions_while_preserving_unchange
             ),
         )
         .unwrap();
-        let res = Command::new(taut_bin())
+        let res = taut_cmd(&shared_cache)
             .args([
                 "build",
                 app_path.to_str().unwrap(),
@@ -205,7 +212,6 @@ fn taut_async_background_gc_evicts_superseded_versions_while_preserving_unchange
                 out_bin.to_str().unwrap(),
             ])
             .current_dir(&proj)
-            .env("TAUT_CACHE_DIR", &shared_cache)
             .env("TAUT_CACHE_NO_AUTO_GC", "1")
             .output()
             .expect("build version");
@@ -250,7 +256,7 @@ fn taut_async_background_gc_evicts_superseded_versions_while_preserving_unchange
         "import stable_lib\npub fn main() Int { stable_lib.base_val() + 5 }\n",
     )
     .unwrap();
-    let res5 = Command::new(taut_bin())
+    let res5 = taut_cmd(&shared_cache)
         .args([
             "build",
             app_path.to_str().unwrap(),
@@ -260,7 +266,6 @@ fn taut_async_background_gc_evicts_superseded_versions_while_preserving_unchange
             out_bin.to_str().unwrap(),
         ])
         .current_dir(&proj)
-        .env("TAUT_CACHE_DIR", &shared_cache)
         .env("TAUT_CACHE_GC_INTERVAL_SECS", "0")
         .env("TAUT_CACHE_KEEP_VERSIONS", "2")
         .output()
