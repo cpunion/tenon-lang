@@ -1,0 +1,72 @@
+name: Continuous Performance Tracker
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "GitHub issue number to update with latest performance results"
+        required: false
+        default: "86"
+      reps:
+        description: "Number of interleaved timing reps per cross-language benchmark"
+        required: false
+        default: "5"
+      sync_issue:
+        description: "Update the GitHub tracking issue and append a history comment"
+        type: boolean
+        default: true
+  schedule:
+    # Weekly Monday 02:00 UTC snapshot on main
+    - cron: "0 2 * * 1"
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: perf-tracker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  track-macos-arm64:
+    name: Reproducible Perf, Compiler Speed & Binary Size (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: perf-tracker-macos-15
+      - name: Install LLVM, Z3, and Go
+        run: |
+          brew install llvm z3 go
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+      - name: Build release Taut compiler
+        run: cargo build --release --bin taut --locked
+      - name: Run unified reproducible benchmark suite
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ISSUE_NUM="${{ github.event.inputs.issue_number || '86' }}"
+          REPS="${{ github.event.inputs.reps || '5' }}"
+          SYNC_FLAG=""
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.sync_issue }}" = "true" ]; then
+            SYNC_FLAG="--sync-issue ${ISSUE_NUM} --comment-issue"
+          fi
+          python3 benchmarks/track.py \
+            --taut target/release/taut \
+            --reps "${REPS}" \
+            --include-stage3 \
+            --branch-label "${GITHUB_REF_NAME:-main}" \
+            --output-json /tmp/latest_perf.json \
+            --output-md /tmp/PERFORMANCE.md \
+            ${SYNC_FLAG}
+      - name: Upload benchmark snapshot artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-snapshot-macos-15
+          path: |
+            /tmp/latest_perf.json
+            /tmp/PERFORMANCE.md
