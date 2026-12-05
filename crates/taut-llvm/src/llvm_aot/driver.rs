@@ -130,8 +130,11 @@ pub fn compile_with_options(
         if opts.optimize_size && !opts.debug_info {
             rt_c.push_str("#define TAUT_RT_MINIMAL_SIZE 1\n");
         }
+        let is_lib_export = matches!(opts.output_kind, OutputKind::StaticLib | OutputKind::SharedLib);
         if uses_sync {
             rt_c.push_str("#define TAUT_THREAD_SAFE 1\n#define TAUT_USE_SYNC 1\n");
+        } else if is_lib_export {
+            rt_c.push_str("#define TAUT_THREAD_SAFE 1\n");
         }
         rt_c.push_str(aot_rt);
         if uses_sys_core {
@@ -839,7 +842,7 @@ pub fn compile_with_options(
                 } else {
                     if uses_http {
                         cmd.args(["-lcurl", "-lpthread"]);
-                    } else if (uses_sync || is_target_gpu_bundle) && !is_freestanding {
+                    } else if (uses_sync || matches!(opts.output_kind, OutputKind::StaticLib | OutputKind::SharedLib) || is_target_gpu_bundle) && !is_freestanding {
                         cmd.arg("-lpthread");
                     }
                     if ((cfg!(target_os = "linux") && is_host_target) || is_target_gpu_bundle) && !is_freestanding {

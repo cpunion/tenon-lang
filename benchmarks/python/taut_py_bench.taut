@@ -1,0 +1,61 @@
+// benchmarks/python/taut_py_bench.taut
+// Formally verified Taut native Python extension benchmark (PEP 703 Free-Threaded No-GIL + Zero-Copy Buffer/DLPack)
+
+import std.ffi
+
+@ffi.export
+pub pure fn splitmix_work(seed Int, iters Int) Int
+    requires iters >= 0
+{
+    var x = seed
+    var acc = 0
+    var i = 0
+    while i < iters {
+        x = (x + 1140071481932319848) & 9223372036854775807
+        let z = (x ^ (x >> 30)) * 4294967291
+        acc = (acc ^ (z & 9223372036854775807)) & 9223372036854775807
+        i += 1
+    }
+    acc
+}
+
+@ffi.export
+pub pure fn dot_f64(a List[Float], b List[Float]) Float {
+    let na = len(a)
+    let nb = len(b)
+    let n = if na < nb { na } else { nb }
+    var acc = 0.0
+    var i = 0
+    while i < n {
+        acc += a[i] * b[i]
+        i += 1
+    }
+    acc
+}
+
+@ffi.export
+pub pure fn dot_f32(a List[Float32], b List[Float32]) Float {
+    let na = len(a)
+    let nb = len(b)
+    let n = if na < nb { na } else { nb }
+    var acc = 0.0
+    var i = 0
+    while i < n {
+        acc += (a[i] as Float) * (b[i] as Float)
+        i += 1
+    }
+    acc
+}
+
+@ffi.export
+pub record Portfolio {
+    cash   Float
+    shares Int
+    label  Text
+}
+
+impl Portfolio {
+    pub pure fn valuation(self, price Float) Float {
+        self.cash + (self.shares as Float) * price
+    }
+}

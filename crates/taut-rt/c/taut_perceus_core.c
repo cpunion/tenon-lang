@@ -706,12 +706,22 @@ static TautDropEntry* g_drops = NULL;
 static int g_drop_count = 0;
 static int g_drop_cap = 0;
 
+#ifdef TAUT_THREAD_SAFE
+static pthread_mutex_t g_drops_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 void taut_rc_register_drop(int64_t tag, int64_t fn_ptr, int64_t is_inout) {
     if (fn_ptr == 0) return;
+#ifdef TAUT_THREAD_SAFE
+    pthread_mutex_lock(&g_drops_mu);
+#endif
     for (int i = 0; i < g_drop_count; i++) {
         if (g_drops[i].tag == tag) {
             g_drops[i].fn_ptr = fn_ptr;
             g_drops[i].is_inout = (is_inout != 0) ? 1 : 0;
+#ifdef TAUT_THREAD_SAFE
+            pthread_mutex_unlock(&g_drops_mu);
+#endif
             return;
         }
     }
@@ -724,6 +734,9 @@ void taut_rc_register_drop(int64_t tag, int64_t fn_ptr, int64_t is_inout) {
     g_drops[g_drop_count].fn_ptr = fn_ptr;
     g_drops[g_drop_count].is_inout = (is_inout != 0) ? 1 : 0;
     g_drop_count++;
+#ifdef TAUT_THREAD_SAFE
+    pthread_mutex_unlock(&g_drops_mu);
+#endif
 }
 #endif
 
@@ -1028,6 +1041,49 @@ void taut_rc_free_obj(int64_t ptr) {
     taut_rc_free_slow((TautObj*)(uintptr_t)ptr);
 }
 
+#define TAUT_SHARED_OWNER_TID 0x7FFFFFFFu
+
+void taut_rc_make_shared(int64_t ptr) {
+    if (TAUT_UNLIKELY(ptr == 0)) return;
+#if !defined(TAUT_JIT_RUNTIME) && defined(TAUT_THREAD_SAFE)
+    TautObj* obj = (TautObj*)(uintptr_t)ptr;
+    int64_t r = __atomic_load_n(&obj->rc, __ATOMIC_RELAXED);
+    if (r < 0 || ((uint32_t)((uint64_t)r >> 32)) == TAUT_SHARED_OWNER_TID) return;
+    /* Atomically mark upper 32-bit owner_tid as TAUT_SHARED_OWNER_TID (never equals any thread's tid,
+       even 0 on threads that haven't allocated yet) so ALL threads use atomic RMW on this object. */
+    while (r > 0 && ((uint32_t)((uint64_t)r >> 32)) != TAUT_SHARED_OWNER_TID) {
+        int64_t desired = ((int64_t)TAUT_SHARED_OWNER_TID << 32) | (int64_t)((uint32_t)r);
+        if (__atomic_compare_exchange_n(&obj->rc, &r, desired, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+    uint64_t mask = obj->rc_mask;
+    if (mask == UINT64_MAX) {
+        for (int64_t i = 0; i < obj->len; i++) {
+            if (obj->fields[i] != 0) taut_rc_make_shared(obj->fields[i]);
+        }
+    } else if (mask == TAUT_RC_MASK_OVERFLOW) {
+        const uint64_t* bm = (const uint64_t*)(uintptr_t)obj->fields[obj->len];
+        if (bm) {
+            for (int64_t i = 0; i < obj->len; i++) {
+                if (((bm[(size_t)i >> 6] >> ((size_t)i & 63u)) & 1ULL) && obj->fields[i] != 0) {
+                    taut_rc_make_shared(obj->fields[i]);
+                }
+            }
+        }
+    } else if (mask != 0) {
+        int64_t n = obj->len < 64 ? obj->len : 64;
+        for (int64_t i = 0; i < n; i++) {
+            if ((mask & (1ULL << i)) && obj->fields[i] != 0) {
+                taut_rc_make_shared(obj->fields[i]);
+            }
+        }
+    }
+#else
+    (void)ptr;
+#endif
+}
+
 void taut_rc_dec(int64_t ptr) {
     if (TAUT_UNLIKELY(ptr == 0)) return;
     TautObj* obj = (TautObj*)(uintptr_t)ptr;
@@ -1046,12 +1102,7 @@ void taut_rc_dec(int64_t ptr) {
         }
         return;
     }
-    r = __atomic_load_n(&obj->rc, __ATOMIC_ACQUIRE);
     if (TAUT_LIKELY(r > 0)) {
-        if (TAUT_LIKELY(((uint32_t)r) == 1u)) {
-            taut_rc_free_slow(obj);
-            return;
-        }
         int64_t old = __atomic_fetch_sub(&obj->rc, 1, __ATOMIC_ACQ_REL);
         if (TAUT_UNLIKELY(((uint32_t)old) <= 1u)) {
             taut_rc_free_slow(obj);
@@ -1348,6 +1399,18 @@ int64_t taut_list_push(int64_t ptr, int64_t val) {
     }
     taut_rc_dec(ptr);
     return fp;
+}
+
+int64_t taut_list_f32_filled(int64_t len) {
+    int64_t n = len < 0 ? 0 : len;
+    int64_t total_bytes = n * 4;
+    int64_t words = (total_bytes + 7) / 8;
+    if (words < 2) words = 2;
+    TautObj* fresh = taut_rc_alloc_raw(19, n, words);
+    if (total_bytes > 0) {
+        memset(fresh->fields, 0, (size_t)total_bytes);
+    }
+    return (int64_t)(uintptr_t)fresh;
 }
 
 int64_t taut_list_filled(int64_t len, int64_t init_val, int64_t elem_is_rc) {

@@ -22,6 +22,7 @@ enum BridgeTy {
     Text,
     ListInt,
     ListFloat,
+    ListFloat32,
     Record(String),
     CStruct(String),
     Void,
@@ -182,6 +183,7 @@ fn resolve_bridge_ty_with_c(
             "Text" => BridgeTy::Text,
             "List" if args.len() == 1 => match resolve_bridge_ty_with_c(&args[0], aliases, rec_names, c_struct_names) {
                 BridgeTy::Float => BridgeTy::ListFloat,
+                BridgeTy::Float32 => BridgeTy::ListFloat32,
                 _ => BridgeTy::ListInt,
             },
             "CVoid" | "Unit" => BridgeTy::Void,
@@ -214,7 +216,7 @@ fn c_abi_ty(bt: &BridgeTy) -> String {
 }
 
 fn is_rc_bridge_ty(bt: &BridgeTy) -> bool {
-    matches!(bt, BridgeTy::Text | BridgeTy::ListInt | BridgeTy::ListFloat | BridgeTy::Record(_))
+    matches!(bt, BridgeTy::Text | BridgeTy::ListInt | BridgeTy::ListFloat | BridgeTy::ListFloat32 | BridgeTy::Record(_))
 }
 
 fn rec_rc_mask(r: &RecordDecl, aliases: &BTreeMap<String, TypeExpr>, rec_names: &BTreeSet<String>) -> u64 {
@@ -263,6 +265,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
          extern void taut_rc_set_rc_mask(int64_t ptr, int64_t mask);\n\
          extern int64_t taut_rc_inc(int64_t ptr);\n\
          extern void taut_rc_dec(int64_t ptr);\n\
+         extern void taut_rc_make_shared(int64_t ptr);\n\
          extern int64_t taut_rc_get_field(int64_t ptr, int64_t idx);\n\
          extern void taut_rc_set_field(int64_t ptr, int64_t idx, int64_t val);\n\
          extern int64_t taut_rc_get_len(int64_t ptr);\n\
@@ -270,6 +273,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
          extern const char* taut_text_data_ptr(int64_t ptr);\n\
          extern int64_t taut_text_byte_len(int64_t ptr);\n\
          extern int64_t taut_list_filled(int64_t len, int64_t init_val, int64_t elem_is_rc);\n\
+         extern int64_t taut_list_f32_filled(int64_t len);\n\
          extern void* taut_obj_fields_ptr(int64_t ptr);\n\
          extern int64_t taut_rt_live_objects(void);\n\n\
          static inline int64_t tn_f64_to_bits(double v) {{ int64_t b; memcpy(&b, &v, 8); return b; }}\n\
@@ -293,7 +297,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              int32_t ndim;\n\
              int64_t shape[TN_MAX_NDIM];\n\
              int64_t strides[TN_MAX_NDIM];\n\
-             int is_float; /* 1 = float64 ('d'), 0 = int64 ('q') */\n\
+             int is_float; /* 0 = int64 ('q', 8B), 1 = float64 ('d', 8B), 2 = float32 ('f', 4B) */\n\
              int32_t device_type;\n\
              int32_t device_id;\n\
          }} PyTautTensor;\n\
@@ -342,23 +346,25 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              if (self->handle) {{ taut_rc_dec(self->handle); self->handle = 0; }}\n\
              Py_TYPE(self)->tp_free((PyObject*)self);\n\
          }}\n\
+         static inline int64_t tn_tensor_itemsize(int kind) {{ return kind == 2 ? 4 : 8; }}\n\
          static int PyTautTensor_getbuffer(PyObject* exporter, Py_buffer* view, int flags) {{\n\
              PyTautTensor* t = (PyTautTensor*)exporter;\n\
              int32_t nd = t->ndim > 0 ? t->ndim : 1;\n\
+             int64_t isz = tn_tensor_itemsize(t->is_float);\n\
              Py_ssize_t* meta = (Py_ssize_t*)malloc(sizeof(Py_ssize_t) * (size_t)(nd * 2));\n\
              if (!meta) {{ PyErr_NoMemory(); return -1; }}\n\
              for (int32_t d = 0; d < nd; d++) {{\n\
                  meta[d] = (Py_ssize_t)t->shape[d];\n\
-                 meta[nd + d] = (Py_ssize_t)(t->strides[d] * 8);\n\
+                 meta[nd + d] = (Py_ssize_t)(t->strides[d] * isz);\n\
              }}\n\
              view->obj = exporter;\n\
              Py_INCREF(exporter);\n\
              view->buf = t->handle ? taut_obj_fields_ptr(t->handle) : NULL;\n\
-             view->itemsize = 8;\n\
-             view->len = (Py_ssize_t)(t->length * 8);\n\
+             view->itemsize = (Py_ssize_t)isz;\n\
+             view->len = (Py_ssize_t)(t->length * isz);\n\
              view->readonly = 1;\n\
              view->ndim = nd;\n\
-             view->format = (flags & PyBUF_FORMAT) ? (t->is_float ? \"d\" : \"q\") : NULL;\n\
+             view->format = (flags & PyBUF_FORMAT) ? (t->is_float == 2 ? \"f\" : (t->is_float == 1 ? \"d\" : \"q\")) : NULL;\n\
              view->shape = meta;\n\
              view->strides = meta + nd;\n\
              view->suboffsets = NULL;\n\
@@ -381,8 +387,8 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              box->managed.dl_tensor.device.device_type = self->device_type ? self->device_type : 1;\n\
              box->managed.dl_tensor.device.device_id = self->device_id;\n\
              box->managed.dl_tensor.ndim = nd;\n\
-             box->managed.dl_tensor.dtype.code = self->is_float ? 2 : 0;\n\
-             box->managed.dl_tensor.dtype.bits = 64;\n\
+             box->managed.dl_tensor.dtype.code = (self->is_float != 0) ? 2 : 0;\n\
+             box->managed.dl_tensor.dtype.bits = (self->is_float == 2) ? 32 : 64;\n\
              box->managed.dl_tensor.dtype.lanes = 1;\n\
              box->managed.dl_tensor.shape = box->shape;\n\
              box->managed.dl_tensor.strides = box->strides;\n\
@@ -399,7 +405,10 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
          static PyObject* PyTautTensor_tolist(PyTautTensor* self, PyObject* Py_UNUSED(ignored)) {{\n\
              PyObject* lst = PyList_New((Py_ssize_t)self->length);\n\
              if (!lst) return NULL;\n\
-             if (self->is_float) {{\n\
+             if (self->is_float == 2) {{\n\
+                 const float* src = (const float*)taut_obj_fields_ptr(self->handle);\n\
+                 for (int64_t i = 0; i < self->length; i++) PyList_SET_ITEM(lst, (Py_ssize_t)i, PyFloat_FromDouble((double)src[i]));\n\
+             }} else if (self->is_float == 1) {{\n\
                  const double* src = (const double*)taut_obj_fields_ptr(self->handle);\n\
                  for (int64_t i = 0; i < self->length; i++) PyList_SET_ITEM(lst, (Py_ssize_t)i, PyFloat_FromDouble(src[i]));\n\
              }} else {{\n\
@@ -430,8 +439,8 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              return tup;\n\
          }}\n\
          static PyObject* PyTautTensor_get_ndim(PyTautTensor* self, void* closure) {{ (void)closure; return PyLong_FromLong(self->ndim); }}\n\
-         static PyObject* PyTautTensor_get_nbytes(PyTautTensor* self, void* closure) {{ (void)closure; return PyLong_FromLongLong(self->length * 8); }}\n\
-         static PyObject* PyTautTensor_get_dtype(PyTautTensor* self, void* closure) {{ (void)closure; return PyUnicode_FromString(self->is_float ? \"float64\" : \"int64\"); }}\n\
+         static PyObject* PyTautTensor_get_nbytes(PyTautTensor* self, void* closure) {{ (void)closure; return PyLong_FromLongLong(self->length * tn_tensor_itemsize(self->is_float)); }}\n\
+         static PyObject* PyTautTensor_get_dtype(PyTautTensor* self, void* closure) {{ (void)closure; return PyUnicode_FromString(self->is_float == 2 ? \"float32\" : (self->is_float == 1 ? \"float64\" : \"int64\")); }}\n\
          static Py_ssize_t PyTautTensor_len(PyObject* obj) {{ return (Py_ssize_t)((PyTautTensor*)obj)->length; }}\n\
          static PySequenceMethods PyTautTensor_as_seq = {{ .sq_length = PyTautTensor_len }};\n\
          static PyBufferProcs PyTautTensor_as_buf = {{ .bf_getbuffer = PyTautTensor_getbuffer, .bf_releasebuffer = PyTautTensor_releasebuffer }};\n\
@@ -463,6 +472,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              .tp_getset = PyTautTensor_getset,\n\
          }};\n\
          static PyObject* tn_wrap_tensor_nd(int64_t h, int is_float, int32_t ndim, const int64_t* shape) {{\n\
+             taut_rc_make_shared(h);\n\
              PyTautTensor* t = PyObject_New(PyTautTensor, &PyTautTensor_Type);\n\
              if (!t) {{ taut_rc_dec(h); return NULL; }}\n\
              t->handle = h;\n\
@@ -498,15 +508,18 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                  for (int32_t d = 0; d < nd; d++) {{ n *= m->dl_tensor.shape[d]; if (out_shape) out_shape[d] = m->dl_tensor.shape[d]; }}\n\
                  if (out_ndim) *out_ndim = nd;\n\
                  const uint8_t* base = ((const uint8_t*)m->dl_tensor.data) + m->dl_tensor.byte_offset;\n\
-                 if (want_float && m->dl_tensor.dtype.code == 2 && m->dl_tensor.dtype.bits == 64) {{\n\
+                 if (want_float == 2 && m->dl_tensor.dtype.code == 2 && m->dl_tensor.dtype.bits == 32) {{\n\
+                     h = taut_list_f32_filled(n);\n\
+                     if (n > 0) memcpy(taut_obj_fields_ptr(h), base, (size_t)n * 4);\n\
+                 }} else if (want_float == 1 && m->dl_tensor.dtype.code == 2 && m->dl_tensor.dtype.bits == 64) {{\n\
                      h = taut_list_filled(n, 0, 0);\n\
                      if (n > 0) memcpy(taut_obj_fields_ptr(h), base, (size_t)n * 8);\n\
-                 }} else if (want_float && m->dl_tensor.dtype.code == 2 && m->dl_tensor.dtype.bits == 32) {{\n\
+                 }} else if (want_float == 1 && m->dl_tensor.dtype.code == 2 && m->dl_tensor.dtype.bits == 32) {{\n\
                      h = taut_list_filled(n, 0, 0);\n\
                      double* dst = (double*)taut_obj_fields_ptr(h);\n\
                      const float* src = (const float*)base;\n\
                      for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];\n\
-                 }} else if (!want_float && m->dl_tensor.dtype.code == 0 && m->dl_tensor.dtype.bits == 64) {{\n\
+                 }} else if (want_float == 0 && m->dl_tensor.dtype.code == 0 && m->dl_tensor.dtype.bits == 64) {{\n\
                      h = taut_list_filled(n, 0, 0);\n\
                      if (n > 0) memcpy(taut_obj_fields_ptr(h), base, (size_t)n * 8);\n\
                  }}\n\
@@ -565,7 +578,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
          static int64_t tn_py_to_list_f64(PyObject* seq) {{\n\
              if (Py_IS_TYPE(seq, &PyTautTensor_Type)) {{\n\
                  PyTautTensor* t = (PyTautTensor*)seq;\n\
-                 if (t->is_float && t->handle) {{ taut_rc_inc(t->handle); return t->handle; }}\n\
+                 if (t->is_float == 1 && t->handle) {{ taut_rc_inc(t->handle); return t->handle; }}\n\
              }}\n\
              if (PyObject_CheckBuffer(seq)) {{\n\
                  Py_buffer view;\n\
@@ -615,6 +628,72 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              taut_rc_dec(h);\n\
              return lst;\n\
          }}\n\
+         static int64_t tn_py_to_list_f32(PyObject* seq) {{\n\
+             if (Py_IS_TYPE(seq, &PyTautTensor_Type)) {{\n\
+                 PyTautTensor* t = (PyTautTensor*)seq;\n\
+                 if (t->is_float == 2 && t->handle) {{ taut_rc_inc(t->handle); return t->handle; }}\n\
+             }}\n\
+             if (PyObject_CheckBuffer(seq)) {{\n\
+                 Py_buffer view;\n\
+                 if (PyObject_GetBuffer(seq, &view, PyBUF_CONTIG_RO | PyBUF_FORMAT) == 0) {{\n\
+                     if (view.itemsize == 4 && view.format && view.format[0] == 'f') {{\n\
+                         int64_t n = (int64_t)(view.len / 4);\n\
+                         int64_t h = taut_list_f32_filled(n);\n\
+                         if (n > 0) memcpy(taut_obj_fields_ptr(h), view.buf, (size_t)view.len);\n\
+                         PyBuffer_Release(&view);\n\
+                         return h;\n\
+                     }} else if (view.itemsize == 8 && view.format && view.format[0] == 'd') {{\n\
+                         int64_t n = (int64_t)(view.len / 8);\n\
+                         int64_t h = taut_list_f32_filled(n);\n\
+                         float* dst = (float*)taut_obj_fields_ptr(h);\n\
+                         const double* src = (const double*)view.buf;\n\
+                         for (int64_t i = 0; i < n; i++) dst[i] = (float)src[i];\n\
+                         PyBuffer_Release(&view);\n\
+                         return h;\n\
+                     }}\n\
+                     PyBuffer_Release(&view);\n\
+                 }} else {{\n\
+                     PyErr_Clear();\n\
+                 }}\n\
+             }}\n\
+             int64_t dl_h = tn_dlpack_to_list(seq, 2);\n\
+             if (dl_h != 0) return dl_h;\n\
+             PyObject* fast = PySequence_Fast(seq, \"expected sequence, TautTensor, DLPack, or float32 buffer\");\n\
+             if (!fast) return 0;\n\
+             Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);\n\
+             int64_t h = taut_list_f32_filled((int64_t)n);\n\
+             float* dst = (float*)taut_obj_fields_ptr(h);\n\
+             PyObject** items = PySequence_Fast_ITEMS(fast);\n\
+             for (Py_ssize_t i = 0; i < n; i++) {{\n\
+                 dst[i] = (float)PyFloat_AsDouble(items[i]);\n\
+             }}\n\
+             Py_DECREF(fast);\n\
+             return h;\n\
+         }}\n\
+         static PyObject* tn_list_f32_to_py(int64_t h) {{\n\
+             int64_t n = taut_rc_get_len(h);\n\
+             PyObject* lst = PyList_New((Py_ssize_t)n);\n\
+             if (!lst) {{ taut_rc_dec(h); return NULL; }}\n\
+             const float* src = (const float*)taut_obj_fields_ptr(h);\n\
+             for (int64_t i = 0; i < n; i++) {{\n\
+                 PyList_SET_ITEM(lst, (Py_ssize_t)i, PyFloat_FromDouble((double)src[i]));\n\
+             }}\n\
+             taut_rc_dec(h);\n\
+             return lst;\n\
+         }}\n\
+         static PyObject* py_tn_as_tensor_f32(PyObject* self, PyObject* args) {{\n\
+             (void)self;\n\
+             PyObject* data = NULL; PyObject* shape_obj = NULL;\n\
+             if (!PyArg_ParseTuple(args, \"O|O\", &data, &shape_obj)) return NULL;\n\
+             int64_t h = tn_py_to_list_f32(data);\n\
+             if (!h) return NULL;\n\
+             if (shape_obj && shape_obj != Py_None) {{\n\
+                 int32_t nd = 0; int64_t sh[TN_MAX_NDIM];\n\
+                 if (tn_parse_shape_arg(shape_obj, taut_rc_get_len(h), &nd, sh) < 0) {{ taut_rc_dec(h); return NULL; }}\n\
+                 return tn_wrap_tensor_nd(h, 2, nd, sh);\n\
+             }}\n\
+             return tn_wrap_tensor(h, 2);\n\
+         }}\n\
          static PyObject* py_tn_as_tensor_f64(PyObject* self, PyObject* args) {{\n\
              (void)self;\n\
              PyObject* data = NULL; PyObject* shape_obj = NULL;\n\
@@ -644,6 +723,8 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
          static PyObject* py_tn_from_dlpack(PyObject* self, PyObject* arg) {{\n\
              (void)self;\n\
              int32_t nd = 0; int64_t sh[TN_MAX_NDIM];\n\
+             int64_t hf32 = tn_dlpack_to_list_nd(arg, 2, &nd, sh);\n\
+             if (hf32 != 0) return tn_wrap_tensor_nd(hf32, 2, nd, sh);\n\
              int64_t hf = tn_dlpack_to_list_nd(arg, 1, &nd, sh);\n\
              if (hf != 0) return tn_wrap_tensor_nd(hf, 1, nd, sh);\n\
              int64_t hi = tn_dlpack_to_list_nd(arg, 0, &nd, sh);\n\
@@ -805,6 +886,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
             "typedef struct {{ PyObject_HEAD int64_t handle; }} PyTaut_{rn};\n\
              static PyTypeObject PyTaut_{rn}_Type;\n\
              static PyObject* tn_wrap_{rn}(int64_t h) {{\n\
+                 taut_rc_make_shared(h);\n\
                  PyTaut_{rn}* obj = PyObject_New(PyTaut_{rn}, &PyTaut_{rn}_Type);\n\
                  if (!obj) {{ taut_rc_dec(h); return NULL; }}\n\
                  obj->handle = h;\n\
@@ -848,6 +930,9 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                 }
                 BridgeTy::ListFloat => {
                     out.push_str("    taut_rc_inc(raw); return tn_list_f64_to_py(raw);\n");
+                }
+                BridgeTy::ListFloat32 => {
+                    out.push_str("    taut_rc_inc(raw); return tn_list_f32_to_py(raw);\n");
                 }
                 BridgeTy::Record(sub) => {
                     out.push_str(&format!("    taut_rc_inc(raw); return tn_wrap_{}(raw);\n", sanitize_ident(sub)));
@@ -911,7 +996,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                 BridgeTy::Float | BridgeTy::Float32 => fmt_str.push('d'),
                 BridgeTy::Bool => fmt_str.push('p'),
                 BridgeTy::Text => fmt_str.push_str("s#"),
-                BridgeTy::ListInt | BridgeTy::ListFloat | BridgeTy::Record(_) => fmt_str.push('O'),
+                BridgeTy::ListInt | BridgeTy::ListFloat | BridgeTy::ListFloat32 | BridgeTy::Record(_) => fmt_str.push('O'),
                 _ => fmt_str.push('L'),
             }
         }
@@ -935,7 +1020,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                     out.push_str(&format!("    const char* s{fi} = \"\"; Py_ssize_t sl{fi} = 0;\n"));
                     parse_args.push(format!("&s{fi}, &sl{fi}"));
                 }
-                BridgeTy::ListInt | BridgeTy::ListFloat | BridgeTy::Record(_) => {
+                BridgeTy::ListInt | BridgeTy::ListFloat | BridgeTy::ListFloat32 | BridgeTy::Record(_) => {
                     out.push_str(&format!("    PyObject* o{fi} = NULL;\n"));
                     parse_args.push(format!("&o{fi}"));
                 }
@@ -971,6 +1056,9 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                 BridgeTy::ListFloat => {
                     out.push_str(&format!("    taut_rc_set_field(self->handle, {fi}, tn_py_to_list_f64(o{fi}));\n"));
                 }
+                BridgeTy::ListFloat32 => {
+                    out.push_str(&format!("    taut_rc_set_field(self->handle, {fi}, tn_py_to_list_f32(o{fi}));\n"));
+                }
                 BridgeTy::Record(sub) => {
                     let sr = sanitize_ident(&sub);
                     out.push_str(&format!(
@@ -983,7 +1071,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                 }
             }
         }
-        out.push_str("    return 0;\n}\n\n");
+        out.push_str("    taut_rc_make_shared(self->handle);\n    return 0;\n}\n\n");
 
         // __repr__
         out.push_str(&format!(
@@ -1043,6 +1131,10 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                         mcall.push(format!("h{pi}"));
                         mclean.push((pi, BridgeTy::ListFloat));
                     }
+                    BridgeTy::ListFloat32 => {
+                        mcall.push(format!("h{pi}"));
+                        mclean.push((pi, BridgeTy::ListFloat32));
+                    }
                     BridgeTy::Record(sub) => {
                         let sr = sanitize_ident(sub);
                         out.push_str(&format!("    if (!PyObject_TypeCheck(args[{pi}], &PyTaut_{sr}_Type)) {{ PyErr_SetString(PyExc_TypeError, \"expected {sub}\"); return NULL; }}\n"));
@@ -1064,6 +1156,9 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                     }
                     BridgeTy::ListFloat => {
                         out.push_str(&format!("    int64_t h{pi} = tn_py_to_list_f64(args[{pi}]);\n    if (PyErr_Occurred()) {{ if (h{pi}) taut_rc_dec(h{pi}); return NULL; }}\n"));
+                    }
+                    BridgeTy::ListFloat32 => {
+                        out.push_str(&format!("    int64_t h{pi} = tn_py_to_list_f32(args[{pi}]);\n    if (PyErr_Occurred()) {{ if (h{pi}) taut_rc_dec(h{pi}); return NULL; }}\n"));
                     }
                     _ => {}
                 }
@@ -1172,6 +1267,10 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                     call_args.push(format!("h{pi}"));
                     cleanups.push((pi, BridgeTy::ListFloat));
                 }
+                BridgeTy::ListFloat32 => {
+                    call_args.push(format!("h{pi}"));
+                    cleanups.push((pi, BridgeTy::ListFloat32));
+                }
                 BridgeTy::Record(sub) => {
                     let sr = sanitize_ident(sub);
                     out.push_str(&format!("    if (!PyObject_TypeCheck(args[{pi}], &PyTaut_{sr}_Type)) {{ PyErr_SetString(PyExc_TypeError, \"expected {sub}\"); return NULL; }}\n"));
@@ -1199,6 +1298,9 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                 BridgeTy::ListFloat => {
                     out.push_str(&format!("    int64_t h{pi} = tn_py_to_list_f64(args[{pi}]);\n    if (PyErr_Occurred()) {{ if (h{pi}) taut_rc_dec(h{pi}); return NULL; }}\n"));
                 }
+                BridgeTy::ListFloat32 => {
+                    out.push_str(&format!("    int64_t h{pi} = tn_py_to_list_f32(args[{pi}]);\n    if (PyErr_Occurred()) {{ if (h{pi}) taut_rc_dec(h{pi}); return NULL; }}\n"));
+                }
                 _ => {}
             }
         }
@@ -1224,11 +1326,19 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
         out.push_str("}\n\n");
     }
 
-    // Built-in `live_objects()` leak-audit function
+    // Built-in `live_objects()` leak-audit & `gil_not_used()` PEP 703 telemetry functions
     out.push_str(
         "static PyObject* py_tn_live_objects(PyObject* self, PyObject* args) {\n\
              (void)self; (void)args;\n\
              return PyLong_FromLongLong(taut_rt_live_objects());\n\
+         }\n\
+         static PyObject* py_tn_gil_not_used(PyObject* self, PyObject* args) {\n\
+             (void)self; (void)args;\n\
+         #ifdef Py_GIL_DISABLED\n\
+             Py_RETURN_TRUE;\n\
+         #else\n\
+             Py_RETURN_FALSE;\n\
+         #endif\n\
          }\n\n",
     );
 
@@ -1242,9 +1352,11 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
         ));
     }
     out.push_str("    {\"as_tensor_f64\", py_tn_as_tensor_f64, METH_VARARGS, \"Wrap sequence/buffer/DLPack as zero-copy N-D float64 TautTensor\"},\n");
+    out.push_str("    {\"as_tensor_f32\", py_tn_as_tensor_f32, METH_VARARGS, \"Wrap sequence/buffer/DLPack as zero-copy N-D float32 TautTensor\"},\n");
     out.push_str("    {\"as_tensor_i64\", py_tn_as_tensor_i64, METH_VARARGS, \"Wrap sequence/buffer/DLPack as zero-copy N-D int64 TautTensor\"},\n");
     out.push_str("    {\"from_dlpack\", py_tn_from_dlpack, METH_O, \"Import zero-copy N-D CPU DLPack tensor (PyTorch/JAX/NumPy)\"},\n");
     out.push_str("    {\"live_objects\", py_tn_live_objects, METH_NOARGS, \"Return live Perceus heap object count (0 == zero leaks)\"},\n");
+    out.push_str("    {\"gil_not_used\", py_tn_gil_not_used, METH_NOARGS, \"Return True when built for PEP 703 Free-Threaded No-GIL Python\"},\n");
     out.push_str("    {NULL, NULL, 0, NULL}\n};\n\n");
 
     out.push_str(&format!(
@@ -1283,7 +1395,12 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
             cs.name
         ));
     }
-    out.push_str("    return m;\n}\n");
+    out.push_str(
+        "#ifdef Py_GIL_DISABLED\n\
+             if (PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED) < 0) { Py_DECREF(m); return NULL; }\n\
+         #endif\n\
+             return m;\n}\n",
+    );
     out
 }
 
@@ -1313,6 +1430,7 @@ fn emit_py_return(out: &mut String, rt: &BridgeTy, raw_bits: bool) {
         )),
         BridgeTy::ListInt => out.push_str(&format!("    return tn_list_int_to_py({var});\n")),
         BridgeTy::ListFloat => out.push_str(&format!("    return tn_list_f64_to_py({var});\n")),
+        BridgeTy::ListFloat32 => out.push_str(&format!("    return tn_list_f32_to_py({var});\n")),
         BridgeTy::Record(sub) => {
             out.push_str(&format!("    return tn_wrap_{}({var});\n", sanitize_ident(sub)));
         }
@@ -1330,7 +1448,7 @@ fn py_stub_ty(bt: &BridgeTy) -> String {
         BridgeTy::Bool => "bool".into(),
         BridgeTy::Text => "str".into(),
         BridgeTy::ListInt => "list[int]".into(),
-        BridgeTy::ListFloat => "list[float]".into(),
+        BridgeTy::ListFloat | BridgeTy::ListFloat32 => "list[float]".into(),
         BridgeTy::Record(r) | BridgeTy::CStruct(r) => r.clone(),
         BridgeTy::Void => "None".into(),
     }
@@ -1418,9 +1536,11 @@ pub fn emit_python_pyi(program: &Program, mod_name: &str) -> String {
     out.push_str("    def reshape(self, shape: tuple[int, ...]) -> TautTensor: ...\n");
     out.push_str("    def tolist(self) -> list[float] | list[int]: ...\n\n");
     out.push_str("def as_tensor_f64(data: object, shape: tuple[int, ...] | None = None) -> TautTensor: ...\n");
+    out.push_str("def as_tensor_f32(data: object, shape: tuple[int, ...] | None = None) -> TautTensor: ...\n");
     out.push_str("def as_tensor_i64(data: object, shape: tuple[int, ...] | None = None) -> TautTensor: ...\n");
     out.push_str("def from_dlpack(obj: object) -> TautTensor: ...\n");
     out.push_str("def live_objects() -> int: ...\n");
+    out.push_str("def gil_not_used() -> bool: ...\n");
     out
 }
 
@@ -1902,6 +2022,7 @@ pub fn emit_napi_dts(program: &Program, mod_name: &str) -> String {
             BridgeTy::Bool => "boolean".into(),
             BridgeTy::Text => "string".into(),
             BridgeTy::ListFloat => if is_param { "Float64Array | number[]".into() } else { "Float64Array".into() },
+            BridgeTy::ListFloat32 => if is_param { "Float32Array | number[]".into() } else { "Float32Array".into() },
             BridgeTy::ListInt => "number[]".into(),
             BridgeTy::Record(r) | BridgeTy::CStruct(r) => r.clone(),
             BridgeTy::Void => "void".into(),
@@ -2903,6 +3024,10 @@ pub fn scale_vec(v Vec2C, k Float32) Vec2C {
         assert!(py_c.contains("taut_fn___m__Box2D__area"));
         assert!(py_c.contains("Py_BEGIN_ALLOW_THREADS"));
         assert!(py_c.contains("METH_FASTCALL"));
+        assert!(py_c.contains("Py_MOD_GIL_NOT_USED"));
+        assert!(py_c.contains("taut_rc_make_shared"));
+        assert!(py_c.contains("as_tensor_f32"));
+        assert!(py_c.contains("gil_not_used"));
         assert!(py_c.contains("PyObject_GetBuffer"));
         assert!(py_c.contains("PyTautTensor_Type"));
         assert!(py_c.contains("PyTautTensor_releasebuffer"));
