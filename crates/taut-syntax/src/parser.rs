@@ -23,8 +23,62 @@ pub fn parse_with_file_id(src: &str, file_id: u32) -> Result<Program, ParseError
         tokens,
         pos: 0,
         no_struct_lit: false,
+        recover: false,
+        errors: Vec::new(),
     };
     parser.parse_program()
+}
+
+/// Fault-tolerant parser for IDE/LSP workflows: recovers at statement, block, incomplete
+/// member access (`expr.`), and top-level item boundaries, returning a partial `Program`
+/// alongside all collected `ParseError`s.
+pub fn parse_with_recovery(src: &str, file_id: u32) -> (Program, Vec<ParseError>) {
+    let tokens = match lex_with_file_id(src, file_id) {
+        Ok(toks) => toks,
+        Err(e) => {
+            return (
+                Program {
+                    items: Vec::new(),
+                    source_files: Vec::new(),
+                    file_packages: Vec::new(),
+                    test_file_ids: Vec::new(),
+                    file_visibility: Vec::new(),
+                    build_config: BTreeMap::new(),
+                    comptime_items: Vec::new(),
+                    comptime_diagnostics: Vec::new(),
+                    comptime_artifacts: BTreeMap::new(),
+                },
+                vec![e],
+            );
+        }
+    };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        no_struct_lit: false,
+        recover: true,
+        errors: Vec::new(),
+    };
+    match parser.parse_program() {
+        Ok(prog) => (prog, parser.errors),
+        Err(e) => {
+            parser.errors.push(e);
+            (
+                Program {
+                    items: Vec::new(),
+                    source_files: Vec::new(),
+                    file_packages: Vec::new(),
+                    test_file_ids: Vec::new(),
+                    file_visibility: Vec::new(),
+                    build_config: BTreeMap::new(),
+                    comptime_items: Vec::new(),
+                    comptime_diagnostics: Vec::new(),
+                    comptime_artifacts: BTreeMap::new(),
+                },
+                parser.errors,
+            )
+        }
+    }
 }
 
 pub fn parse_expr_str(src: &str, file_id: u32) -> Result<Expr, ParseError> {
@@ -33,6 +87,8 @@ pub fn parse_expr_str(src: &str, file_id: u32) -> Result<Expr, ParseError> {
         tokens,
         pos: 0,
         no_struct_lit: false,
+        recover: false,
+        errors: Vec::new(),
     };
     parser.skip_newlines();
     parser.parse_expr()
@@ -44,6 +100,8 @@ pub fn parse_type_str(src: &str, file_id: u32) -> Result<TypeExpr, ParseError> {
         tokens,
         pos: 0,
         no_struct_lit: false,
+        recover: false,
+        errors: Vec::new(),
     };
     parser.skip_newlines();
     parser.parse_type_expr()
@@ -66,9 +124,87 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     no_struct_lit: bool,
+    recover: bool,
+    errors: Vec<ParseError>,
 }
 
 impl Parser {
+    fn sync_to_stmt_end(&mut self) {
+        let mut brace_depth = 0usize;
+        if self.peek().kind != TokenKind::Eof && self.peek().kind != TokenKind::RBrace {
+            if self.peek().kind == TokenKind::LBrace {
+                brace_depth += 1;
+            }
+            self.bump();
+        }
+        loop {
+            match self.peek().kind {
+                TokenKind::Eof => break,
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    self.bump();
+                }
+                TokenKind::RBrace => {
+                    if brace_depth == 0 {
+                        break;
+                    }
+                    brace_depth -= 1;
+                    self.bump();
+                }
+                TokenKind::Newline | TokenKind::Semi if brace_depth == 0 => {
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    fn sync_to_top_level_item(&mut self) {
+        let mut brace_depth = 0usize;
+        if self.peek().kind != TokenKind::Eof {
+            if self.peek().kind == TokenKind::LBrace {
+                brace_depth += 1;
+            }
+            self.bump();
+        }
+        loop {
+            match self.peek().kind {
+                TokenKind::Eof => break,
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    self.bump();
+                }
+                TokenKind::RBrace => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    self.bump();
+                }
+                TokenKind::Pub
+                | TokenKind::Fn
+                | TokenKind::Pure
+                | TokenKind::Async
+                | TokenKind::Unsafe
+                | TokenKind::Record
+                | TokenKind::Enum
+                | TokenKind::Union
+                | TokenKind::Interface
+                | TokenKind::Impl
+                | TokenKind::Type
+                | TokenKind::Const
+                | TokenKind::Import
+                | TokenKind::At
+                    if brace_depth == 0 =>
+                {
+                    break;
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
     fn parse_expr_no_struct_lit(&mut self) -> Result<Expr, ParseError> {
         let prev = self.no_struct_lit;
         self.no_struct_lit = true;
@@ -231,7 +367,14 @@ impl Parser {
             if self.peek().kind == TokenKind::Eof {
                 break;
             }
-            items.extend(self.parse_items()?);
+            match self.parse_items() {
+                Ok(parsed) => items.extend(parsed),
+                Err(e) if self.recover => {
+                    self.errors.push(e);
+                    self.sync_to_top_level_item();
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(Program {
             items,
@@ -1696,6 +1839,18 @@ impl Parser {
                     span: start.merge(end),
                 });
             }
+            if self.recover && self.peek().kind == TokenKind::Eof {
+                let end = self.peek().span;
+                self.errors.push(ParseError {
+                    message: "unclosed block `{`: reached end of file".into(),
+                    span: end,
+                });
+                return Ok(Block {
+                    stmts,
+                    tail,
+                    span: start.merge(end),
+                });
+            }
             if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "ghost")
                 && matches!(
                     self.peek_ahead_non_nl(1).kind,
@@ -1735,11 +1890,28 @@ impl Parser {
                         | TokenKind::Defer
                 )
             {
-                stmts.push(self.parse_stmt()?);
-                self.eat_sep();
+                match self.parse_stmt() {
+                    Ok(st) => {
+                        stmts.push(st);
+                        self.eat_sep();
+                    }
+                    Err(e) if self.recover => {
+                        self.errors.push(e);
+                        self.sync_to_stmt_end();
+                    }
+                    Err(e) => return Err(e),
+                }
                 continue;
             }
-            let expr = self.parse_expr()?;
+            let expr = match self.parse_expr() {
+                Ok(e) => e,
+                Err(e) if self.recover => {
+                    self.errors.push(e);
+                    self.sync_to_stmt_end();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if matches!(
                 self.peek().kind,
                 TokenKind::Eq
@@ -2427,7 +2599,7 @@ impl Parser {
                     break;
                 }
                 TokenKind::Dot => {
-                    self.bump();
+                    let dot_span = self.bump().span;
                     if self.peek().kind == TokenKind::Await {
                         let aspan = self.bump().span;
                         let span = expr.span.merge(aspan);
@@ -2448,6 +2620,24 @@ impl Parser {
                             span,
                         };
                         continue;
+                    }
+                    if self.recover && !matches!(self.peek().kind, TokenKind::Ident(_)) {
+                        self.errors.push(ParseError {
+                            message: format!(
+                                "expected identifier after `.`, found {:?}",
+                                self.peek().kind
+                            ),
+                            span: dot_span,
+                        });
+                        let span = expr.span.merge(dot_span);
+                        expr = Expr {
+                            kind: ExprKind::Field {
+                                target: Box::new(expr),
+                                field: String::new(),
+                            },
+                            span,
+                        };
+                        break;
                     }
                     let (field, fspan) = self.expect_ident()?;
                     let span = expr.span.merge(fspan);
@@ -3267,6 +3457,8 @@ impl Parser {
                     tokens: inner_toks,
                     pos: 0,
                     no_struct_lit: false,
+                    recover: false,
+                    errors: Vec::new(),
                 };
                 let inner_expr = sub_parser.parse_expr().map_err(|e| ParseError {
                     message: format!("invalid expression in f-string: {}", e.message),

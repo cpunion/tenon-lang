@@ -1391,3 +1391,187 @@ pub fn demo() Int {
             comps
         );
     }
+
+    #[test]
+    fn lsp_parser_recovery_chained_receiver_and_scoped_local_refactor() {
+        let src = r#"pub record Boxed[T] {
+    value T
+}
+
+pub pure fn wrap[T](x T) Boxed[T] {
+    Boxed { value = x }
+}
+
+impl Boxed[Text] {
+    pub pure fn describe(self) Text {
+        self.value
+    }
+}
+
+impl Boxed[Int] {
+    pub pure fn describe(self) Int {
+        self.value * 2
+    }
+}
+
+pub fn first() Int {
+    let val = wrap(21).describe()
+    let total = val + 1
+    total
+}
+
+pub fn second() Int {
+    let val = 99
+    val
+}
+"#;
+        // Brand-new document opened DIRECTLY with incomplete `wrap(21).` (NO prior valid snapshot!)
+        // Proves parser recovery + live SemanticIndex work without needing a previous clean parse!
+        let incomplete_src = r#"pub record Boxed[T] {
+    value T
+}
+
+pub pure fn wrap[T](x T) Boxed[T] {
+    Boxed { value = x }
+}
+
+impl Boxed[Text] {
+    pub pure fn describe(self) Text {
+        self.value
+    }
+}
+
+impl Boxed[Int] {
+    pub pure fn describe(self) Int {
+        self.value * 2
+    }
+}
+
+pub fn live_edit() Int {
+    wrap(21).
+    0
+}
+"#;
+        let uri = "file:///tmp/taut_lsp_chained_scoped.taut";
+        let uri_live = "file:///tmp/taut_lsp_live_recovery.taut";
+        let mut input = Vec::new();
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })));
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "taut", "version": 1, "text": src } }
+        })));
+        // 1. Chained hover on `wrap(21).describe()` (line 21, col 25 -> `describe`)
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 21, "character": 25 } }
+        })));
+        // 2. Chained go-to-definition on `wrap(21).describe()` -> line 15 (`impl Boxed[Int]`)
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 21, "character": 25 } }
+        })));
+        // 3. Scoped local go-to-definition on `val` in `first()` (line 22: `    let total = val + 1`, col 17) -> line 21
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 22, "character": 17 } }
+        })));
+        // 4. Scoped local references on `val` in `first()` -> ONLY 2 refs (lines 21, 22), NOT `second()`'s `val` (lines 27, 28)!
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/references",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 22, "character": 17 } }
+        })));
+        // 5. Scoped local rename on `val` in `first()` -> ONLY edits lines 21 & 22!
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 22, "character": 17 }, "newName": "doubled_val" }
+        })));
+        // 6. Open brand-new document with incomplete `wrap(21).` -> parser recovery + live `.` completion!
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri_live, "languageId": "taut", "version": 1, "text": incomplete_src } }
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": uri_live }, "position": { "line": 21, "character": 13 } }
+        })));
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown" })));
+        input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "method": "exit" })));
+
+        let mut out = Vec::new();
+        let mut srv = LspServer::new();
+        assert!(srv.run_loop(&mut input.as_slice(), &mut out));
+        let msgs = read_all_messages(&out);
+
+        let h_chain = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap()["result"]["contents"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(
+            h_chain.contains("Boxed[Int]") && h_chain.contains("describe(self) Int"),
+            "expected chained hover `Boxed[Int].describe`, got: {}",
+            h_chain
+        );
+
+        let def_chain = msgs.iter().find(|m| m.get("id") == Some(&json!(3))).unwrap()["result"].clone();
+        assert_eq!(
+            def_chain["range"]["start"]["line"],
+            json!(15),
+            "expected chained definition at line 15 (`impl Boxed[Int]`), got: {:?}",
+            def_chain
+        );
+
+        let def_local = msgs.iter().find(|m| m.get("id") == Some(&json!(4))).unwrap()["result"].clone();
+        assert_eq!(
+            def_local["range"]["start"]["line"],
+            json!(21),
+            "expected local `val` definition at line 21, got: {:?}",
+            def_local
+        );
+
+        let refs = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        let ref_lines: Vec<u64> = refs
+            .iter()
+            .filter_map(|r| r["range"]["start"]["line"].as_u64())
+            .collect();
+        assert_eq!(
+            ref_lines,
+            vec![21, 22],
+            "scoped local references MUST isolate `first()`'s `val` from `second()`'s `val`, got: {:?}",
+            refs
+        );
+
+        let ren_edits = msgs.iter().find(|m| m.get("id") == Some(&json!(6))).unwrap()["result"]["changes"][uri]
+            .as_array()
+            .unwrap();
+        let ren_lines: Vec<u64> = ren_edits
+            .iter()
+            .filter_map(|e| e["range"]["start"]["line"].as_u64())
+            .collect();
+        assert_eq!(
+            ren_lines,
+            vec![21, 22],
+            "scoped local rename MUST only edit `first()`'s `val`, got: {:?}",
+            ren_edits
+        );
+
+        let live_comps = msgs.iter().find(|m| m.get("id") == Some(&json!(7))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            live_comps.iter().any(|c| c["label"] == json!("value")),
+            "expected recovered `wrap(21).` completion to include `value`, got: {:?}",
+            live_comps
+        );
+        assert!(
+            live_comps.iter().any(|c| {
+                c["label"] == json!("describe")
+                    && c["detail"].as_str().unwrap_or("").contains("Int")
+            }),
+            "expected recovered `wrap(21).` completion to include `Boxed[Int].describe`, got: {:?}",
+            live_comps
+        );
+    }
