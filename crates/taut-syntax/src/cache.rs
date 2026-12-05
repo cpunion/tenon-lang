@@ -31,10 +31,18 @@ use std::time::{Duration, SystemTime};
 
 /// Default total cache budget (1024 MiB = 1 GiB). Override via `TAUT_CACHE_MAX_MB`.
 pub const DEFAULT_CACHE_MAX_MB: u64 = 1024;
-/// Default number of recent versions kept per logical package/unit/function bucket.
-/// Keeping 2 versions keeps branch switches (`main` <-> feature branch) 100% warm while
-/// immediately reclaiming edit-by-edit churn. Override via `TAUT_CACHE_KEEP_VERSIONS`.
+/// Default number of recent versions kept per logical package/unit/function bucket once idle
+/// past `active_grace_age`. Keeping 2 versions keeps `main` <-> feature branch switches warm.
+/// Override via `TAUT_CACHE_KEEP_VERSIONS`.
 pub const DEFAULT_KEEP_VERSIONS_PER_BUCKET: usize = 2;
+/// Burst version cap per bucket for actively accessed versions within `active_grace_age` (24h).
+/// Allows 3–8 active repos/branches/versions to coexist with zero thrashing while still capping
+/// heavy same-day edit-by-edit churn. Override via `TAUT_CACHE_BURST_KEEP_VERSIONS`.
+pub const DEFAULT_BURST_KEEP_VERSIONS: usize = 8;
+/// Working-set grace window (24 hours): superseded versions accessed more recently than this are
+/// retained up to `burst_keep_versions` as long as total cache size stays under `max_bytes`.
+/// Override via `TAUT_CACHE_GRACE_HOURS`.
+pub const DEFAULT_ACTIVE_GRACE_HOURS: u64 = 24;
 /// Default max untouched age (30 days) for cold entries. Override via `TAUT_CACHE_MAX_AGE_DAYS`.
 pub const DEFAULT_CACHE_MAX_AGE_DAYS: u64 = 30;
 /// Default low-watermark percentage when trimming an over-budget cache (80%).
@@ -235,8 +243,15 @@ pub struct GcPolicy {
     pub max_bytes: u64,
     /// Target low-watermark percentage (`1..=100`) when trimming after exceeding `max_bytes`.
     pub low_watermark_pct: u64,
-    /// Max recent versions retained per logical `<bucket>__<hash>` group (`None` disables Tier 1).
+    /// Steady-state max versions retained per logical `<bucket>__<hash>` group once versions age
+    /// past `active_grace_age` (`None` disables Tier 1).
     pub keep_versions_per_bucket: Option<usize>,
+    /// Hard burst cap per bucket for versions accessed within `active_grace_age` (prevents
+    /// unbounded same-day edit churn while keeping 3–8 active repos/branches thrash-free).
+    pub burst_keep_versions: Option<usize>,
+    /// Working-set grace period protecting recently accessed multi-branch/multi-repo variants
+    /// from Tier-1 eviction when total cache size is still below `max_bytes`.
+    pub active_grace_age: Duration,
     /// Max untouched age before cold entries are expired (`None` disables Tier 2).
     pub max_age: Option<Duration>,
     /// Minimum age before orphan `*_tmp_*` / `*.tmp` / `*.ll` files are removed.
@@ -255,6 +270,15 @@ impl GcPolicy {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_KEEP_VERSIONS_PER_BUCKET)
             .max(1);
+        let burst_keep = std::env::var("TAUT_CACHE_BURST_KEEP_VERSIONS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_BURST_KEEP_VERSIONS)
+            .max(keep_versions);
+        let grace_hours = std::env::var("TAUT_CACHE_GRACE_HOURS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_ACTIVE_GRACE_HOURS);
         let max_age_days = std::env::var("TAUT_CACHE_MAX_AGE_DAYS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -263,6 +287,8 @@ impl GcPolicy {
             max_bytes: max_mb.saturating_mul(1024 * 1024),
             low_watermark_pct: DEFAULT_LOW_WATERMARK_PCT,
             keep_versions_per_bucket: Some(keep_versions),
+            burst_keep_versions: Some(burst_keep),
+            active_grace_age: Duration::from_secs(grace_hours.saturating_mul(3600)),
             max_age: if max_age_days == 0 {
                 None
             } else {
@@ -278,6 +304,8 @@ impl GcPolicy {
             max_bytes,
             low_watermark_pct: 100,
             keep_versions_per_bucket,
+            burst_keep_versions: keep_versions_per_bucket,
+            active_grace_age: Duration::ZERO,
             max_age: None,
             orphan_tmp_min_age: Duration::ZERO,
         }
@@ -474,16 +502,27 @@ pub fn prune_cache_tree(root: &Path, policy: &GcPolicy) -> Result<GcStats, Strin
 
     let mut survivors: Vec<VersionGroup> = Vec::new();
 
-    // Phase 1: Per-bucket version cap (keep newest K versions per package/unit/fn bucket).
+    // Phase 1: Per-bucket version cap with working-set grace window & burst ceiling.
+    //   - Always keeps newest `keep_k` versions (steady state).
+    //   - Within `active_grace_age` (default 24h), retains up to `burst_k` (default 8) recently
+    //     accessed variants so 3–8 active repos/branches never thrash while total size is under budget.
+    //   - Evicts anything beyond `burst_k` immediately (bounds same-day edit churn) and evicts
+    //     `rank >= keep_k` once idle past `active_grace_age`.
     for (_bk, mut versions) in bucket_map {
         versions.sort_by(|a, b| b.latest_mtime.cmp(&a.latest_mtime));
         for (rank, mut grp) in versions.into_iter().enumerate() {
             if let Some(keep_k) = policy.keep_versions_per_bucket {
                 if rank >= keep_k {
-                    let before = stats.removed_files;
-                    remove_group(&grp, &mut stats);
-                    stats.superseded_removed += stats.removed_files - before;
-                    continue;
+                    let burst_k = policy.burst_keep_versions.unwrap_or(keep_k).max(keep_k);
+                    let age = now.duration_since(grp.latest_mtime).unwrap_or(Duration::ZERO);
+                    let outside_grace =
+                        policy.active_grace_age.is_zero() || age >= policy.active_grace_age;
+                    if rank >= burst_k || outside_grace {
+                        let before = stats.removed_files;
+                        remove_group(&grp, &mut stats);
+                        stats.superseded_removed += stats.removed_files - before;
+                        continue;
+                    }
                 }
             }
             grp.bucket_rank = rank;
@@ -517,13 +556,23 @@ pub fn prune_cache_tree(root: &Path, policy: &GcPolicy) -> Result<GcStats, Strin
             let pct = policy.low_watermark_pct.clamp(1, 100);
             policy.max_bytes.saturating_mul(pct) / 100
         };
-        // Evict secondary versions (`bucket_rank >= 1`) across all buckets FIRST,
-        // preserving every package's primary active version (`bucket_rank == 0`) as long as possible!
+        // Strictly ordered 3-tier global budget eviction:
+        //   tier 0: grace-retained superseded versions (`rank >= keep_k`)
+        //   tier 1: secondary backup versions (`1 <= rank < keep_k`)
+        //   tier 2: primary active versions (`rank == 0`), oldest-accessed first!
+        let keep_k_for_tier = policy.keep_versions_per_bucket.unwrap_or(usize::MAX);
         survivors.sort_by(|a, b| {
-            let a_is_primary = a.bucket_rank == 0;
-            let b_is_primary = b.bucket_rank == 0;
-            a_is_primary
-                .cmp(&b_is_primary)
+            let tier = |g: &VersionGroup| -> u8 {
+                if g.bucket_rank == 0 {
+                    2
+                } else if g.bucket_rank < keep_k_for_tier {
+                    1
+                } else {
+                    0
+                }
+            };
+            tier(a)
+                .cmp(&tier(b))
                 .then_with(|| a.latest_mtime.cmp(&b.latest_mtime))
         });
         let mut kept = Vec::with_capacity(survivors.len());
@@ -776,6 +825,8 @@ mod tests {
             max_bytes: 1024 * 1024,
             low_watermark_pct: 80,
             keep_versions_per_bucket: Some(2),
+            burst_keep_versions: Some(2),
+            active_grace_age: Duration::ZERO,
             max_age: Some(Duration::from_secs(30 * 86_400)),
             orphan_tmp_min_age: Duration::ZERO,
         };
@@ -876,6 +927,79 @@ mod tests {
         let g2 = try_acquire_gc_lock(&tmp, Duration::from_secs(600));
         assert!(g2.is_some(), "stale lock should be reclaimed");
         drop(g2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn active_grace_window_prevents_multi_branch_thrashing_while_burst_cap_bounds_churn() {
+        let tmp = std::env::temp_dir().join(format!(
+            "taut_cache_grace_burst_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let build_dir = tmp.join("build");
+
+        // 1. 4 active branch/version builds all accessed within the last hour (under budget,
+        //    keep=2, burst=6, grace=24h) -> ALL 4 must survive (zero same-day thrashing)!
+        let mut active_4 = Vec::new();
+        for i in 0..4u64 {
+            let p = build_dir.join(format!("unit_branch_12345678_o3__{:024x}.o", i + 1));
+            write_with_age(&p, 2048, (4 - i) * 60);
+            active_4.push(p);
+        }
+        // Plus 1 stale superseded version from 3 days ago (> 24h grace) in the same bucket -> evicted!
+        let stale_old = build_dir.join(format!("unit_branch_12345678_o3__{:024x}.o", 99));
+        write_with_age(&stale_old, 2048, 3 * 86_400);
+
+        // 2. Heavy same-day edit churn bucket with 9 versions -> burst cap (6) bounds it to newest 6!
+        let mut churn_9 = Vec::new();
+        for i in 0..9u64 {
+            let p = build_dir.join(format!("unit_churn_87654321_o3__{:024x}.o", i + 1));
+            write_with_age(&p, 1024, (9 - i) * 30);
+            churn_9.push(p);
+        }
+
+        let policy = GcPolicy {
+            max_bytes: 10 * 1024 * 1024,
+            low_watermark_pct: 80,
+            keep_versions_per_bucket: Some(2),
+            burst_keep_versions: Some(6),
+            active_grace_age: Duration::from_secs(24 * 3600),
+            max_age: Some(Duration::from_secs(30 * 86_400)),
+            orphan_tmp_min_age: Duration::ZERO,
+        };
+        let st = prune_cache_tree(&tmp, &policy).unwrap();
+        assert_eq!(st.superseded_removed, 4); // 1 stale_old + 3 excess churn versions
+        assert!(!stale_old.exists(), "stale >24h superseded version should be evicted");
+        for p in &active_4 {
+            assert!(p.exists(), "active <24h variant `{}` must survive under budget", p.display());
+        }
+        for p in &churn_9[..3] {
+            assert!(!p.exists(), "excess burst edit `{}` must be evicted", p.display());
+        }
+        for p in &churn_9[3..] {
+            assert!(p.exists(), "newest 6 burst edits `{}` must be kept", p.display());
+        }
+
+        // 3. Under tight byte budget, Tier 3 must evict grace-retained `rank >= keep_k` BEFORE
+        //    secondary `rank == 1` BEFORE primary `rank == 0`!
+        let tight = GcPolicy {
+            max_bytes: 6 * 1024, // force eviction across the two buckets
+            low_watermark_pct: 100,
+            keep_versions_per_bucket: Some(2),
+            burst_keep_versions: Some(6),
+            active_grace_age: Duration::from_secs(24 * 3600),
+            max_age: None,
+            orphan_tmp_min_age: Duration::ZERO,
+        };
+        let _ = prune_cache_tree(&tmp, &tight).unwrap();
+        // Both buckets' primary active versions (`active_4[3]` and `churn_9[8]`) MUST survive!
+        assert!(active_4[3].exists(), "primary version of bucket 1 must survive tight budget");
+        assert!(churn_9[8].exists(), "primary version of bucket 2 must survive tight budget");
+        // Grace-retained rank >= 2 versions must be evicted first!
+        assert!(!active_4[0].exists(), "rank 3 grace version must be evicted first");
+        assert!(!active_4[1].exists(), "rank 2 grace version must be evicted first");
 
         let _ = fs::remove_dir_all(&tmp);
     }

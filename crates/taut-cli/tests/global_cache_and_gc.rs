@@ -268,6 +268,7 @@ fn taut_async_background_gc_evicts_superseded_versions_while_preserving_unchange
         .current_dir(&proj)
         .env("TAUT_CACHE_GC_INTERVAL_SECS", "0")
         .env("TAUT_CACHE_KEEP_VERSIONS", "2")
+        .env("TAUT_CACHE_GRACE_HOURS", "0")
         .output()
         .expect("build v5 with async GC");
     assert!(res5.status.success());
@@ -298,6 +299,172 @@ fn taut_async_background_gc_evicts_superseded_versions_while_preserving_unchange
         shared_cache.join(".gc_stamp").exists(),
         ".gc_stamp cooldown marker should exist after GC"
     );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn taut_multi_repo_different_generics_and_runtime_features_never_thrash() {
+    let ws = std::env::temp_dir().join(format!("taut_multi_repo_antithrash_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&ws);
+    let shared_cache = ws.join("shared_cache");
+
+    // 3 separate repos sharing the SAME global cache, with distinct generic instantiations
+    // of `std.collections.map` AND distinct runtime feature mixes (pure vs `std.os.io`)!
+    let repo_a = ws.join("repo_a");
+    let repo_b = ws.join("repo_b");
+    let repo_c = ws.join("repo_c");
+    for d in [&repo_a, &repo_b, &repo_c] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let src_a = repo_a.join("main.taut");
+    fs::write(
+        &src_a,
+        r#"import std.collections.map
+pub fn main() Int {
+    var m = map.Map[Int, Int].new()
+    m.set(1, 41)
+    match m.get(1) {
+        Some(v) => v
+        None => 0
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let src_b = repo_b.join("main.taut");
+    fs::write(
+        &src_b,
+        r#"import std.collections.map
+import std.os.io
+pub fn main() Int {
+    var m = map.Map[Text, Int].new()
+    m.set("k", 7)
+    let v = match m.get("k") {
+        Some(x) => x
+        None => 0
+    }
+    if v < 0 { io.println("neg") }
+    v
+}
+"#,
+    )
+    .unwrap();
+
+    let src_c = repo_c.join("main.taut");
+    fs::write(
+        &src_c,
+        r#"import std.collections.map
+pub fn main() Int {
+    var m = map.Map[Text, Text].new()
+    m.set("a", "ok")
+    match m.get("a") {
+        Some(s) => if s == "ok" { 1 } else { 0 }
+        None => 0
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let bin_a = repo_a.join("bin_a");
+    let bin_b = repo_b.join("bin_b");
+    let bin_c = repo_c.join("bin_c");
+
+    // 1. Cold build all 3 repos into the same shared global cache
+    for (repo, src, bin) in [
+        (&repo_a, &src_a, &bin_a),
+        (&repo_b, &src_b, &bin_b),
+        (&repo_c, &src_c, &bin_c),
+    ] {
+        let out = taut_cmd(&shared_cache)
+            .args(["build", src.to_str().unwrap(), "--opt", "O0", "-o", bin.to_str().unwrap()])
+            .current_dir(repo)
+            .env("TAUT_CACHE_NO_AUTO_GC", "1")
+            .output()
+            .expect("cold build repo");
+        assert!(
+            out.status.success(),
+            "build failed for {}:\n{}",
+            src.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let count_matching = |prefix: &str, suffix: &str| -> usize {
+        list_files_recursive(&shared_cache.join("build"))
+            .into_iter()
+            .filter(|p| {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                n.starts_with(prefix) && n.ends_with(suffix)
+            })
+            .count()
+    };
+    let rt_before = count_matching("rt_f", ".o");
+    let units_before = count_matching("unit_", ".o");
+    assert!(
+        rt_before >= 2,
+        "expected >= 2 distinct runtime feature buckets (pure vs os.io), got {}",
+        rt_before
+    );
+    assert!(
+        units_before >= 3,
+        "expected >= 3 distinct monomorphized unit buckets across 3 repos, got {}",
+        units_before
+    );
+
+    // 2. Run AGGRESSIVE GC (`--keep-versions 1 --burst-keep 1 --grace-hours 0`)!
+    //    Because each repo has distinct `rt_f<mask>` + distinct monomorphized `unit_<pkg>_<sym_tag>`
+    //    buckets, ZERO of the 3 repos' active objects should be evicted!
+    let gc = taut_cmd(&shared_cache)
+        .args(["cache", "gc", "--keep-versions", "1", "--burst-keep", "1", "--grace-hours", "0"])
+        .output()
+        .expect("run aggressive gc");
+    assert!(gc.status.success(), "gc stderr: {}", String::from_utf8_lossy(&gc.stderr));
+
+    assert_eq!(
+        count_matching("rt_f", ".o"),
+        rt_before,
+        "distinct runtime feature buckets must NOT evict each other"
+    );
+    assert_eq!(
+        count_matching("unit_", ".o"),
+        units_before,
+        "distinct monomorphized generic unit buckets across repos must NOT evict each other"
+    );
+
+    // 3. Rebuilding ALL 3 repos must STILL hit 100% cache (0 recompiled objects)!
+    for (repo, src, bin) in [
+        (&repo_a, &src_a, &bin_a),
+        (&repo_b, &src_b, &bin_b),
+        (&repo_c, &src_c, &bin_c),
+    ] {
+        let out = taut_cmd(&shared_cache)
+            .args(["build", src.to_str().unwrap(), "--opt", "O0", "-o", bin.to_str().unwrap()])
+            .current_dir(repo)
+            .env("TAUT_CACHE_NO_AUTO_GC", "1")
+            .output()
+            .expect("warm rebuild repo");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // `cache=N/N obj` means 0 objects recompiled!
+        let cache_part = stdout
+            .split("cache=")
+            .nth(1)
+            .and_then(|s| s.split(" obj").next())
+            .unwrap_or("");
+        let mut nums = cache_part.split('/');
+        let hit: usize = nums.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let tot: usize = nums.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        assert!(
+            hit > 0 && hit == tot,
+            "expected 100% cache hit after aggressive GC for {}, got: {}",
+            src.display(),
+            stdout
+        );
+    }
 
     let _ = fs::remove_dir_all(&ws);
 }
