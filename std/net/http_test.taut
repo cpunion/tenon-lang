@@ -175,9 +175,9 @@ fn http_multiplexed_hardened_resists_slowloris_and_header_flood_without_blocking
     }
 
     let srv = sync.thread_start(|| {
-        http_serve_multiplexed_hardened("127.0.0.1:0", limits, port_box, stop_flag, evicted, |req| {
-            http_ok("ok:" ++ req.path)
-        })
+            http_serve_multiplexed_hardened("127.0.0.1:0", limits, port_box, stop_flag, evicted, |req| {
+                    http_ok("ok:" ++ req.path)
+            })
     })
 
     var port = 0
