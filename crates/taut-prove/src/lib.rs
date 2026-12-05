@@ -16,7 +16,7 @@ pub mod sync_solver;
 pub use diag::{CastVerdict, Diagnostic, ProofRecord, ProofTier};
 pub use mir_verify::{
     HybridVerifySummary, MirFnVerifyResult, MirVerifyOutcome, MirVerifyReport,
-    run_mir_hybrid_pass, verify_program_via_mir,
+    run_mir_hybrid_pass, verify_program_via_mir, verify_program_via_mir_m5,
 };
 pub use modelcheck::{
     FairnessConstraint, FairnessKind, LabeledEdge, LassoCounterexample, LivenessCheckResult,
