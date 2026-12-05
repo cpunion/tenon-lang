@@ -209,13 +209,23 @@ static inline int64_t taut_flat_simd_pad_words(int64_t tag) {
 }
 
 static inline void* taut_alloc_bytes_aligned64(size_t n) {
-#if !defined(_WIN32)
+    if (n == 0) n = 64;
+#if defined(_WIN32)
+    void* p = malloc(n);
+    if (!p) abort();
+    return p;
+#elif defined(__APPLE__) || defined(__ANDROID__)
     void* p = NULL;
     if (posix_memalign(&p, 64, n) != 0 || !p) abort();
     return p;
-#else
-    void* p = malloc(n);
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    size_t sz = (n + 63u) & ~(size_t)63u;
+    void* p = aligned_alloc(64u, sz);
     if (!p) abort();
+    return p;
+#else
+    void* p = NULL;
+    if (posix_memalign(&p, 64, n) != 0 || !p) abort();
     return p;
 #endif
 }
@@ -250,13 +260,23 @@ static inline int64_t taut_flat_simd_pad_words(int64_t tag) {
 }
 
 static inline void* taut_alloc_bytes_aligned64(size_t n) {
-#if !defined(_WIN32)
+    if (n == 0) n = 64;
+#if defined(_WIN32)
+    void* p = malloc(n);
+    if (!p) abort();
+    return p;
+#elif defined(__APPLE__) || defined(__ANDROID__)
     void* p = NULL;
     if (posix_memalign(&p, 64, n) != 0 || !p) abort();
     return p;
-#else
-    void* p = malloc(n);
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    size_t sz = (n + 63u) & ~(size_t)63u;
+    void* p = aligned_alloc(64u, sz);
     if (!p) abort();
+    return p;
+#else
+    void* p = NULL;
+    if (posix_memalign(&p, 64, n) != 0 || !p) abort();
     return p;
 #endif
 }
