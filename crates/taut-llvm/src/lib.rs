@@ -7,6 +7,7 @@ pub mod targets;
 pub mod wasm_general;
 pub mod wasm_llvm;
 
+pub use llvm_aot::{compile_and_run_lowered_aot, emit_llvm_ir_from_lowered};
 pub use taut_gpu::gpu_shader;
 pub use taut_lower::{async_cfg, common, linear_graph, lower_interfaces};
 pub use taut_lower::common::*;

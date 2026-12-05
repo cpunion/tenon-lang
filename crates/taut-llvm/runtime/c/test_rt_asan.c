@@ -157,7 +157,28 @@ static void test_mt_overflow_rc(void) {
 }
 #endif
 
+static void test_drop_reuse(void) {
+    int64_t child1 = taut_text_new((int64_t)(uintptr_t)"alpha", 5);
+    int64_t a = taut_rc_alloc(10001, 2);
+    taut_rc_set_rc_mask(a, 1);
+    taut_rc_set_field_raw(a, 0, child1);
+    taut_rc_set_field_raw(a, 1, 42);
+    // Unique object: MUST reuse the exact same allocation address with 0 fresh mallocs!
+    int64_t reused = taut_rc_drop_reuse(a, 10002, 2, 0);
+    assert(reused == a);
+    assert(taut_rc_get_tag(reused) == 10002);
+    taut_rc_set_field_raw(reused, 0, 7);
+    taut_rc_set_field_raw(reused, 1, 9);
+    // Shared object: MUST decrement shared handle and allocate fresh!
+    taut_rc_inc(reused);
+    int64_t fresh = taut_rc_drop_reuse(reused, 10003, 2, 0);
+    assert(fresh != reused);
+    taut_rc_dec(reused);
+    taut_rc_dec(fresh);
+}
+
 int main(void) {
+    test_drop_reuse();
     int64_t base_live = taut_rt_live_objects();
     assert(base_live == 0);
 
