@@ -557,17 +557,35 @@ int64_t taut_reactor_add(int64_t rfd, int64_t fd, int64_t mask, int64_t token) {
     if (rfd < 0 || fd < 0) return 0;
 #ifdef __APPLE__
     struct kevent ch[2];
+    struct kevent out_ev[2];
     int n = 0;
     if (mask & 1) {
-        EV_SET(&ch[n], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, (void*)(uintptr_t)token);
+        EV_SET(&ch[n], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_RECEIPT, 0, 0, (void*)(uintptr_t)token);
+        n++;
+    } else {
+        EV_SET(&ch[n], (uintptr_t)fd, EVFILT_READ, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
         n++;
     }
     if (mask & 2) {
-        EV_SET(&ch[n], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, (void*)(uintptr_t)token);
+        EV_SET(&ch[n], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_RECEIPT, 0, 0, (void*)(uintptr_t)token);
+        n++;
+    } else {
+        EV_SET(&ch[n], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
         n++;
     }
-    if (n == 0) return 1;
-    return kevent((int)rfd, ch, n, NULL, 0, NULL) >= 0 ? 1 : 0;
+    int r = kevent((int)rfd, ch, n, out_ev, n, NULL);
+    if (r < 0) return 0;
+    for (int i = 0; i < r; i++) {
+        if ((out_ev[i].flags & EV_ERROR) && out_ev[i].data != 0) {
+            /* Deleting an unregistered filter returns ENOENT, which is expected when modifying mask. */
+            if (!(out_ev[i].data == ENOENT &&
+                  ((out_ev[i].filter == EVFILT_READ && !(mask & 1)) ||
+                   (out_ev[i].filter == EVFILT_WRITE && !(mask & 2))))) {
+                return 0;
+            }
+        }
+    }
+    return 1;
 #elif defined(__linux__)
     struct epoll_event ev;
     ev.events = ((mask & 1) ? (EPOLLIN | EPOLLRDHUP) : 0) | ((mask & 2) ? EPOLLOUT : 0);
@@ -624,18 +642,31 @@ int64_t taut_reactor_del(int64_t rfd, int64_t fd) {
 }
 
 int64_t taut_reactor_wait(int64_t rfd, int64_t timeout_ms, int64_t max_events) {
+    if (rfd < 0) return (int64_t)(uintptr_t)taut_rc_alloc_raw(5, 0, 1);
     int cap = (int)(max_events < 1 ? 1 : (max_events > 1024 ? 1024 : max_events));
 #ifdef __APPLE__
     struct kevent evs[1024];
-    struct timespec ts;
-    struct timespec* tsp = NULL;
-    if (timeout_ms >= 0) {
-        ts.tv_sec = (time_t)(timeout_ms / 1000);
-        ts.tv_nsec = (long)((timeout_ms % 1000) * 1000000L);
-        tsp = &ts;
+    int64_t deadline_ns = timeout_ms > 0 ? (taut_time_now_ns() + timeout_ms * 1000000LL) : 0;
+    int n = 0;
+    for (;;) {
+        struct timespec ts;
+        struct timespec* tsp = NULL;
+        if (timeout_ms == 0) {
+            ts.tv_sec = 0;
+            ts.tv_nsec = 0;
+            tsp = &ts;
+        } else if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - taut_time_now_ns();
+            if (rem_ns <= 0) { n = 0; break; }
+            ts.tv_sec = (time_t)(rem_ns / 1000000000LL);
+            ts.tv_nsec = (long)(rem_ns % 1000000000LL);
+            tsp = &ts;
+        }
+        n = kevent((int)rfd, NULL, 0, evs, cap, tsp);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) n = 0;
+        break;
     }
-    int n = kevent((int)rfd, NULL, 0, evs, cap, tsp);
-    if (n < 0) n = 0;
     TautObj* list = taut_rc_alloc_raw(5, (int64_t)n, (int64_t)(n > 0 ? n : 1));
     for (int i = 0; i < n; i++) {
         int64_t rev = 0;
@@ -648,8 +679,20 @@ int64_t taut_reactor_wait(int64_t rfd, int64_t timeout_ms, int64_t max_events) {
     return (int64_t)(uintptr_t)list;
 #elif defined(__linux__)
     struct epoll_event evs[1024];
-    int n = epoll_wait((int)rfd, evs, cap, (int)timeout_ms);
-    if (n < 0) n = 0;
+    int64_t deadline_ns = timeout_ms > 0 ? (taut_time_now_ns() + timeout_ms * 1000000LL) : 0;
+    int n = 0;
+    for (;;) {
+        int wait_ms = (int)timeout_ms;
+        if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - taut_time_now_ns();
+            if (rem_ns <= 0) { n = 0; break; }
+            wait_ms = (int)((rem_ns + 999999LL) / 1000000LL);
+        }
+        n = epoll_wait((int)rfd, evs, cap, wait_ms);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) n = 0;
+        break;
+    }
     TautObj* list = taut_rc_alloc_raw(5, (int64_t)n, (int64_t)(n > 0 ? n : 1));
     for (int i = 0; i < n; i++) {
         int64_t rev = 0;

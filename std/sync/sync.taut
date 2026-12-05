@@ -94,6 +94,62 @@ impl[T] Channel[T] {
     }
 }
 
+/// Fairly multiplexes two typed channels with bounded timeout (`timeout_ms < 0` waits indefinitely).
+/// Returns `Some(Ok(a))` when `ch_a` delivers, `Some(Err(b))` when `ch_b` delivers,
+/// or `None` on timeout. Alternates probe order so neither channel starves under load.
+pub fn select2_recv_timeout[A, B](ch_a Channel[A], ch_b Channel[B], timeout_ms Int) Option[Result[A, B]] {
+    let deadline = if timeout_ms >= 0 { time_now_ms() + timeout_ms } else { 0 }
+    var turn = 0
+    var backoff_ms = 0
+    while true {
+        if (turn & 1) == 0 {
+            match ch_a.try_recv() {
+                Some(v) => { return Some(Ok(v)) }
+                None => {}
+            }
+            match ch_b.try_recv() {
+                Some(v) => { return Some(Err(v)) }
+                None => {}
+            }
+        } else {
+            match ch_b.try_recv() {
+                Some(v) => { return Some(Err(v)) }
+                None => {}
+            }
+            match ch_a.try_recv() {
+                Some(v) => { return Some(Ok(v)) }
+                None => {}
+            }
+        }
+        if timeout_ms == 0 {
+            return None
+        }
+        if timeout_ms > 0 && time_now_ms() >= deadline {
+            return None
+        }
+        turn += 1
+        if backoff_ms == 0 {
+            backoff_ms = 1
+            thread_sleep_ms(1)
+        } else {
+            let rem = if timeout_ms > 0 { deadline - time_now_ms() } else { backoff_ms }
+            let sleep_t = if rem < backoff_ms { rem } else { backoff_ms }
+            if sleep_t > 0 {
+                thread_sleep_ms(sleep_t)
+            }
+            if backoff_ms < 4 {
+                backoff_ms = backoff_ms * 2
+            }
+        }
+    }
+    None
+}
+
+/// Blocks until either `ch_a` or `ch_b` delivers an item (`Ok(a)` or `Err(b)`).
+pub fn select2_recv[A, B](ch_a Channel[A], ch_b Channel[B]) Option[Result[A, B]] {
+    select2_recv_timeout(ch_a, ch_b, -1)
+}
+
 // Structured Concurrency: TaskScope guarantees every spawned worker thread is joined
 // deterministically before scope exit, with lock-free cooperative cancellation.
 pub record TaskScope {

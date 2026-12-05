@@ -2243,8 +2243,10 @@ mod os_reactor {
     const EV_ADD: u16 = 0x0001;
     const EV_DELETE: u16 = 0x0002;
     const EV_ENABLE: u16 = 0x0004;
+    const EV_RECEIPT: u16 = 0x0040;
     const EV_EOF: u16 = 0x8000;
     const EV_ERROR: u16 = 0x4000;
+    const ENOENT_ERR: isize = 2;
 
     unsafe extern "C" {
         fn kqueue() -> i32;
@@ -2267,44 +2269,67 @@ mod os_reactor {
         let Some(fd) = handle_to_raw_fd(handle) else {
             return 0;
         };
-        let mut changes = [KEvent::default(); 2];
-        let mut n = 0usize;
-        if (mask & 1) != 0 {
-            changes[n] = KEvent {
-                ident: fd as usize,
-                filter: EVFILT_READ,
-                flags: EV_ADD | EV_ENABLE,
-                fflags: 0,
-                data: 0,
-                udata: token as usize as *mut c_void,
-            };
-            n += 1;
-        }
-        if (mask & 2) != 0 {
-            changes[n] = KEvent {
-                ident: fd as usize,
-                filter: EVFILT_WRITE,
-                flags: EV_ADD | EV_ENABLE,
-                fflags: 0,
-                data: 0,
-                udata: token as usize as *mut c_void,
-            };
-            n += 1;
-        }
-        if n == 0 {
-            return 1;
-        }
+        let changes = [
+            if (mask & 1) != 0 {
+                KEvent {
+                    ident: fd as usize,
+                    filter: EVFILT_READ,
+                    flags: EV_ADD | EV_ENABLE | EV_RECEIPT,
+                    fflags: 0,
+                    data: 0,
+                    udata: token as usize as *mut c_void,
+                }
+            } else {
+                KEvent {
+                    ident: fd as usize,
+                    filter: EVFILT_READ,
+                    flags: EV_DELETE | EV_RECEIPT,
+                    ..Default::default()
+                }
+            },
+            if (mask & 2) != 0 {
+                KEvent {
+                    ident: fd as usize,
+                    filter: EVFILT_WRITE,
+                    flags: EV_ADD | EV_ENABLE | EV_RECEIPT,
+                    fflags: 0,
+                    data: 0,
+                    udata: token as usize as *mut c_void,
+                }
+            } else {
+                KEvent {
+                    ident: fd as usize,
+                    filter: EVFILT_WRITE,
+                    flags: EV_DELETE | EV_RECEIPT,
+                    ..Default::default()
+                }
+            },
+        ];
+        let mut out = [KEvent::default(); 2];
         let rc = unsafe {
             kevent(
                 rfd as i32,
                 changes.as_ptr(),
-                n as i32,
-                std::ptr::null_mut(),
-                0,
+                2,
+                out.as_mut_ptr(),
+                2,
                 std::ptr::null(),
             )
         };
-        if rc >= 0 { 1 } else { 0 }
+        if rc < 0 {
+            return 0;
+        }
+        for ev in &out[..(rc as usize).min(2)] {
+            if (ev.flags & EV_ERROR) != 0 && ev.data != 0 {
+                let expected_enoent = ev.data == ENOENT_ERR
+                    && ((ev.filter == EVFILT_READ && (mask & 1) == 0)
+                        || (ev.filter == EVFILT_WRITE && (mask & 2) == 0));
+                if !expected_enoent {
+                    return 0;
+                }
+            }
+        }
+        1
     }
 
     pub fn remove(rfd: i64, handle: i64) -> i64 {
@@ -2339,25 +2364,45 @@ mod os_reactor {
     }
 
     pub fn wait(rfd: i64, timeout_ms: i64, max_events: i64) -> i64 {
+        if rfd < 0 {
+            return taut_rc_alloc(TAG_LIST, 0);
+        }
         let cap = max_events.clamp(1, 1024) as usize;
         let mut evs = vec![KEvent::default(); cap];
-        let ts = if timeout_ms >= 0 {
-            Some(Timespec {
-                tv_sec: (timeout_ms / 1000) as isize,
-                tv_nsec: ((timeout_ms % 1000) * 1_000_000) as isize,
-            })
+        let deadline = if timeout_ms > 0 {
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64))
         } else {
             None
         };
-        let n = unsafe {
-            kevent(
-                rfd as i32,
-                std::ptr::null(),
-                0,
-                evs.as_mut_ptr(),
-                cap as i32,
-                ts.as_ref().map(|t| t as *const Timespec).unwrap_or(std::ptr::null()),
-            )
+        let n = loop {
+            let ts = if timeout_ms == 0 {
+                Some(Timespec { tv_sec: 0, tv_nsec: 0 })
+            } else if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break 0;
+                }
+                Some(Timespec {
+                    tv_sec: rem.as_secs() as isize,
+                    tv_nsec: rem.subsec_nanos() as isize,
+                })
+            } else {
+                None
+            };
+            let rc = unsafe {
+                kevent(
+                    rfd as i32,
+                    std::ptr::null(),
+                    0,
+                    evs.as_mut_ptr(),
+                    cap as i32,
+                    ts.as_ref().map(|t| t as *const Timespec).unwrap_or(std::ptr::null()),
+                )
+            };
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break rc;
         };
         let count = n.max(0) as usize;
         let list = taut_rc_alloc(TAG_LIST, count as i64) as *mut ObjHeader;
@@ -2488,12 +2533,31 @@ mod os_reactor {
         }
         let cap = max_events.clamp(1, 1024) as usize;
         let mut evs = vec![EpollEvent::default(); cap];
-        let timeout = if timeout_ms < 0 {
-            -1
+        let deadline = if timeout_ms > 0 {
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64))
         } else {
-            timeout_ms.min(i32::MAX as i64) as i32
+            None
         };
-        let n = unsafe { epoll_wait(rfd as i32, evs.as_mut_ptr(), cap as i32, timeout) };
+        let n = loop {
+            let timeout = if timeout_ms < 0 {
+                -1
+            } else if timeout_ms == 0 {
+                0
+            } else if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break 0;
+                }
+                rem.as_millis().clamp(1, i32::MAX as u128) as i32
+            } else {
+                0
+            };
+            let rc = unsafe { epoll_wait(rfd as i32, evs.as_mut_ptr(), cap as i32, timeout) };
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break rc;
+        };
         let count = n.max(0) as usize;
         let list = taut_rc_alloc(TAG_LIST, count as i64) as *mut ObjHeader;
         unsafe {
