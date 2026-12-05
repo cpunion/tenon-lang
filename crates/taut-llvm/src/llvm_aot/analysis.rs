@@ -84,7 +84,7 @@ pub(super) fn stmt_keeps_unique(stmt: &Stmt, name: &str) -> bool {
             }
             _ => expr_keeps_unique(target, name) && expr_keeps_unique(value, name),
         },
-        Stmt::Mutate { body, .. } => block_keeps_unique(body, name),
+        Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => block_keeps_unique(body, name),
         Stmt::Return { value, .. } => value.as_ref().is_none_or(|e| expr_keeps_unique(e, name)),
         Stmt::Assert { cond, .. } => expr_keeps_unique(cond, name),
         Stmt::While { cond, body, .. } => {
@@ -231,7 +231,10 @@ pub(super) fn collect_loop_index_mutated_targets(
                     }
                 }
             }
-            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Mutate { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. } => {
                 collect_loop_index_mutated_targets(body, vars, fields);
             }
             Stmt::Expr { expr, .. } => visit_expr(expr, vars, fields),
@@ -272,7 +275,10 @@ pub(super) fn field_keeps_unique_in_stmt(stmt: &Stmt, owner: &str, field: &str) 
             };
             target_ok && field_keeps_unique_in_expr(value, owner, field)
         }
-        Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+        Stmt::Mutate { body, .. }
+        | Stmt::Phase { body, .. }
+        | Stmt::Defer { body, .. }
+        | Stmt::Ghost { body, .. } => {
             field_keeps_unique_in_block(body, owner, field)
         }
         Stmt::While { cond, body, .. } => {
@@ -626,7 +632,7 @@ pub(super) fn local_pod_is_stack_safe(
                     return false;
                 }
             }
-            Stmt::Mutate { target, body, .. } => {
+            Stmt::Mutate { target, body, .. } | Stmt::Phase { target, body, .. } => {
                 if target == var
                     || !local_pod_is_stack_safe(
                         var,
@@ -834,7 +840,9 @@ pub(super) fn block_mentions_ident(name: &str, blk: &Block) -> bool {
         Stmt::For { iter, body, .. } => {
             expr_mentions_ident(name, iter) || block_mentions_ident(name, body)
         }
-        Stmt::Mutate { target, body, .. } => target == name || block_mentions_ident(name, body),
+        Stmt::Mutate { target, body, .. } | Stmt::Phase { target, body, .. } => {
+            target == name || block_mentions_ident(name, body)
+        }
         Stmt::Defer { body, .. } => block_mentions_ident(name, body),
         _ => false,
     }) || blk.tail.as_deref().is_some_and(|t| expr_mentions_ident(name, t))
@@ -905,7 +913,7 @@ pub(super) fn fn_is_small_non_recursive_leaf(f: &FnDecl) -> bool {
                         return false;
                     }
                 }
-                Stmt::Mutate { body, .. } => {
+                Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
                     if !count_block(body, fname, count) {
                         return false;
                     }

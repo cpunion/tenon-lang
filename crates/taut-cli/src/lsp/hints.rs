@@ -715,7 +715,10 @@ fn collect_inferred_let_hints(
                     }
                 }
             }
-            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Mutate { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. } => {
                 collect_inferred_let_hints(
                     body,
                     prog,
@@ -871,7 +874,10 @@ pub(super) fn collect_call_sites_block(blk: &Block, out: &mut Vec<(String, Span)
                 collect_call_sites_expr(iter, out);
                 collect_call_sites_block(body, out);
             }
-            Stmt::Defer { body, .. } | Stmt::Mutate { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Defer { body, .. }
+            | Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 collect_call_sites_block(body, out);
             }
             _ => {}

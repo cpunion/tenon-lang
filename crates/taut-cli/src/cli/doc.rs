@@ -164,7 +164,23 @@ fn format_fn_signature(src: &str, f: &FnDecl) -> String {
     let eff_str = if effs.is_empty() {
         String::new()
     } else {
-        format!(" / {}", effs.join(", "))
+        let mut plain: Vec<String> = Vec::new();
+        let mut io_caps: Vec<String> = Vec::new();
+        let mut has_io_caps = false;
+        for e in effs {
+            if e == "io[]" {
+                has_io_caps = true;
+            } else if let Some(inner) = e.strip_prefix("io[").and_then(|s| s.strip_suffix(']')) {
+                has_io_caps = true;
+                io_caps.push(inner.to_string());
+            } else {
+                plain.push(e);
+            }
+        }
+        if has_io_caps {
+            plain.push(format!("io[{}]", io_caps.join(", ")));
+        }
+        format!(" / {}", plain.join(", "))
     };
     let prefix = if f.is_pure {
         "pub pure fn"

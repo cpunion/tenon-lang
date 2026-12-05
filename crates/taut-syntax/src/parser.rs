@@ -1465,13 +1465,40 @@ impl Parser {
             let mut eff_args = Vec::new();
             loop {
                 let (ename, espan) = self.expect_ident()?;
-                eff_args.push(AttrArg {
-                    key: None,
-                    value: Expr {
-                        kind: ExprKind::Str(ename),
-                        span: espan,
-                    },
-                });
+                if ename == "io" && self.eat(&TokenKind::LBracket) {
+                    if self.eat(&TokenKind::RBracket) {
+                        eff_args.push(AttrArg {
+                            key: None,
+                            value: Expr {
+                                kind: ExprKind::Str("io[]".into()),
+                                span: espan,
+                            },
+                        });
+                    } else {
+                        loop {
+                            let (cap, cspan) = self.expect_ident()?;
+                            eff_args.push(AttrArg {
+                                key: None,
+                                value: Expr {
+                                    kind: ExprKind::Str(format!("io[{}]", cap)),
+                                    span: cspan,
+                                },
+                            });
+                            if !self.eat(&TokenKind::Comma) {
+                                self.expect(TokenKind::RBracket)?;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    eff_args.push(AttrArg {
+                        key: None,
+                        value: Expr {
+                            kind: ExprKind::Str(ename),
+                            span: espan,
+                        },
+                    });
+                }
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
@@ -1876,6 +1903,7 @@ impl Parser {
                 continue;
             }
             if self.is_discard_stmt_start()
+                || self.is_phase_stmt_start()
                 || matches!(
                     self.peek().kind,
                     TokenKind::Let
@@ -1985,6 +2013,45 @@ impl Parser {
         )
     }
 
+    fn is_phase_stmt_start(&self) -> bool {
+        if !matches!(&self.peek().kind, TokenKind::Ident(s) if s == "phase") {
+            return false;
+        }
+        let Some(t1) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        if t1.kind == TokenKind::LParen {
+            let Some(t2) = self.tokens.get(self.pos + 2) else {
+                return false;
+            };
+            let Some(t3) = self.tokens.get(self.pos + 3) else {
+                return false;
+            };
+            if matches!(t2.kind, TokenKind::Ident(_)) && t3.kind == TokenKind::RParen {
+                let mut p = self.pos + 4;
+                while p < self.tokens.len() && self.tokens[p].kind == TokenKind::Newline {
+                    p += 1;
+                }
+                return self
+                    .tokens
+                    .get(p)
+                    .is_some_and(|t| t.kind == TokenKind::LBrace);
+            }
+            return false;
+        }
+        if matches!(t1.kind, TokenKind::Ident(_)) {
+            let mut p = self.pos + 2;
+            while p < self.tokens.len() && self.tokens[p].kind == TokenKind::Newline {
+                p += 1;
+            }
+            return self
+                .tokens
+                .get(p)
+                .is_some_and(|t| t.kind == TokenKind::LBrace);
+        }
+        false
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.skip_newlines();
         if self.is_discard_stmt_start() {
@@ -1996,6 +2063,21 @@ impl Parser {
                 is_discard: true,
                 span,
             });
+        }
+        if self.is_phase_stmt_start() {
+            let start = self.bump().span;
+            let target = if self.eat(&TokenKind::LParen) {
+                let (t, _) = self.expect_ident()?;
+                self.expect(TokenKind::RParen)?;
+                t
+            } else {
+                let (t, _) = self.expect_ident()?;
+                t
+            };
+            self.skip_newlines();
+            let body = self.parse_block()?;
+            let span = start.merge(body.span);
+            return Ok(Stmt::Phase { target, body, span });
         }
         match self.peek().kind {
             TokenKind::Let | TokenKind::Var => {

@@ -2188,7 +2188,7 @@ impl LowerCtx {
                 Stmt::Assert { cond, .. } => {
                     self.rewrite_expr_generic_records(cond, var_types, None);
                 }
-                Stmt::Mutate { body, .. } => {
+                Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
                     self.rewrite_block_generic_records(body, var_types, ret_ty);
                 }
                 Stmt::While { cond, body, .. } => {
@@ -2755,7 +2755,10 @@ fn block_uses_refinement_casts(b: &Block) -> bool {
             expr_uses_refinement_casts(e)
         }
         Stmt::Assert { cond, .. } => expr_uses_refinement_casts(cond),
-        Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+        Stmt::Mutate { body, .. }
+        | Stmt::Phase { body, .. }
+        | Stmt::Defer { body, .. }
+        | Stmt::Ghost { body, .. } => {
             block_uses_refinement_casts(body)
         }
         Stmt::While { cond, body, .. } => {
@@ -2832,7 +2835,10 @@ fn collect_lambda_free_vars_block(blk: &Block, out: &mut BTreeSet<String>) {
                 collect_lambda_free_vars_expr(iter, out);
                 collect_lambda_free_vars_block(body, out);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 collect_lambda_free_vars_block(body, out);
             }
             Stmt::Return { value: Some(e), .. }
@@ -2941,7 +2947,7 @@ fn collect_free_vars_block(blk: &Block, bound: &BTreeSet<String>, free: &mut BTr
             Stmt::Assert { cond, .. } => {
                 collect_free_vars_expr(cond, &local_bound, free);
             }
-            Stmt::Mutate { target, body, .. } => {
+            Stmt::Mutate { target, body, .. } | Stmt::Phase { target, body, .. } => {
                 if !local_bound.contains(target) {
                     free.insert(target.clone());
                 }

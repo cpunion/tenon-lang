@@ -130,7 +130,10 @@ fn rewrite_attr_ids_in_block(
             Stmt::Return { value: Some(v), .. } => {
                 rewrite_attr_ids_in_expr(v, ns_attrs, direct_attrs);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 rewrite_attr_ids_in_block(body, ns_attrs, direct_attrs);
             }
             Stmt::While { cond, body, .. } => {

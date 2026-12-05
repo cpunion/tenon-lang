@@ -699,7 +699,10 @@ fn collect_refs_stmt(stmt: &Stmt, out: &mut BTreeSet<String>) {
             collect_refs_expr(iter, out);
             collect_refs_block(body, out);
         }
-        Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+        Stmt::Mutate { body, .. }
+        | Stmt::Phase { body, .. }
+        | Stmt::Defer { body, .. }
+        | Stmt::Ghost { body, .. } => {
             collect_refs_block(body, out);
         }
         Stmt::Break { .. } | Stmt::Continue { .. } => {}

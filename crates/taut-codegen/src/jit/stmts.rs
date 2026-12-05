@@ -667,7 +667,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                     _ => {}
                 },
-                Stmt::Mutate { body, .. } => {
+                Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
                     let _ = self.lower_block(body, false, None)?;
                 }
                 Stmt::Return { value, .. } => {

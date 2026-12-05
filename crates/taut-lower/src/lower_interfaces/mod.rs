@@ -410,6 +410,11 @@ fn subst_block_types(blk: &Block, subst: &BTreeMap<String, TypeExpr>) -> Block {
                     body: subst_block_types(body, subst),
                     span: *span,
                 },
+                Stmt::Phase { target, body, span } => Stmt::Phase {
+                    target: target.clone(),
+                    body: subst_block_types(body, subst),
+                    span: *span,
+                },
                 Stmt::Defer { body, span } => Stmt::Defer {
                     body: subst_block_types(body, subst),
                     span: *span,

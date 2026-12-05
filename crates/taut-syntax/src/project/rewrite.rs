@@ -414,7 +414,10 @@ pub(super) fn rewrite_block_bindings(
             Stmt::Return { value: Some(e), .. }
             | Stmt::Assert { cond: e, .. }
             | Stmt::Expr { expr: e, .. } => rewrite_expr_bindings(e, bindings, vis, &locals),
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 rewrite_block_bindings(body, bindings, vis, &locals)
             }
             Stmt::While { cond, invariants, decreases, body, .. } => {

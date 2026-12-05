@@ -468,7 +468,11 @@ impl<'a> WasmFnEmitter<'a> {
                 self.code.push(0x1A); // drop
             }
             Stmt::Ghost { .. } => {}
-            Stmt::Defer { .. } | Stmt::LetTuple { .. } | Stmt::For { .. } | Stmt::Mutate { .. } => {
+            Stmt::Defer { .. }
+            | Stmt::LetTuple { .. }
+            | Stmt::For { .. }
+            | Stmt::Mutate { .. }
+            | Stmt::Phase { .. } => {
                 return Err("unsupported executable statement in the standalone Wasm MVP backend".into());
             }
         }

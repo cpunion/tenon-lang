@@ -117,7 +117,9 @@ fn program_calls_builtin(program: &Program, target: &str) -> bool {
             Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| in_expr(e, target)),
             Stmt::While { cond, body, .. } => in_expr(cond, target) || in_block(body, target),
             Stmt::For { iter, body, .. } => in_expr(iter, target) || in_block(body, target),
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => in_block(body, target),
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } | Stmt::Defer { body, .. } => {
+                in_block(body, target)
+            }
             _ => false,
         }
     }

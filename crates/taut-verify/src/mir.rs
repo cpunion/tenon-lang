@@ -233,6 +233,7 @@ fn collect_alloc_locals_block(blk: &Block, out: &mut BTreeSet<String>) {
             Stmt::While { body, .. }
             | Stmt::For { body, .. }
             | Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
             | Stmt::Defer { body, .. } => {
                 collect_alloc_locals_block(body, out);
             }
@@ -366,7 +367,7 @@ fn mark_escapes_block(
                 mark_escapes_expr(iter, false, cands, escaped);
                 mark_escapes_block(body, false, cands, escaped);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } | Stmt::Defer { body, .. } => {
                 mark_escapes_block(body, false, cands, escaped);
             }
             Stmt::Ghost { .. } | Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
@@ -542,7 +543,7 @@ fn check_fip_block(
                 check_fip_expr(iter, fn_name, fip_fns, no_heap_fns, non_alloc_builtins, budget, used, diags);
                 check_fip_block(body, fn_name, fip_fns, no_heap_fns, non_alloc_builtins, budget, used, diags);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } | Stmt::Defer { body, .. } => {
                 check_fip_block(body, fn_name, fip_fns, no_heap_fns, non_alloc_builtins, budget, used, diags);
             }
             Stmt::Ghost { .. } | Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
@@ -730,7 +731,11 @@ fn collect_stack_candidates(
                     disqualified.insert(n.clone());
                 }
             }
-            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. } => {
                 collect_stack_candidates(body, non_escaping, scalar_only_records, candidates, disqualified);
             }
             _ => {}
@@ -759,7 +764,7 @@ fn check_stack_uses_block(blk: &Block, candidates: &BTreeSet<String>, disqualifi
                 check_stack_uses_expr(iter, candidates, disqualified, false);
                 check_stack_uses_block(body, candidates, disqualified);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } | Stmt::Defer { body, .. } => {
                 check_stack_uses_block(body, candidates, disqualified);
             }
             _ => {}
@@ -903,7 +908,7 @@ fn check_arena_escape_block(blk: &Block, fn_name: &str, diags: &mut Vec<Diagnost
                 check_arena_escape_expr(iter, fn_name, diags);
                 check_arena_escape_block(body, fn_name, diags);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } | Stmt::Defer { body, .. } => {
                 check_arena_escape_block(body, fn_name, diags);
             }
             _ => {}
@@ -1022,7 +1027,7 @@ fn check_checkfree_block(
                 check_checkfree_expr(iter, fn_name, safe_idx, no_ovf, nz_div, infallible, is_float, diags);
                 check_checkfree_block(body, fn_name, safe_idx, no_ovf, nz_div, infallible, is_float, diags);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } | Stmt::Defer { body, .. } => {
                 check_checkfree_block(body, fn_name, safe_idx, no_ovf, nz_div, infallible, is_float, diags);
             }
             Stmt::Ghost { .. } | Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
@@ -1458,7 +1463,7 @@ fn check_linear_block(
                 let mut r_sub = false;
                 check_linear_block(body, fn_name, linear_records, infer_ty_name, is_param_borrowing, var_ty_names, live, consumed, &mut r_sub, diags);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } | Stmt::Defer { body, .. } => {
                 let mut r_sub = false;
                 check_linear_block(body, fn_name, linear_records, infer_ty_name, is_param_borrowing, var_ty_names, live, consumed, &mut r_sub, diags);
             }
