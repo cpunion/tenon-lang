@@ -136,7 +136,7 @@ pub fn compile_program_to_wasm32_llvm(
         rt_hash = rt_hash.wrapping_mul(0x100000001b3);
     }
     let wasm_rt_cache = std::env::temp_dir().join(format!(
-        "taut_wasm_rt_cache_{:016x}_{}.o",
+        "taut_wasm_rt_cache_{:016x}_{}_simd128.o",
         rt_hash,
         opts.opt_level.trim_start_matches('-')
     ));
@@ -147,6 +147,7 @@ pub fn compile_program_to_wasm32_llvm(
             .map_err(|e| format!("failed to write wasm runtime C: {}", e))?;
         let built = Command::new("clang")
             .arg("--target=wasm32-unknown-unknown")
+            .arg("-msimd128")
             .arg(&opt_flag)
             .arg("-fno-math-errno")
             .arg("-c")
@@ -182,6 +183,7 @@ pub fn compile_program_to_wasm32_llvm(
         clang.arg("--target=wasm32-unknown-unknown");
     }
     clang.arg(&opt_flag)
+        .arg("-msimd128")
         .arg("-fno-math-errno")
         .arg("-nostdlib")
         .arg("-Wl,--no-entry")
@@ -312,6 +314,81 @@ const bytes = fs.readFileSync({});
                     && stdout.contains("\"greeted\":\"Hello, Taut!\"")
                     && stdout.contains("\"live\":0"),
                 "full LLVM Wasm32 V8 test failed: stdout={} stderr={}",
+                stdout,
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+        let _ = fs::remove_file(&out_wasm);
+    }
+
+    #[test]
+    fn full_llvm_wasm32_simd_v128_executes_in_v8_zero_leaks() {
+        if !has_llvm_wasm32_toolchain() {
+            return;
+        }
+        let src = r#"
+pub fn simd_wasm_eval() Int {
+    let a = simd_f32x4_new(1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32)
+    let b = simd_f32x4_new(5.0 as Float32, 6.0 as Float32, 7.0 as Float32, 8.0 as Float32)
+    let c = (a + b) * simd_f32x4_splat(2.0 as Float32) - a
+    let s4 = simd_f32x4_reduce_sum(c) as Int
+
+    let v8 = simd_f32x8_from_halves(a, b)
+    let w8 = simd_f32x8_splat(2.0 as Float32)
+    let d8 = simd_f32x8_dot(v8, w8) as Int
+
+    let txt = "012345\"789\\bcdef"
+    let mq = simd_bytes_cmpeq_mask16(txt, 0, 34)
+    let mb = simd_bytes_cmpeq_mask16(txt, 0, 92)
+    let u = simd_u8x16_load_bytes(txt, 0)
+    let mu = simd_u8x16_cmpeq_mask(u, 34)
+    // s4=62, d8=72, ctz(mq)=6, ctz(mb)=10, (mu==mq)=1 => 151
+    s4 + d8 + ctz(mq) + ctz(mb) + (if mu == mq { 1 } else { 0 })
+}
+
+pub fn main() Int {
+    simd_wasm_eval()
+}
+"#;
+        let prog = taut_syntax::parse(src).unwrap();
+        let rep = taut_verify::check_program(&prog);
+        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+        let out_wasm = std::env::temp_dir().join(format!("taut_wasm32_simd128_{}.wasm", std::process::id()));
+        let mut opts = BuildOptions::default();
+        opts.opt_level = "O2".into();
+        opts.apply_verified_mir(&rep.mir);
+        let art = compile_program_to_wasm32_llvm(&prog, &out_wasm, &opts).unwrap();
+        assert!(art.binary_bytes > 100);
+        // Verify WebAssembly v128 SIMD opcode prefix (0xFD) is emitted in the compiled .wasm binary!
+        let wasm_bytes = fs::read(&out_wasm).unwrap();
+        assert!(
+            wasm_bytes.contains(&0xFDu8),
+            "expected native WebAssembly v128 SIMD instructions (0xFD prefix) in compiled .wasm"
+        );
+
+        if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let js = format!(
+                r#"
+const fs = require('fs');
+const bytes = fs.readFileSync({});
+(async () => {{
+  const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});
+  const ex = instance.exports;
+  const r = Number(ex.main());
+  const live = Number(ex.taut_wasm_live_objects());
+  console.log(JSON.stringify({{ r, live }}));
+}})();
+"#,
+                format!("{:?}", out_wasm.to_string_lossy())
+            );
+            let run = Command::new("node").args(["-e", &js]).output().unwrap();
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success()
+                    && stdout.contains("\"r\":151")
+                    && stdout.contains("\"live\":0"),
+                "Wasm32 v128 SIMD V8 test failed: stdout={} stderr={}",
                 stdout,
                 String::from_utf8_lossy(&run.stderr)
             );
