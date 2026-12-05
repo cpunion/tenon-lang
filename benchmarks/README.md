@@ -2,7 +2,25 @@
 
 This directory contains compiler regression checks and reproducible comparisons with C, Rust, and Go. The workloads cover core language operations, standard-library collections, SIMD, packed data, and concurrency. A separate HTTP/1.1 benchmark measures loopback throughput on a four-worker `kqueue` server.
 
-## Run the suite
+> **Latest Reproducible Dashboard**: See [PERFORMANCE.md](PERFORMANCE.md) ([`latest_perf.json`](latest_perf.json)) and the live continuous tracking issue **#86** (`taut-lang/taut#86`).
+
+## Run the unified reproducible tracker
+
+```sh
+# Build release compiler
+cargo build --release --bin taut --locked
+
+# Run all 15 CPU/binary-size benchmarks, 10k-LOC compiler scalability, dev-loop latency & Stage-3 fixed point
+python3 benchmarks/track.py --reps 5 --include-stage3
+
+# Optionally sync the latest dashboard to GitHub Issue #86 and append a history comment
+python3 benchmarks/track.py --reps 5 --include-stage3 --sync-issue 86 --comment-issue
+
+# Fast schema & artifact integrity check (also enforced in PR CI)
+python3 benchmarks/track.py --verify-schema
+```
+
+## Run individual suites
 
 From the repository root:
 
