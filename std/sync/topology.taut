@@ -287,3 +287,51 @@ pub comptime fn verify_sync_topology() {
         comptime_emit_artifact("sync.manifest", manifest)
     }
 }
+
+/// First-class extensible `SyncArchetype` protocol descriptor (docs/06 §4 & ADR-0001 D02).
+/// Users can define custom distributed sync protocols by implementing `SyncArchetype`.
+pub interface SyncArchetype {
+    pure fn archetype_name(self) Text
+    pure fn supports_bounded_reset(self) Bool
+    pure fn requires_epoch_fence(self) Bool
+}
+
+pub record SnapshotReplaceArchetype {
+    max_frame_bytes Int where self > 0
+}
+
+impl SyncArchetype for SnapshotReplaceArchetype {
+    pub pure fn archetype_name(self) Text { "SnapshotReplace" }
+    pub pure fn supports_bounded_reset(self) Bool { true }
+    pub pure fn requires_epoch_fence(self) Bool { false }
+}
+
+pub record VolatilePrefixDeltaArchetype {
+    coalesce_ms Int where self >= 0
+}
+
+impl SyncArchetype for VolatilePrefixDeltaArchetype {
+    pub pure fn archetype_name(self) Text { "VolatilePrefixDelta" }
+    pub pure fn supports_bounded_reset(self) Bool { true }
+    pub pure fn requires_epoch_fence(self) Bool { true }
+}
+
+pub record DigestRefBlobArchetype {
+    max_blob_bytes Int where self > 0
+}
+
+impl SyncArchetype for DigestRefBlobArchetype {
+    pub pure fn archetype_name(self) Text { "DigestRefBlob" }
+    pub pure fn supports_bounded_reset(self) Bool { false }
+    pub pure fn requires_epoch_fence(self) Bool { false }
+}
+
+pub record FencedIncrementalArchetype {
+    journal_budget_bytes Int where self > 0
+}
+
+impl SyncArchetype for FencedIncrementalArchetype {
+    pub pure fn archetype_name(self) Text { "FencedIncremental" }
+    pub pure fn supports_bounded_reset(self) Bool { true }
+    pub pure fn requires_epoch_fence(self) Bool { true }
+}

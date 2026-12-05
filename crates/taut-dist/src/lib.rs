@@ -4,6 +4,7 @@ pub mod authority;
 pub mod channels;
 pub mod llm;
 pub mod openai_responses;
+pub mod raft_substrate;
 pub mod sandbox;
 pub mod server;
 pub mod sync_kernel;
