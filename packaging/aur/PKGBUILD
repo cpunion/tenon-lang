@@ -15,8 +15,8 @@ provides=('taut')
 conflicts=('taut')
 source_x86_64=("https://github.com/taut-lang/taut/releases/download/v0.4.0/taut-v0.4.0-x86_64-unknown-linux-gnu.tar.gz")
 source_aarch64=("https://github.com/taut-lang/taut/releases/download/v0.4.0/taut-v0.4.0-aarch64-unknown-linux-gnu.tar.gz")
-sha256sums_x86_64=('REPLACE_WITH_SHA256_LINUX_X64')
-sha256sums_aarch64=('REPLACE_WITH_SHA256_LINUX_ARM64')
+sha256sums_x86_64=('5ab88380609570d163257df239c91564895d23cf04f5eae03e807551b528d584')
+sha256sums_aarch64=('6827644eec044e4875fa01a82a28a04f3c82ce49de24939726bd0a6e2d11d41e')
 
 package() {
   local triple

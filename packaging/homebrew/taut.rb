@@ -7,20 +7,20 @@ class Taut < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/taut-lang/taut/releases/download/v0.4.0/taut-v0.4.0-aarch64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_DARWIN_ARM64"
+      sha256 "0958e8a1f61e3409f03d2b1db36efe592b861e5028c264008e8bbec4d03dba49"
     else
       url "https://github.com/taut-lang/taut/releases/download/v0.4.0/taut-v0.4.0-x86_64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_DARWIN_X64"
+      sha256 "0293a4a052a28c8fdf4d323a74c5de1fb998ba2f7d715bbb00335da132fb1cc6"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/taut-lang/taut/releases/download/v0.4.0/taut-v0.4.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_LINUX_ARM64"
+      sha256 "6827644eec044e4875fa01a82a28a04f3c82ce49de24939726bd0a6e2d11d41e"
     else
       url "https://github.com/taut-lang/taut/releases/download/v0.4.0/taut-v0.4.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_LINUX_X64"
+      sha256 "5ab88380609570d163257df239c91564895d23cf04f5eae03e807551b528d584"
     end
   end
 
