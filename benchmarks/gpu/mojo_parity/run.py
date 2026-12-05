@@ -23,7 +23,8 @@ SRC = HERE / "bench_metal_mojo_parity.m"
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run Mojo-parity Apple Metal GPU ceiling benchmark")
     ap.add_argument("--json", type=Path, help="Optional JSON output path")
-    ap.add_argument("--autotune", action="store_true", help="Run physical-hardware Tile-IR GEMM schedule autotuner first")
+    ap.add_argument("--autotune", action="store_true", help="Run physical-hardware Tile-IR GEMM & FlashAttention-2 autotuners first")
+    ap.add_argument("--no-cache", action="store_true", help="Bypass persistent hardware autotune cache when --autotune is set")
     args = ap.parse_args()
 
     if platform.system() != "Darwin":
@@ -31,10 +32,16 @@ def main() -> int:
         return 0
 
     if args.autotune:
-        at = subprocess.run([sys.executable, str(HERE / "autotune_metal_gemm.py")], check=False)
-        if at.returncode != 0:
-            return at.returncode
-        print()
+        extra = ["--no-cache"] if args.no_cache else []
+        for script, s_args in [
+            ("autotune_metal_gemm.py", extra),
+            ("autotune_metal_flash_attn.py", ["--head-dim", "64", *extra]),
+            ("autotune_metal_flash_attn.py", ["--head-dim", "128", *extra]),
+        ]:
+            at = subprocess.run([sys.executable, str(HERE / script), *s_args], check=False)
+            if at.returncode != 0:
+                return at.returncode
+            print()
 
     with tempfile.TemporaryDirectory(prefix="taut-metal-mojo-") as tmp:
         bin_path = Path(tmp) / "bench_metal_mojo_parity"
@@ -67,7 +74,7 @@ def main() -> int:
             print(r.stderr, file=sys.stderr)
             return r.returncode
 
-    report: dict = {"device": "unknown", "gemm_f16": [], "rmsnorm_f32": None, "q4_0_gemv": None}
+    report: dict = {"device": "unknown", "gemm_f16": [], "flash_attn_f16": [], "rmsnorm_f32": None, "q4_0_gemv": None}
     for ln in r.stdout.strip().splitlines():
         parts = ln.split("|")
         tag = parts[0]
@@ -83,6 +90,15 @@ def main() -> int:
                     "mps_tflops": float(parts[5]),
                     "pct_of_mps": float(parts[6]),
                     "max_err": float(parts[7]),
+                }
+            )
+        elif tag == "FLASH_ATTN_F16":
+            report["flash_attn_f16"].append(
+                {
+                    "shape": parts[1],
+                    "ms": float(parts[2]),
+                    "tflops": float(parts[3]),
+                    "max_err": float(parts[4]),
                 }
             )
         elif tag == "RMSNORM_F32":
@@ -107,6 +123,12 @@ def main() -> int:
             f"| FP16 `simdgroup_float8x8` Tile-IR Autotuned GEMM (`tile_gemm_f16_generated.h`) | `{g['n']}x{g['n']}x{g['n']}` | "
             f"`{g['taut_ms']:.4f} ms` | MPS `{g['mps_ms']:.4f} ms` | "
             f"**`{g['taut_tflops']:.2f} TFLOPS`** (MPS `{g['mps_tflops']:.2f}`) | **`{g['pct_of_mps']:.1f}%` of MPS** (err `{g['max_err']:.4f}`) |"
+        )
+    for fa in report["flash_attn_f16"]:
+        print(
+            f"| FP16 Causal FlashAttention-2 (`tile_flash_attn_generated.h`) | `{fa['shape']}` | "
+            f"`{fa['ms']:.4f} ms` | FP64 CPU ref | "
+            f"**`{fa['tflops']:.2f} TFLOPS`** | exact err `{fa['max_err']:.5f}` |"
         )
     if report["rmsnorm_f32"]:
         rm = report["rmsnorm_f32"]

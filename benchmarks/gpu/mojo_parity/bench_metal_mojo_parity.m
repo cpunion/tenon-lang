@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "../../../std/gpu/metal/tile_gemm_f16_generated.h"
+#include "../../../std/gpu/metal/tile_flash_attn_generated.h"
 #include "../../../std/gpu/metal/tile_rmsnorm_generated.h"
 #include "../../../std/gpu/metal/tile_q4_0_gemv_generated.h"
 
@@ -33,6 +34,7 @@ static double median_of(double* arr, int n) {
 }
 
 typedef struct { uint32_t M, N, K; } GemmArgs;
+typedef struct { uint32_t num_heads, seq_len, head_dim; float scale; uint32_t causal; } FlashAttnArgs;
 typedef struct { uint32_t dim, n_groups; float eps; uint32_t shared_w; } TautTileNormArgs;
 typedef struct { uint32_t out_dim, in_dim, add_res; } TautTileQ4GemvArgs;
 
@@ -236,6 +238,122 @@ static void bench_q4_gemv(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComput
     printf("Q4_0_GEMV|%ux%u|%.4f|%.1f\n", out_dim, in_dim, med, gbps);
 }
 
+static void bench_flash_attn(
+    id<MTLDevice> dev,
+    id<MTLCommandQueue> q,
+    id<MTLComputePipelineState> pso,
+    uint32_t H,
+    uint32_t N,
+    uint32_t D,
+    uint32_t br,
+    uint32_t tptg
+) {
+    size_t elems = (size_t)H * (size_t)N * (size_t)D;
+    id<MTLBuffer> bQ = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bK = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bV = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bO = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    _Float16* pQ = (_Float16*)bQ.contents;
+    _Float16* pK = (_Float16*)bK.contents;
+    _Float16* pV = (_Float16*)bV.contents;
+    for (size_t i = 0; i < elems; ++i) {
+        pQ[i] = (_Float16)(((int)(i % 23) - 11) * 0.04f);
+        pK[i] = (_Float16)(((int)((i * 5) % 29) - 14) * 0.04f);
+        pV[i] = (_Float16)(((int)((i * 7) % 19) - 9) * 0.05f);
+    }
+    FlashAttnArgs args = { H, N, D, 1.0f / sqrtf((float)D), 1u };
+    MTLSize grid = MTLSizeMake((N + br - 1u) / br, H, 1);
+    MTLSize tg = MTLSizeMake(tptg, 1, 1);
+
+    // Steady-state GPU DVFS pre-heat
+    {
+        int preheat = (N <= 1024u) ? 24 : 8;
+        id<MTLCommandBuffer> pcb = [q commandBuffer];
+        for (int p = 0; p < preheat; ++p) {
+            id<MTLComputeCommandEncoder> e = [pcb computeCommandEncoder];
+            [e setComputePipelineState:pso];
+            [e setBuffer:bQ offset:0 atIndex:0];
+            [e setBuffer:bK offset:0 atIndex:1];
+            [e setBuffer:bV offset:0 atIndex:2];
+            [e setBuffer:bO offset:0 atIndex:3];
+            [e setBytes:&args length:sizeof(args) atIndex:4];
+            [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            [e endEncoding];
+        }
+        [pcb commit];
+        [pcb waitUntilCompleted];
+    }
+
+    const int warmup = 5, reps = 13;
+    double ms[reps];
+    for (int r = -warmup; r < reps; ++r) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:pso];
+        [e setBuffer:bQ offset:0 atIndex:0];
+        [e setBuffer:bK offset:0 atIndex:1];
+        [e setBuffer:bV offset:0 atIndex:2];
+        [e setBuffer:bO offset:0 atIndex:3];
+        [e setBytes:&args length:sizeof(args) atIndex:4];
+        [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            fprintf(stderr, "Metal FlashAttn failed\n");
+            exit(1);
+        }
+        if (r >= 0) ms[r] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+
+    // Verify numerical parity against exact FP64 CPU causal attention reference
+    const _Float16* pO = (const _Float16*)bO.contents;
+    double scale = 1.0 / sqrt((double)D);
+    double max_err = 0.0;
+    uint32_t check_heads[2] = { 0, H - 1 };
+    uint32_t check_qs[5] = { 0, 17, 33, N / 2, N - 1 };
+    double* scores = (double*)malloc((size_t)N * sizeof(double));
+    for (int hi = 0; hi < 2; ++hi) {
+        uint32_t h = check_heads[hi];
+        const _Float16* Qh = pQ + (size_t)h * N * D;
+        const _Float16* Kh = pK + (size_t)h * N * D;
+        const _Float16* Vh = pV + (size_t)h * N * D;
+        const _Float16* Oh = pO + (size_t)h * N * D;
+        for (int qi = 0; qi < 5; ++qi) {
+            uint32_t qidx = check_qs[qi];
+            uint32_t lim = qidx + 1u;
+            double mx = -1e30;
+            for (uint32_t k = 0; k < lim; ++k) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d) dot += (double)Qh[(size_t)qidx * D + d] * (double)Kh[(size_t)k * D + d];
+                scores[k] = dot * scale;
+                if (scores[k] > mx) mx = scores[k];
+            }
+            double denom = 0.0;
+            for (uint32_t k = 0; k < lim; ++k) { scores[k] = exp(scores[k] - mx); denom += scores[k]; }
+            for (uint32_t d = 0; d < D; ++d) {
+                double ref = 0.0;
+                for (uint32_t k = 0; k < lim; ++k) ref += (scores[k] / denom) * (double)Vh[(size_t)k * D + d];
+                double got = (double)Oh[(size_t)qidx * D + d];
+                if (!isfinite(got)) { fprintf(stderr, "Non-finite FlashAttn output\n"); exit(1); }
+                double e = fabs(got - ref);
+                if (e > max_err) max_err = e;
+            }
+        }
+    }
+    free(scores);
+    if (max_err > 0.02) {
+        fprintf(stderr, "FlashAttn parity failed for H=%u N=%u D=%u: max_err=%f\n", H, N, D, max_err);
+        exit(1);
+    }
+
+    double med = median_of(ms, reps);
+    // Causal FlashAttention-2 FLOPs = 2 * H * N^2 * D
+    double flops = 2.0 * (double)H * (double)N * (double)N * (double)D;
+    double tflops = flops / (med * 1e-3) / 1e12;
+    printf("FLASH_ATTN_F16|%ux%ux%u|%.4f|%.2f|%.5f\n", H, N, D, med, tflops, max_err);
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -256,8 +374,19 @@ int main(void) {
         if (!libQ4) { fprintf(stderr, "Q4 GEMV MSL compile error: %s\n", err.localizedDescription.UTF8String); return 1; }
         id<MTLComputePipelineState> psoQ4 = [dev newComputePipelineStateWithFunction:[libQ4 newFunctionWithName:@"taut_tile_gemv_q4_0"] error:&err];
 
+        id<MTLLibrary> libFa = [dev newLibraryWithSource:kTautTileFlashAttnMsl options:nil error:&err];
+        if (!libFa) { fprintf(stderr, "FlashAttn MSL compile error: %s\n", err.localizedDescription.UTF8String); return 1; }
+        id<MTLComputePipelineState> psoFa64 = [dev newComputePipelineStateWithFunction:[libFa newFunctionWithName:@"taut_tile_flash_attn_f16_d64"] error:&err];
+        id<MTLComputePipelineState> psoFa128 = [dev newComputePipelineStateWithFunction:[libFa newFunctionWithName:@"taut_tile_flash_attn_f16_d128"] error:&err];
+        (void)kTautTileFlashAttnD64Bc;
+        (void)kTautTileFlashAttnD64SmemBytes;
+        (void)kTautTileFlashAttnD128Bc;
+        (void)kTautTileFlashAttnD128SmemBytes;
+
         bench_gemm(dev, q, psoGemm, 1024);
         bench_gemm(dev, q, psoGemm, 2048);
+        bench_flash_attn(dev, q, psoFa64, 16, 2048, 64, kTautTileFlashAttnD64Br, kTautTileFlashAttnD64ThreadsPerTg);
+        bench_flash_attn(dev, q, psoFa128, 16, 2048, 128, kTautTileFlashAttnD128Br, kTautTileFlashAttnD128ThreadsPerTg);
         bench_rmsnorm(dev, q, psoRms);
         bench_q4_gemv(dev, q, psoQ4);
     }

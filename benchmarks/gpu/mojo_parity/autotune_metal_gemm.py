@@ -18,6 +18,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from autotune_cache import default_cache_path, lookup_cache, store_cache
+
 CANDIDATES = [
     # (name, bm, bn, bk, sg_rows, sg_cols, double_buf, unroll_k2, pad_a, pad_b, group_m, serpentine)
     ("32x32x16_db_1sg_p0_g8", 32, 32, 16, 1, 1, True, True, 0, 0, 8, True),
@@ -307,11 +309,36 @@ kernel void taut_tile_gemm_f16(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Autotune Taut Tile-IR Metal FP16 GEMM schedules on physical Apple Silicon")
     ap.add_argument("--json", type=Path, help="Optional JSON report path")
+    ap.add_argument("--no-cache", action="store_true", help="Bypass persistent hardware autotune cache")
+    ap.add_argument("--cache-file", type=Path, default=None, help="Override autotune cache path")
     args = ap.parse_args()
 
     if platform.system() != "Darwin":
         print("Skipping Metal GEMM autotuner on non-macOS host.")
         return 0
+
+    cache_path = args.cache_file or default_cache_path()
+    shape_key = "1024x1024x1024+2048x2048x2048_fp16"
+    dev_probe = "Apple Silicon GPU"
+    if not args.no_cache:
+        sp = subprocess.run(["system_profiler", "SPDisplaysDataType"], capture_output=True, text=True)
+        for ln in sp.stdout.splitlines():
+            if "Chipset Model:" in ln:
+                dev_probe = ln.split(":", 1)[1].strip()
+                break
+        cached = lookup_cache(dev_probe, "metal_gemm_f16", shape_key, path=cache_path)
+        if cached is not None:
+            best_name = cached["best"]
+            best = next((c for c in cached["candidates"] if c["name"] == best_name), cached["candidates"][0])
+            r2048 = best["results"].get("2048") or best["results"].get(2048)
+            print(f"[CACHE HIT] {cache_path} ({dev_probe} | {shape_key})")
+            print(
+                f"Best schedule on 2048^3: `{best['name']}` — "
+                f"{r2048['taut_tflops']:.2f} TFLOPS ({r2048['pct_of_mps']:.1f}% of MPS, err={best['max_err']:.4f})"
+            )
+            if args.json:
+                args.json.write_text(json.dumps(cached, indent=2) + "\n")
+            return 0
 
     results = []
     device = "unknown"
@@ -363,8 +390,12 @@ def main() -> int:
         f"Best schedule on 2048^3: `{best['name']}` — "
         f"{best['results'][2048]['taut_tflops']:.2f} TFLOPS ({best['results'][2048]['pct_of_mps']:.1f}% of MPS, err={best['max_err']:.4f})"
     )
+    payload = {"device": device, "best": best["name"], "candidates": results}
+    if not args.no_cache:
+        saved = store_cache(device, "metal_gemm_f16", shape_key, payload, path=cache_path)
+        print(f"Cached winning schedule -> {saved}")
     if args.json:
-        args.json.write_text(json.dumps({"device": device, "best": best["name"], "candidates": results}, indent=2) + "\n")
+        args.json.write_text(json.dumps(payload, indent=2) + "\n")
     return 0
 
 
