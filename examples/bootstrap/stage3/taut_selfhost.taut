@@ -65,6 +65,9 @@ pure fn kw_kind(w Text) Int {
     if w == "invariant" { return 63 }
     if w == "decreases" { return 64 }
     if w == "impl" { return 65 }
+    if w == "requires" { return 67 }
+    if w == "ensures" { return 68 }
+    if w == "const" { return 69 }
     return 1
 }
 
@@ -169,6 +172,7 @@ fn lex_source(src Text, inout tk List[Int], inout tt List[Text], inout tv List[I
                 else if b == 60 { k = 42 }
                 else if b == 62 { k = 44 }
                 else if b == 64 { k = 57 }
+                else if b == 124 { k = 66 }
                 tk = push(tk, k)
                 tt = push(tt, str_slice(src, i, i + 1))
                 tv = push(tv, 0)
@@ -244,18 +248,108 @@ fn add_stmt(
 }
 
 fn parse_type_kind(tk List[Int], tt List[Text], inout pos Int) Int {
+    if pk(tk, pos) == 4 {
+        pos += 1
+        if pk(tk, pos) == 20 {
+            pos += 1
+            var pdepth = 1
+            while pdepth > 0 && pk(tk, pos) != 0 {
+                if pk(tk, pos) == 20 { pdepth += 1 }
+                else if pk(tk, pos) == 21 { pdepth -= 1 }
+                pos += 1
+            }
+        }
+        if pk(tk, pos) == 1 || pk(tk, pos) == 4 {
+            let _ = parse_type_kind(tk, tt, pos)
+        }
+        return 4
+    }
     let tname = pt(tt, pos)
     pos += 1
-    if tname == "Text" { return 1 }
-    if tname == "List" && pk(tk, pos) == 24 {
+    if pk(tk, pos) == 24 {
         pos += 1
         let elem = pt(tt, pos)
-        pos += 1
-        if pk(tk, pos) == 25 { pos += 1 }
-        if elem == "Text" { return 3 }
-        return 2
+        var bdepth = 1
+        while bdepth > 0 && pk(tk, pos) != 0 {
+            if pk(tk, pos) == 24 { bdepth += 1 }
+            else if pk(tk, pos) == 25 { bdepth -= 1 }
+            pos += 1
+        }
+        if tname == "List" {
+            if elem == "Text" { return 3 }
+            return 2
+        }
+        return 0
     }
+    if tname == "Text" { return 1 }
     return 0
+}
+
+fn subst_var_in_expr(
+    id Int, target_var Text, scrut_id Int, slot_idx Int,
+    inout ek List[Int], inout ei List[Int], inout es List[Text],
+    inout ea List[Int], inout eb List[Int], inout ec List[Int],
+    inout call_args List[Int],
+) Int {
+    let k = ek[id]
+    if k == 3 && es[id] == target_var {
+        return add_expr(ek, ei, es, ea, eb, ec, 11, slot_idx, "__slot__", scrut_id, 0, 0)
+    }
+    if k == 4 {
+        let nl = subst_var_in_expr(ea[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        let nr = subst_var_in_expr(eb[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        ea[id] = nl
+        eb[id] = nr
+        return id
+    }
+    if k == 5 || k == 11 {
+        ea[id] = subst_var_in_expr(ea[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        return id
+    }
+    if k == 7 {
+        ea[id] = subst_var_in_expr(ea[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        eb[id] = subst_var_in_expr(eb[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        return id
+    }
+    if k == 8 {
+        ea[id] = subst_var_in_expr(ea[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        eb[id] = subst_var_in_expr(eb[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        ec[id] = subst_var_in_expr(ec[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        return id
+    }
+    if k == 6 || k == 10 {
+        var ci = 0
+        while ci < eb[id] {
+            let idx = ea[id] + ci
+            call_args[idx] = subst_var_in_expr(call_args[idx], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+            ci += 1
+        }
+        return id
+    }
+    if k == 12 {
+        ea[id] = subst_var_in_expr(ea[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        var ci = 0
+        while ci < ec[id] {
+            let idx = eb[id] + ci
+            call_args[idx] = subst_var_in_expr(call_args[idx], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+            ci += 1
+        }
+        return id
+    }
+    if k == 16 {
+        var shadowed = 0
+        var li = 0
+        while li < eb[id] {
+            let pid = call_args[ea[id] + li]
+            if es[pid] == target_var { shadowed = 1 }
+            li += 1
+        }
+        if shadowed == 0 {
+            ec[id] = subst_var_in_expr(ec[id], target_var, scrut_id, slot_idx, ek, ei, es, ea, eb, ec, call_args)
+        }
+        return id
+    }
+    return id
 }
 
 fn parse_primary(
@@ -331,38 +425,123 @@ fn parse_primary(
         }
         return add_expr(ek, ei, es, ea, eb, ec, 8, 0, "", cond, te, ee)
     }
+    if k == 47 || k == 66 {
+        // Lambda / closure: `|| body` or `|x Int, y Int| body` or `|x| body`
+        var lparams List[Int] = []
+        if k == 47 {
+            pos += 1
+        } else {
+            pos += 1
+            while pk(tk, pos) != 66 && pk(tk, pos) != 0 {
+                let pnm = pt(tt, pos)
+                pos += 1
+                var ptk = 0
+                if pk(tk, pos) == 1 || pk(tk, pos) == 4 {
+                    ptk = parse_type_kind(tk, tt, pos)
+                }
+                let pid = add_expr(ek, ei, es, ea, eb, ec, 3, ptk, pnm, 0, 0, 0)
+                lparams = push(lparams, pid)
+                if pk(tk, pos) == 26 { pos += 1 }
+            }
+            if pk(tk, pos) == 66 { pos += 1 }
+        }
+        var body_e = 0
+        if pk(tk, pos) == 22 {
+            pos += 1
+            body_e = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+            if pk(tk, pos) == 23 { pos += 1 }
+        } else {
+            body_e = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+        }
+        let lpstart = len(call_args)
+        var lpi = 0
+        while lpi < len(lparams) {
+            call_args = push(call_args, lparams[lpi])
+            lpi += 1
+        }
+        return add_expr(ek, ei, es, ea, eb, ec, 16, 0, "", lpstart, len(lparams), body_e)
+    }
     if k == 54 {
-        // `match scrut { pat1 => body1, pat2 => body2, _ => default }` desugared to nested `if` exprs!
+        // `match scrut { Shape.Circle(r) => body1, Mode.Fast => body2, _ => default }`
         pos += 1
         let scrut = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
         if pk(tk, pos) == 22 { pos += 1 }
-        var pats List[Int] = []
+        var conds List[Int] = []
         var bodies List[Int] = []
         var wild_body = add_expr(ek, ei, es, ea, eb, ec, 1, 0, "", 0, 0, 0)
         while pk(tk, pos) != 23 && pk(tk, pos) != 0 {
             let is_wild = pk(tk, pos) == 1 && pt(tt, pos) == "_"
-            var pat_e = -1
             if is_wild {
                 pos += 1
+                if pk(tk, pos) == 56 { pos += 1 }
+                if pk(tk, pos) == 22 {
+                    pos += 1
+                    wild_body = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                    if pk(tk, pos) == 23 { pos += 1 }
+                } else {
+                    wild_body = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                }
+                if pk(tk, pos) == 26 { pos += 1 }
+            } else if pk(tk, pos) == 1 && (pk(tk, pos + 1) == 35 || pk(tk, pos + 1) == 20) {
+                var vname = pt(tt, pos)
+                pos += 1
+                if pk(tk, pos) == 35 {
+                    pos += 1
+                    vname = pt(tt, pos)
+                    pos += 1
+                }
+                var bnames List[Text] = []
+                if pk(tk, pos) == 20 {
+                    pos += 1
+                    while pk(tk, pos) != 21 && pk(tk, pos) != 0 {
+                        bnames = push(bnames, pt(tt, pos))
+                        pos += 1
+                        if pk(tk, pos) == 26 { pos += 1 }
+                    }
+                    if pk(tk, pos) == 21 { pos += 1 }
+                }
+                if pk(tk, pos) == 56 { pos += 1 }
+                var body_e = 0
+                if pk(tk, pos) == 22 {
+                    pos += 1
+                    body_e = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                    if pk(tk, pos) == 23 { pos += 1 }
+                } else {
+                    body_e = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                }
+                if pk(tk, pos) == 26 { pos += 1 }
+                var bi = 0
+                while bi < len(bnames) {
+                    if bnames[bi] != "_" {
+                        body_e = subst_var_in_expr(body_e, bnames[bi], scrut, bi + 1, ek, ei, es, ea, eb, ec, call_args)
+                    }
+                    bi += 1
+                }
+                let cmp_e = add_expr(ek, ei, es, ea, eb, ec, 14, 0, vname, scrut, 0, 0)
+                conds = push(conds, cmp_e)
+                bodies = push(bodies, body_e)
             } else {
-                pat_e = parse_primary(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
-            }
-            if pk(tk, pos) == 56 { pos += 1 }
-            let body_e = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
-            if pk(tk, pos) == 26 { pos += 1 }
-            if is_wild {
-                wild_body = body_e
-            } else {
-                pats = push(pats, pat_e)
+                let pat_e = parse_primary(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                if pk(tk, pos) == 56 { pos += 1 }
+                var body_e = 0
+                if pk(tk, pos) == 22 {
+                    pos += 1
+                    body_e = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                    if pk(tk, pos) == 23 { pos += 1 }
+                } else {
+                    body_e = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                }
+                if pk(tk, pos) == 26 { pos += 1 }
+                let cmp_e = add_expr(ek, ei, es, ea, eb, ec, 4, 0, "==", scrut, pat_e, 0)
+                conds = push(conds, cmp_e)
                 bodies = push(bodies, body_e)
             }
         }
         if pk(tk, pos) == 23 { pos += 1 }
         var res = wild_body
-        var mi = len(pats) - 1
+        var mi = len(conds) - 1
         while mi >= 0 {
-            let cmp_e = add_expr(ek, ei, es, ea, eb, ec, 4, 0, "==", scrut, pats[mi], 0)
-            res = add_expr(ek, ei, es, ea, eb, ec, 8, 0, "", cmp_e, bodies[mi], res)
+            res = add_expr(ek, ei, es, ea, eb, ec, 8, 0, "", conds[mi], bodies[mi], res)
             mi -= 1
         }
         return res
@@ -370,6 +549,26 @@ fn parse_primary(
     if k == 1 {
         let nm = pt(tt, pos)
         pos += 1
+        var gen_ty_code = 0
+        if pk(tk, pos) == 24 {
+            let save_p = pos
+            var scan = pos + 1
+            let first_t = pt(tt, scan)
+            var bdepth = 1
+            while bdepth > 0 && pk(tk, scan) != 0 {
+                if pk(tk, scan) == 24 { bdepth += 1 }
+                else if pk(tk, scan) == 25 { bdepth -= 1 }
+                scan += 1
+            }
+            if pk(tk, scan) == 20 || (len(nm) > 0 && (byte_at(nm, 0) & 255) >= 65 && (byte_at(nm, 0) & 255) <= 90 && pk(tk, scan) == 22 && pk(tk, scan + 1) == 1 && pk(tk, scan + 2) == 27) {
+                pos = scan
+                if first_t == "Text" { gen_ty_code = 2 }
+                else if first_t == "List" { gen_ty_code = 3 }
+                else { gen_ty_code = 1 }
+            } else {
+                pos = save_p
+            }
+        }
         var node = 0
         if pk(tk, pos) == 20 {
             pos += 1
@@ -386,7 +585,7 @@ fn parse_primary(
                 call_args = push(call_args, local_args[ai])
                 ai += 1
             }
-            node = add_expr(ek, ei, es, ea, eb, ec, 6, 0, nm, astart, len(local_args), 0)
+            node = add_expr(ek, ei, es, ea, eb, ec, 6, gen_ty_code, nm, astart, len(local_args), 0)
         } else if len(nm) > 0 && (byte_at(nm, 0) & 255) >= 65 && (byte_at(nm, 0) & 255) <= 90 && pk(tk, pos) == 22 && pk(tk, pos + 1) == 1 && pk(tk, pos + 2) == 27 {
             // Record literal `Point { x = 10, y = 20 }` (record names start with uppercase A-Z)
             pos += 1
@@ -543,7 +742,7 @@ fn parse_block(
             let nm = pt(tt, pos)
             pos += 1
             var tyk = -1
-            if pk(tk, pos) == 1 {
+            if pk(tk, pos) == 1 || pk(tk, pos) == 4 {
                 tyk = parse_type_kind(tk, tt, pos)
             }
             if pk(tk, pos) == 27 { pos += 1 }
@@ -731,7 +930,7 @@ pure fn lookup_int_env(names List[Text], vals List[Int], target Text, default_v 
 }
 
 pure fn eval_lo(
-    id Int, ek List[Int], ei List[Int], es List[Text], ea List[Int], eb List[Int],
+    id Int, ek List[Int], ei List[Int], es List[Text], ea List[Int], eb List[Int], ec List[Int],
     en List[Text], elo List[Int], ehi List[Int],
 ) Int {
     let k = ek[id]
@@ -739,17 +938,35 @@ pure fn eval_lo(
     if k == 3 { return lookup_int_env(en, elo, es[id], -1000000) }
     if k == 4 {
         let op = es[id]
-        let l1 = eval_lo(ea[id], ek, ei, es, ea, eb, en, elo, ehi)
-        let r1 = eval_lo(eb[id], ek, ei, es, ea, eb, en, elo, ehi)
-        let r2 = eval_hi(eb[id], ek, ei, es, ea, eb, en, elo, ehi)
+        let l1 = eval_lo(ea[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+        let r1 = eval_lo(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+        let r2 = eval_hi(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
         if op == "+" { return l1 + r1 }
         if op == "-" { return l1 - r2 }
+        if op == "*" && l1 >= 0 && r1 >= 0 { return l1 * r1 }
+    }
+    if k == 8 {
+        let cid = ea[id]
+        if ek[cid] == 4 && es[cid] == "==" {
+            let l1 = eval_lo(ea[cid], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            let l2 = eval_hi(ea[cid], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            let r1 = eval_lo(eb[cid], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            let r2 = eval_hi(eb[cid], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            if l1 == l2 && r1 == r2 {
+                if l1 == r1 { return eval_lo(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi) }
+                return eval_lo(ec[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            }
+        }
+        let tl = eval_lo(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+        let el = eval_lo(ec[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+        if tl < el { return tl }
+        return el
     }
     return -1000000
 }
 
 pure fn eval_hi(
-    id Int, ek List[Int], ei List[Int], es List[Text], ea List[Int], eb List[Int],
+    id Int, ek List[Int], ei List[Int], es List[Text], ea List[Int], eb List[Int], ec List[Int],
     en List[Text], elo List[Int], ehi List[Int],
 ) Int {
     let k = ek[id]
@@ -757,51 +974,93 @@ pure fn eval_hi(
     if k == 3 { return lookup_int_env(en, ehi, es[id], 1000000) }
     if k == 4 {
         let op = es[id]
-        let l2 = eval_hi(ea[id], ek, ei, es, ea, eb, en, elo, ehi)
-        let r1 = eval_lo(eb[id], ek, ei, es, ea, eb, en, elo, ehi)
-        let r2 = eval_hi(eb[id], ek, ei, es, ea, eb, en, elo, ehi)
+        let l2 = eval_hi(ea[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+        let r1 = eval_lo(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+        let r2 = eval_hi(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
         if op == "+" { return l2 + r2 }
         if op == "-" { return l2 - r1 }
+        if op == "*" && l2 >= 0 && r1 >= 0 && r2 >= 0 && l2 <= 10000 && r2 <= 10000 { return l2 * r2 }
+    }
+    if k == 8 {
+        let cid = ea[id]
+        if ek[cid] == 4 && es[cid] == "==" {
+            let l1 = eval_lo(ea[cid], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            let l2 = eval_hi(ea[cid], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            let r1 = eval_lo(eb[cid], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            let r2 = eval_hi(eb[cid], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            if l1 == l2 && r1 == r2 {
+                if l1 == r1 { return eval_hi(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi) }
+                return eval_hi(ec[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            }
+        }
+        let th = eval_hi(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+        let eh = eval_hi(ec[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+        if th > eh { return th }
+        return eh
     }
     return 1000000
 }
 
 pure fn check_div_expr(
     id Int, ek List[Int], ei List[Int], es List[Text], ea List[Int], eb List[Int], ec List[Int],
-    call_args List[Int], en List[Text], elo List[Int], ehi List[Int],
+    call_args List[Int],
+    fn_names List[Text], fn_pstart List[Int], fn_pcnt List[Int],
+    p_has_min List[Int], p_min List[Int],
+    en List[Text], elo List[Int], ehi List[Int],
 ) Text {
     let k = ek[id]
     if k == 4 {
-        let e1 = check_div_expr(ea[id], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+        let e1 = check_div_expr(ea[id], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
         if len(e1) > 0 { return e1 }
-        let e2 = check_div_expr(eb[id], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+        let e2 = check_div_expr(eb[id], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
         if len(e2) > 0 { return e2 }
         if es[id] == "/" || es[id] == "%" {
-            let rlo = eval_lo(eb[id], ek, ei, es, ea, eb, en, elo, ehi)
-            let rhi = eval_hi(eb[id], ek, ei, es, ea, eb, en, elo, ehi)
+            let rlo = eval_lo(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            let rhi = eval_hi(eb[id], ek, ei, es, ea, eb, ec, en, elo, ehi)
             if rlo <= 0 && rhi >= 0 {
                 return "E0401: unproved division by zero"
             }
         }
-    } else if k == 5 {
-        return check_div_expr(ea[id], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+    } else if k == 5 || k == 11 {
+        return check_div_expr(ea[id], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
     } else if k == 6 {
         var i = 0
         while i < eb[id] {
-            let e = check_div_expr(call_args[ea[id] + i], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+            let e = check_div_expr(call_args[ea[id] + i], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
             if len(e) > 0 { return e }
             i += 1
         }
+        let cfi = find_fn_idx(fn_names, es[id])
+        if cfi >= 0 {
+            var pi = 0
+            while pi < eb[id] && pi < fn_pcnt[cfi] {
+                let pidx = fn_pstart[cfi] + pi
+                if p_has_min[pidx] == 1 {
+                    let alo = eval_lo(call_args[ea[id] + pi], ek, ei, es, ea, eb, ec, en, elo, ehi)
+                    if alo < p_min[pidx] {
+                        return "E0402: refinement/requires bound violated at call to " ++ es[id]
+                    }
+                }
+                pi += 1
+            }
+        }
     } else if k == 7 {
-        let e1 = check_div_expr(ea[id], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+        let e1 = check_div_expr(ea[id], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
         if len(e1) > 0 { return e1 }
-        return check_div_expr(eb[id], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+        return check_div_expr(eb[id], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
     } else if k == 8 {
-        let e1 = check_div_expr(ea[id], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+        let e1 = check_div_expr(ea[id], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
         if len(e1) > 0 { return e1 }
-        let e2 = check_div_expr(eb[id], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+        let e2 = check_div_expr(eb[id], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
         if len(e2) > 0 { return e2 }
-        return check_div_expr(ec[id], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+        return check_div_expr(ec[id], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
+    } else if k == 10 {
+        var i = 0
+        while i < eb[id] {
+            let e = check_div_expr(call_args[ea[id] + i], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
+            if len(e) > 0 { return e }
+            i += 1
+        }
     }
     return ""
 }
@@ -810,34 +1069,61 @@ fn verify_stmt_list(
     head Int, ek List[Int], ei List[Int], es List[Text], ea List[Int], eb List[Int], ec List[Int],
     call_args List[Int],
     sk List[Int], ss List[Text], sa List[Int], sb List[Int], sc List[Int], sn List[Int],
+    fn_names List[Text], fn_pstart List[Int], fn_pcnt List[Int],
+    p_has_min List[Int], p_min List[Int],
     inout en List[Text], inout elo List[Int], inout ehi List[Int],
 ) Text {
     var cur = head
     while cur != -1 {
         let k = sk[cur]
         if k == 1 {
-            let err = check_div_expr(sa[cur], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+            let err = check_div_expr(sa[cur], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
             if len(err) > 0 { return err }
-            let lo = eval_lo(sa[cur], ek, ei, es, ea, eb, en, elo, ehi)
-            let hi = eval_hi(sa[cur], ek, ei, es, ea, eb, en, elo, ehi)
+            let lo = eval_lo(sa[cur], ek, ei, es, ea, eb, ec, en, elo, ehi)
+            let hi = eval_hi(sa[cur], ek, ei, es, ea, eb, ec, en, elo, ehi)
             en = push(en, ss[cur]); elo = push(elo, lo); ehi = push(ehi, hi)
-        } else if k == 2 || k == 6 || k == 7 {
-            let err = check_div_expr(sa[cur], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+        } else if k == 2 || k == 6 || k == 7 || k == 10 {
+            let err = check_div_expr(sa[cur], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
             if len(err) > 0 { return err }
             if k == 2 {
                 en = push(en, ss[cur]); elo = push(elo, -1000000); ehi = push(ehi, 1000000)
             }
         } else if k == 4 {
-            let e0 = check_div_expr(sa[cur], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+            let cid = sa[cur]
+            let e0 = check_div_expr(cid, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
             if len(e0) > 0 { return e0 }
-            let e1 = verify_stmt_list(sb[cur], ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, en, elo, ehi)
+            // Narrow interval inside `if v >= K` or `if v > K` then-branch!
+            var ten List[Text] = []
+            var telo List[Int] = []
+            var tehi List[Int] = []
+            var ei2 = 0
+            while ei2 < len(en) {
+                ten = push(ten, en[ei2]); telo = push(telo, elo[ei2]); tehi = push(tehi, ehi[ei2])
+                ei2 += 1
+            }
+            if ek[cid] == 4 && ek[ea[cid]] == 3 && ek[eb[cid]] == 1 {
+                if es[cid] == ">=" {
+                    ten = push(ten, es[ea[cid]]); telo = push(telo, ei[eb[cid]]); tehi = push(tehi, 1000000)
+                } else if es[cid] == ">" {
+                    ten = push(ten, es[ea[cid]]); telo = push(telo, ei[eb[cid]] + 1); tehi = push(tehi, 1000000)
+                }
+            }
+            let e1 = verify_stmt_list(sb[cur], ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, ten, telo, tehi)
             if len(e1) > 0 { return e1 }
-            let e2 = verify_stmt_list(sc[cur], ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, en, elo, ehi)
+            var een List[Text] = []
+            var eelo List[Int] = []
+            var eehi List[Int] = []
+            var ei3 = 0
+            while ei3 < len(en) {
+                een = push(een, en[ei3]); eelo = push(eelo, elo[ei3]); eehi = push(eehi, ehi[ei3])
+                ei3 += 1
+            }
+            let e2 = verify_stmt_list(sc[cur], ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, een, eelo, eehi)
             if len(e2) > 0 { return e2 }
         } else if k == 5 {
-            let e0 = check_div_expr(sa[cur], ek, ei, es, ea, eb, ec, call_args, en, elo, ehi)
+            let e0 = check_div_expr(sa[cur], ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
             if len(e0) > 0 { return e0 }
-            let e1 = verify_stmt_list(sb[cur], ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, en, elo, ehi)
+            let e1 = verify_stmt_list(sb[cur], ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
             if len(e1) > 0 { return e1 }
         }
         cur = sn[cur]
@@ -1100,25 +1386,73 @@ fn emit_expr_ir(
         }
         return dst
     }
+    if k == 17 {
+        // Closure allocation: slot 0 = ptrtoint(@s3___clo_N), slots 1..=cap_cnt = captured outer vars
+        let cstart = ea[id]
+        let ccnt = eb[id]
+        let env = "%t" ++ text.int_to_text(rseq)
+        rseq += 1
+        let fp = "%t" ++ text.int_to_text(rseq)
+        rseq += 1
+        let s0 = "%t" ++ text.int_to_text(rseq)
+        rseq += 1
+        let _ = buf_push_str(ir_buf, "  " ++ env ++ " = call i64 @s3_rec_alloc(i64 " ++ text.int_to_text(ccnt + 1) ++ ")\n")
+        let _ = buf_push_str(ir_buf, "  " ++ fp ++ " = ptrtoint ptr @s3_" ++ es[id] ++ " to i64\n")
+        let _ = buf_push_str(ir_buf, "  " ++ s0 ++ " = call i64 @s3_rec_set(i64 " ++ env ++ ", i64 0, i64 " ++ fp ++ ")\n")
+        var ci = 0
+        while ci < ccnt {
+            let cv = emit_expr_ir(call_args[cstart + ci], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
+            let tmp = "%t" ++ text.int_to_text(rseq)
+            rseq += 1
+            let _ = buf_push_str(ir_buf, "  " ++ tmp ++ " = call i64 @s3_rec_set(i64 " ++ env ++ ", i64 " ++ text.int_to_text(ci + 1) ++ ", i64 " ++ cv ++ ")\n")
+            ci += 1
+        }
+        return env
+    }
     if k == 6 {
         let cn = es[id]
         let astart = ea[id]
         let acnt = eb[id]
         var target_sym = "@s3_" ++ cn
         let fi = find_fn_idx(fn_names, cn)
-        if cn == "len" { target_sym = "@s3_len" }
-        else if cn == "byte_at" { target_sym = "@s3_byte_at" }
-        else if cn == "str_slice" { target_sym = "@s3_str_slice" }
-        else if cn == "int_to_text" { target_sym = "@s3_int_to_text" }
-        else if cn == "push" { target_sym = "@s3_list_push" }
-        else if cn == "buf_new" { target_sym = "@s3_buf_new" }
-        else if cn == "buf_push_str" { target_sym = "@s3_buf_push_str" }
-        else if cn == "buf_push_byte" { target_sym = "@s3_buf_push_byte" }
-        else if cn == "buf_finish" { target_sym = "@s3_buf_finish" }
-        else if cn == "println" { target_sym = "@s3_println" }
-        else if cn == "sys_read_file" { target_sym = "@s3_read_file" }
-        else if cn == "sys_write_file" { target_sym = "@s3_write_file" }
-        else if cn == "sys_env" { target_sym = "@s3_env" }
+        var is_builtin = 0
+        if cn == "len" { target_sym = "@s3_len"; is_builtin = 1 }
+        else if cn == "byte_at" { target_sym = "@s3_byte_at"; is_builtin = 1 }
+        else if cn == "str_slice" { target_sym = "@s3_str_slice"; is_builtin = 1 }
+        else if cn == "int_to_text" { target_sym = "@s3_int_to_text"; is_builtin = 1 }
+        else if cn == "push" { target_sym = "@s3_list_push"; is_builtin = 1 }
+        else if cn == "buf_new" { target_sym = "@s3_buf_new"; is_builtin = 1 }
+        else if cn == "buf_push_str" { target_sym = "@s3_buf_push_str"; is_builtin = 1 }
+        else if cn == "buf_push_byte" { target_sym = "@s3_buf_push_byte"; is_builtin = 1 }
+        else if cn == "buf_finish" { target_sym = "@s3_buf_finish"; is_builtin = 1 }
+        else if cn == "println" { target_sym = "@s3_println"; is_builtin = 1 }
+        else if cn == "sys_read_file" { target_sym = "@s3_read_file"; is_builtin = 1 }
+        else if cn == "sys_write_file" { target_sym = "@s3_write_file"; is_builtin = 1 }
+        else if cn == "sys_env" { target_sym = "@s3_env"; is_builtin = 1 }
+
+        if is_builtin == 0 && fi < 0 && find_var_idx(vnames, cn) >= 0 {
+            let clo_v = "%t" ++ text.int_to_text(rseq)
+            rseq += 1
+            let fpi = "%t" ++ text.int_to_text(rseq)
+            rseq += 1
+            let fpp = "%t" ++ text.int_to_text(rseq)
+            rseq += 1
+            let _ = buf_push_str(ir_buf, "  " ++ clo_v ++ " = load i64, ptr %var_" ++ cn ++ ", align 8\n")
+            let _ = buf_push_str(ir_buf, "  " ++ fpi ++ " = call i64 @s3_rec_get(i64 " ++ clo_v ++ ", i64 0)\n")
+            let _ = buf_push_str(ir_buf, "  " ++ fpp ++ " = inttoptr i64 " ++ fpi ++ " to ptr\n")
+            let cab = buf_new()
+            let _ = buf_push_str(cab, "i64 " ++ clo_v)
+            var cai = 0
+            while cai < acnt {
+                let av = emit_expr_ir(call_args[astart + cai], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
+                let _ = buf_push_str(cab, ", i64 " ++ av)
+                cai += 1
+            }
+            let dst = "%t" ++ text.int_to_text(rseq)
+            rseq += 1
+            let _ = buf_push_str(ir_buf, "  " ++ dst ++ " = call i64 " ++ fpp ++ "(" ++ buf_finish(cab) ++ ")\n")
+            return dst
+        }
 
         let ab = buf_new()
         var ai = 0
@@ -1245,6 +1579,257 @@ fn emit_stmt_list_ir(
 // 5. Full Self-Hosting Compilation Pipeline & Driver
 // =========================================================================
 
+pure fn list_has_text(xs List[Text], target Text) Bool {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == target { return true }
+        i += 1
+    }
+    return false
+}
+
+fn extract_req_bounds(
+    id Int, ek List[Int], ei List[Int], es List[Text], ea List[Int], eb List[Int],
+    p_names List[Text], pstart Int, pcnt Int,
+    inout p_has_min List[Int], inout p_min List[Int],
+) Int {
+    let k = ek[id]
+    if k == 4 {
+        let op = es[id]
+        if op == "&&" {
+            let _ = extract_req_bounds(ea[id], ek, ei, es, ea, eb, p_names, pstart, pcnt, p_has_min, p_min)
+            let _ = extract_req_bounds(eb[id], ek, ei, es, ea, eb, p_names, pstart, pcnt, p_has_min, p_min)
+            return 0
+        }
+        if (op == ">=" || op == ">") && ek[ea[id]] == 3 && ek[eb[id]] == 1 {
+            let vnm = es[ea[id]]
+            let mv = if op == ">=" { ei[eb[id]] } else { ei[eb[id]] + 1 }
+            var pi = 0
+            while pi < pcnt {
+                let idx = pstart + pi
+                if p_names[idx] == vnm {
+                    if p_has_min[idx] == 0 || mv > p_min[idx] {
+                        p_has_min[idx] = 1
+                        p_min[idx] = mv
+                    }
+                }
+                pi += 1
+            }
+        }
+    }
+    return 0
+}
+
+fn collect_stmt_locals(
+    head Int, sk List[Int], ss List[Text], sb List[Int], sc List[Int], sn List[Int],
+    inout visible List[Text],
+) Int {
+    var cur = head
+    while cur != -1 {
+        let k = sk[cur]
+        if k == 1 {
+            if ss[cur] != "_" && !list_has_text(visible, ss[cur]) {
+                visible = push(visible, ss[cur])
+            }
+        } else if k == 4 {
+            let _ = collect_stmt_locals(sb[cur], sk, ss, sb, sc, sn, visible)
+            let _ = collect_stmt_locals(sc[cur], sk, ss, sb, sc, sn, visible)
+        } else if k == 5 {
+            let _ = collect_stmt_locals(sb[cur], sk, ss, sb, sc, sn, visible)
+        }
+        cur = sn[cur]
+    }
+    return 0
+}
+
+fn collect_free_vars_expr(
+    id Int, ek List[Int], es List[Text], ea List[Int], eb List[Int], ec List[Int],
+    call_args List[Int], visible List[Text], bound List[Text],
+    inout caps List[Text],
+) Int {
+    let k = ek[id]
+    if k == 3 {
+        let nm = es[id]
+        if list_has_text(visible, nm) && !list_has_text(bound, nm) && !list_has_text(caps, nm) {
+            caps = push(caps, nm)
+        }
+        return 0
+    }
+    if k == 4 || k == 7 {
+        let _ = collect_free_vars_expr(ea[id], ek, es, ea, eb, ec, call_args, visible, bound, caps)
+        let _ = collect_free_vars_expr(eb[id], ek, es, ea, eb, ec, call_args, visible, bound, caps)
+        return 0
+    }
+    if k == 5 || k == 11 {
+        return collect_free_vars_expr(ea[id], ek, es, ea, eb, ec, call_args, visible, bound, caps)
+    }
+    if k == 8 {
+        let _ = collect_free_vars_expr(ea[id], ek, es, ea, eb, ec, call_args, visible, bound, caps)
+        let _ = collect_free_vars_expr(eb[id], ek, es, ea, eb, ec, call_args, visible, bound, caps)
+        let _ = collect_free_vars_expr(ec[id], ek, es, ea, eb, ec, call_args, visible, bound, caps)
+        return 0
+    }
+    if k == 6 || k == 10 || k == 17 {
+        if k == 6 {
+            let cnm = es[id]
+            if list_has_text(visible, cnm) && !list_has_text(bound, cnm) && !list_has_text(caps, cnm) {
+                caps = push(caps, cnm)
+            }
+        }
+        var i = 0
+        while i < eb[id] {
+            let _ = collect_free_vars_expr(call_args[ea[id] + i], ek, es, ea, eb, ec, call_args, visible, bound, caps)
+            i += 1
+        }
+        return 0
+    }
+    return 0
+}
+
+fn lift_closures_in_expr(
+    id Int, visible List[Text], inout clo_seq Int,
+    inout ek List[Int], inout ei List[Int], inout es List[Text],
+    inout ea List[Int], inout eb List[Int], inout ec List[Int],
+    inout call_args List[Int],
+    inout sk List[Int], inout ss List[Text],
+    inout sa List[Int], inout sb List[Int], inout sc List[Int], inout sn List[Int],
+    inout fn_names List[Text], inout fn_pstart List[Int], inout fn_pcnt List[Int],
+    inout fn_rty List[Int], inout fn_body List[Int], inout fn_tcnt List[Int],
+    inout p_names List[Text], inout p_ty List[Int], inout p_inout List[Int],
+    inout p_has_min List[Int], inout p_min List[Int],
+) Int {
+    let k = ek[id]
+    if k == 4 || k == 7 {
+        let _ = lift_closures_in_expr(ea[id], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        let _ = lift_closures_in_expr(eb[id], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        return 0
+    }
+    if k == 5 || k == 11 {
+        return lift_closures_in_expr(ea[id], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+    }
+    if k == 8 {
+        let _ = lift_closures_in_expr(ea[id], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        let _ = lift_closures_in_expr(eb[id], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        let _ = lift_closures_in_expr(ec[id], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        return 0
+    }
+    if k == 6 || k == 10 {
+        var i = 0
+        while i < eb[id] {
+            let _ = lift_closures_in_expr(call_args[ea[id] + i], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+            i += 1
+        }
+        return 0
+    }
+    if k == 16 {
+        let lpstart = ea[id]
+        let lpcnt = eb[id]
+        let body_e = ec[id]
+        var bound List[Text] = []
+        var inner_vis List[Text] = []
+        var vi = 0
+        while vi < len(visible) {
+            inner_vis = push(inner_vis, visible[vi])
+            vi += 1
+        }
+        var pi = 0
+        while pi < lpcnt {
+            let pnm = es[call_args[lpstart + pi]]
+            bound = push(bound, pnm)
+            if !list_has_text(inner_vis, pnm) { inner_vis = push(inner_vis, pnm) }
+            pi += 1
+        }
+        // First lift any nested lambdas inside `body_e`
+        let _ = lift_closures_in_expr(body_e, inner_vis, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        var caps List[Text] = []
+        let _ = collect_free_vars_expr(body_e, ek, es, ea, eb, ec, call_args, visible, bound, caps)
+        let cname = "__clo_" ++ text.int_to_text(clo_seq)
+        clo_seq += 1
+        let cps = len(p_names)
+        p_names = push(p_names, "__env")
+        p_ty = push(p_ty, 0)
+        p_inout = push(p_inout, 0)
+        p_has_min = push(p_has_min, 0)
+        p_min = push(p_min, 0)
+        var p2 = 0
+        while p2 < lpcnt {
+            let pid = call_args[lpstart + p2]
+            p_names = push(p_names, es[pid])
+            p_ty = push(p_ty, ei[pid])
+            p_inout = push(p_inout, 0)
+            p_has_min = push(p_has_min, 0)
+            p_min = push(p_min, 0)
+            p2 += 1
+        }
+        var chead = -1
+        var ctail = -1
+        var ci = 0
+        while ci < len(caps) {
+            let env_ref = add_expr(ek, ei, es, ea, eb, ec, 3, 0, "__env", 0, 0, 0)
+            let load_cap = add_expr(ek, ei, es, ea, eb, ec, 11, ci + 1, "__slot__", env_ref, 0, 0)
+            let ls = add_stmt(sk, ss, sa, sb, sc, sn, 1, caps[ci], load_cap, 0, 0)
+            if chead == -1 { chead = ls } else { sn[ctail] = ls }
+            ctail = ls
+            ci += 1
+        }
+        let ret_s = add_stmt(sk, ss, sa, sb, sc, sn, 6, "", body_e, 0, 0)
+        if chead == -1 { chead = ret_s } else { sn[ctail] = ret_s }
+        fn_names = push(fn_names, cname)
+        fn_pstart = push(fn_pstart, cps)
+        fn_pcnt = push(fn_pcnt, lpcnt + 1)
+        fn_rty = push(fn_rty, 0)
+        fn_body = push(fn_body, chead)
+        fn_tcnt = push(fn_tcnt, 0)
+        let cap_start = len(call_args)
+        var ci2 = 0
+        while ci2 < len(caps) {
+            let cv_e = add_expr(ek, ei, es, ea, eb, ec, 3, 0, caps[ci2], 0, 0, 0)
+            call_args = push(call_args, cv_e)
+            ci2 += 1
+        }
+        ek[id] = 17
+        es[id] = cname
+        ea[id] = cap_start
+        eb[id] = len(caps)
+        ec[id] = 0
+        return 0
+    }
+    return 0
+}
+
+fn lift_closures_in_stmt(
+    head Int, visible List[Text], inout clo_seq Int,
+    inout ek List[Int], inout ei List[Int], inout es List[Text],
+    inout ea List[Int], inout eb List[Int], inout ec List[Int],
+    inout call_args List[Int],
+    inout sk List[Int], inout ss List[Text],
+    inout sa List[Int], inout sb List[Int], inout sc List[Int], inout sn List[Int],
+    inout fn_names List[Text], inout fn_pstart List[Int], inout fn_pcnt List[Int],
+    inout fn_rty List[Int], inout fn_body List[Int], inout fn_tcnt List[Int],
+    inout p_names List[Text], inout p_ty List[Int], inout p_inout List[Int],
+    inout p_has_min List[Int], inout p_min List[Int],
+) Int {
+    var cur = head
+    while cur != -1 {
+        let k = sk[cur]
+        if k == 1 || k == 2 || k == 6 || k == 7 || k == 10 {
+            let _ = lift_closures_in_expr(sa[cur], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        } else if k == 3 || k == 11 {
+            let _ = lift_closures_in_expr(sa[cur], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+            let _ = lift_closures_in_expr(sb[cur], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        } else if k == 4 {
+            let _ = lift_closures_in_expr(sa[cur], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+            let _ = lift_closures_in_stmt(sb[cur], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+            let _ = lift_closures_in_stmt(sc[cur], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        } else if k == 5 {
+            let _ = lift_closures_in_expr(sa[cur], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+            let _ = lift_closures_in_stmt(sb[cur], visible, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        }
+        cur = sn[cur]
+    }
+    return 0
+}
+
 pub fn compile_taut_file(src Text) Text {
     var tk List[Int] = []
     var tt List[Text] = []
@@ -1271,21 +1856,29 @@ pub fn compile_taut_file(src Text) Text {
     var fn_pcnt List[Int] = []
     var fn_rty List[Int] = []
     var fn_body List[Int] = []
+    var fn_tcnt List[Int] = []
+    var fn_rtpidx List[Int] = []
 
     var p_names List[Text] = []
     var p_ty List[Int] = []
     var p_inout List[Int] = []
     var p_has_min List[Int] = []
     var p_min List[Int] = []
+    var p_tpidx List[Int] = []
 
-    // I3: Self-hosted Type Aliases (`type Pos = Int where self >= 1`), Enums & Records!
+    // Self-hosted Type Aliases, Payload & Unit Enums, Generic Records/Fns, Consts!
     var ta_names List[Text] = []
     var ta_min List[Int] = []
+    var enum_type_names List[Text] = []
+    var enum_has_payload List[Int] = []
     var enum_names List[Text] = []
+    var enum_owners List[Text] = []
     var enum_vals List[Int] = []
     var field_names List[Text] = []
     var field_offs List[Int] = []
     var method_names List[Text] = []
+    var const_names List[Text] = []
+    var const_vals List[Int] = []
 
     var pos = 0
     while pk(tk, pos) != 0 {
@@ -1313,7 +1906,6 @@ pub fn compile_taut_file(src Text) Text {
                 }
             }
         } else if pk(tk, pos) == 57 {
-            // `@attr` / `@domain.attr(...)` attribute prefix on top-level items
             pos += 1
             if pk(tk, pos) == 1 {
                 pos += 1
@@ -1333,6 +1925,17 @@ pub fn compile_taut_file(src Text) Text {
             }
         } else if pk(tk, pos) == 11 || pk(tk, pos) == 12 || pk(tk, pos) == 58 {
             pos += 1
+        } else if pk(tk, pos) == 69 {
+            // `const NAME Int = 42`
+            pos += 1
+            let cnm = pt(tt, pos)
+            pos += 1
+            if pk(tk, pos) == 1 { let _ = parse_type_kind(tk, tt, pos) }
+            if pk(tk, pos) == 27 { pos += 1 }
+            let cv = pv(tv, pos)
+            if pk(tk, pos) == 2 { pos += 1 }
+            const_names = push(const_names, cnm)
+            const_vals = push(const_vals, cv)
         } else if pk(tk, pos) == 51 {
             // `type Positive = Int where self >= 1`
             pos += 1
@@ -1356,36 +1959,78 @@ pub fn compile_taut_file(src Text) Text {
                 }
             }
         } else if pk(tk, pos) == 53 {
-            // `enum Mode { Fast, Safe, Turbo }`
+            // `enum Shape[T] { Circle(Int), Rect(Int, Int), Empty }`
             pos += 1
-            pos += 1 // enum name
+            let ename = pt(tt, pos)
+            pos += 1
+            if pk(tk, pos) == 24 {
+                pos += 1
+                var bdepth = 1
+                while bdepth > 0 && pk(tk, pos) != 0 {
+                    if pk(tk, pos) == 24 { bdepth += 1 }
+                    else if pk(tk, pos) == 25 { bdepth -= 1 }
+                    pos += 1
+                }
+            }
+            let et_idx = len(enum_type_names)
+            enum_type_names = push(enum_type_names, ename)
+            enum_has_payload = push(enum_has_payload, 0)
             if pk(tk, pos) == 22 { pos += 1 }
             var tag_i = 0
             while pk(tk, pos) != 23 && pk(tk, pos) != 0 {
                 if pk(tk, pos) == 1 {
-                    enum_names = push(enum_names, pt(tt, pos))
+                    let vnm = pt(tt, pos)
+                    enum_names = push(enum_names, vnm)
+                    enum_owners = push(enum_owners, ename)
                     enum_vals = push(enum_vals, tag_i)
                     tag_i += 1
                     pos += 1
+                    if pk(tk, pos) == 20 {
+                        enum_has_payload[et_idx] = 1
+                        pos += 1
+                        var pdepth = 1
+                        while pdepth > 0 && pk(tk, pos) != 0 {
+                            if pk(tk, pos) == 20 { pdepth += 1 }
+                            else if pk(tk, pos) == 21 { pdepth -= 1 }
+                            pos += 1
+                        }
+                    }
+                    if pk(tk, pos) == 26 { pos += 1 }
                 } else {
                     pos += 1
                 }
             }
             if pk(tk, pos) == 23 { pos += 1 }
         } else if pk(tk, pos) == 52 {
-            // `record Point { x Int, y Int }`
+            // `record Box[T] { val T }`
             pos += 1
             pos += 1 // record name
+            if pk(tk, pos) == 24 {
+                pos += 1
+                var bdepth = 1
+                while bdepth > 0 && pk(tk, pos) != 0 {
+                    if pk(tk, pos) == 24 { bdepth += 1 }
+                    else if pk(tk, pos) == 25 { bdepth -= 1 }
+                    pos += 1
+                }
+            }
             if pk(tk, pos) == 22 { pos += 1 }
             var fidx = 0
             while pk(tk, pos) != 23 && pk(tk, pos) != 0 {
-                if pk(tk, pos) == 1 {
+                if pk(tk, pos) == 14 {
+                    pos += 1
+                    let _ = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                } else if pk(tk, pos) == 1 {
                     field_names = push(field_names, pt(tt, pos))
                     field_offs = push(field_offs, fidx)
                     fidx += 1
                     pos += 1
-                    if pk(tk, pos) == 1 {
+                    if pk(tk, pos) == 1 || pk(tk, pos) == 4 {
                         let _ = parse_type_kind(tk, tt, pos)
+                    }
+                    if pk(tk, pos) == 14 {
+                        pos += 1
+                        let _ = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
                     }
                     if pk(tk, pos) == 26 { pos += 1 }
                 } else {
@@ -1394,9 +2039,18 @@ pub fn compile_taut_file(src Text) Text {
             }
             if pk(tk, pos) == 23 { pos += 1 }
         } else if pk(tk, pos) == 65 {
-            // `impl Point { pub fn sum(self) Int { ... } }`
+            // `impl Point[T] { pub fn sum(self) Int { ... } }`
             pos += 1
             if pk(tk, pos) == 1 { pos += 1 }
+            if pk(tk, pos) == 24 {
+                pos += 1
+                var bdepth = 1
+                while bdepth > 0 && pk(tk, pos) != 0 {
+                    if pk(tk, pos) == 24 { bdepth += 1 }
+                    else if pk(tk, pos) == 25 { bdepth -= 1 }
+                    pos += 1
+                }
+            }
             if pk(tk, pos) == 22 { pos += 1 }
             while pk(tk, pos) != 23 && pk(tk, pos) != 0 {
                 if pk(tk, pos) == 11 || pk(tk, pos) == 12 {
@@ -1422,13 +2076,22 @@ pub fn compile_taut_file(src Text) Text {
                         p_inout = push(p_inout, is_io)
                         p_has_min = push(p_has_min, 0)
                         p_min = push(p_min, 0)
+                        p_tpidx = push(p_tpidx, -1)
                         pc += 1
                         if pk(tk, pos) == 26 { pos += 1 }
                     }
                     if pk(tk, pos) == 21 { pos += 1 }
                     var rty = 0
-                    if pk(tk, pos) == 1 {
+                    if pk(tk, pos) == 1 || pk(tk, pos) == 4 {
                         rty = parse_type_kind(tk, tt, pos)
+                    }
+                    while pk(tk, pos) == 67 || pk(tk, pos) == 68 {
+                        let rk = pk(tk, pos)
+                        pos += 1
+                        let re = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                        if rk == 67 {
+                            let _ = extract_req_bounds(re, ek, ei, es, ea, eb, p_names, ps, pc, p_has_min, p_min)
+                        }
                     }
                     let bh = parse_block(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn)
                     method_names = push(method_names, mname)
@@ -1437,6 +2100,8 @@ pub fn compile_taut_file(src Text) Text {
                     fn_pcnt = push(fn_pcnt, pc)
                     fn_rty = push(fn_rty, rty)
                     fn_body = push(fn_body, bh)
+                    fn_tcnt = push(fn_tcnt, 0)
+                    fn_rtpidx = push(fn_rtpidx, -1)
                 } else {
                     pos += 1
                 }
@@ -1446,6 +2111,19 @@ pub fn compile_taut_file(src Text) Text {
             pos += 1
             let fname = pt(tt, pos)
             pos += 1
+            var local_tparams List[Text] = []
+            if pk(tk, pos) == 24 {
+                pos += 1
+                while pk(tk, pos) != 25 && pk(tk, pos) != 0 {
+                    if pk(tk, pos) == 1 {
+                        local_tparams = push(local_tparams, pt(tt, pos))
+                        pos += 1
+                    } else {
+                        pos += 1
+                    }
+                }
+                if pk(tk, pos) == 25 { pos += 1 }
+            }
             if pk(tk, pos) == 20 { pos += 1 }
             let ps = len(p_names)
             var pc = 0
@@ -1456,6 +2134,8 @@ pub fn compile_taut_file(src Text) Text {
                 pos += 1
                 let raw_tname = pt(tt, pos)
                 let pt_k = parse_type_kind(tk, tt, pos)
+                var tp_i = -1
+                if list_has_text(local_tparams, raw_tname) { tp_i = 0 }
                 var hmin = 0
                 var mval = 0
                 var tai = 0
@@ -1481,13 +2161,25 @@ pub fn compile_taut_file(src Text) Text {
                 p_inout = push(p_inout, is_io)
                 p_has_min = push(p_has_min, hmin)
                 p_min = push(p_min, mval)
+                p_tpidx = push(p_tpidx, tp_i)
                 pc += 1
                 if pk(tk, pos) == 26 { pos += 1 }
             }
             if pk(tk, pos) == 21 { pos += 1 }
             var rty = 0
-            if pk(tk, pos) == 1 {
+            var rtp_i = -1
+            if pk(tk, pos) == 1 || pk(tk, pos) == 4 {
+                let raw_rname = pt(tt, pos)
+                if list_has_text(local_tparams, raw_rname) { rtp_i = 0 }
                 rty = parse_type_kind(tk, tt, pos)
+            }
+            while pk(tk, pos) == 67 || pk(tk, pos) == 68 {
+                let rk = pk(tk, pos)
+                pos += 1
+                let re = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                if rk == 67 {
+                    let _ = extract_req_bounds(re, ek, ei, es, ea, eb, p_names, ps, pc, p_has_min, p_min)
+                }
             }
             let bh = parse_block(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn)
             fn_names = push(fn_names, fname)
@@ -1495,62 +2187,180 @@ pub fn compile_taut_file(src Text) Text {
             fn_pcnt = push(fn_pcnt, pc)
             fn_rty = push(fn_rty, rty)
             fn_body = push(fn_body, bh)
+            fn_tcnt = push(fn_tcnt, len(local_tparams))
+            fn_rtpidx = push(fn_rtpidx, rtp_i)
         } else {
             pos += 1
         }
     }
 
-    // I3 Desugaring Pass: resolve enum variant tags & record field offsets directly in AST!
+    // Desugaring Pass: payload & unit enum constructors/tags, consts, record fields & methods!
     var ei_idx = 0
     while ei_idx < len(ek) {
         if ek[ei_idx] == 3 {
-            var evi = 0
-            while evi < len(enum_names) {
-                if enum_names[evi] == es[ei_idx] {
+            var cci = 0
+            while cci < len(const_names) {
+                if const_names[cci] == es[ei_idx] {
                     ek[ei_idx] = 1
-                    ei[ei_idx] = enum_vals[evi]
+                    ei[ei_idx] = const_vals[cci]
                 }
-                evi += 1
+                cci += 1
+            }
+            if ek[ei_idx] == 3 {
+                var evi = 0
+                while evi < len(enum_names) {
+                    if enum_names[evi] == es[ei_idx] {
+                        let own = enum_owners[evi]
+                        var is_pay = 0
+                        var eti = 0
+                        while eti < len(enum_type_names) {
+                            if enum_type_names[eti] == own { is_pay = enum_has_payload[eti] }
+                            eti += 1
+                        }
+                        if is_pay == 0 {
+                            ek[ei_idx] = 1
+                            ei[ei_idx] = enum_vals[evi]
+                        }
+                    }
+                    evi += 1
+                }
+            }
+        } else if ek[ei_idx] == 14 {
+            // `ENUM_TAG_EQ` emitted by `match` on enum pattern
+            let vnm = es[ei_idx]
+            let scrut_id = ea[ei_idx]
+            var tag_val = 0
+            var is_pay = 0
+            var evi2 = 0
+            while evi2 < len(enum_names) {
+                if enum_names[evi2] == vnm {
+                    tag_val = enum_vals[evi2]
+                    let own = enum_owners[evi2]
+                    var eti = 0
+                    while eti < len(enum_type_names) {
+                        if enum_type_names[eti] == own { is_pay = enum_has_payload[eti] }
+                        eti += 1
+                    }
+                }
+                evi2 += 1
+            }
+            let tag_lit = add_expr(ek, ei, es, ea, eb, ec, 1, tag_val, "", 0, 0, 0)
+            if is_pay == 1 {
+                let tag_load = add_expr(ek, ei, es, ea, eb, ec, 11, 0, "__slot__", scrut_id, 0, 0)
+                ek[ei_idx] = 4
+                es[ei_idx] = "=="
+                ea[ei_idx] = tag_load
+                eb[ei_idx] = tag_lit
+            } else {
+                ek[ei_idx] = 4
+                es[ei_idx] = "=="
+                ea[ei_idx] = scrut_id
+                eb[ei_idx] = tag_lit
             }
         } else if ek[ei_idx] == 11 {
-            var ffi = 0
-            while ffi < len(field_names) {
-                if field_names[ffi] == es[ei_idx] {
-                    ei[ei_idx] = field_offs[ffi]
+            if es[ei_idx] != "__slot__" {
+                var resolved_enum = 0
+                let recv = ea[ei_idx]
+                if ek[recv] == 3 {
+                    let rnm = es[recv]
+                    var evi3 = 0
+                    while evi3 < len(enum_names) {
+                        if enum_owners[evi3] == rnm && enum_names[evi3] == es[ei_idx] {
+                            let tag_v = enum_vals[evi3]
+                            var is_pay = 0
+                            var eti = 0
+                            while eti < len(enum_type_names) {
+                                if enum_type_names[eti] == rnm { is_pay = enum_has_payload[eti] }
+                                eti += 1
+                            }
+                            if is_pay == 1 {
+                                let t_e = add_expr(ek, ei, es, ea, eb, ec, 1, tag_v, "", 0, 0, 0)
+                                let ns = len(call_args)
+                                call_args = push(call_args, t_e)
+                                ek[ei_idx] = 10
+                                ei[ei_idx] = 1
+                                ea[ei_idx] = ns
+                                eb[ei_idx] = 1
+                                ec[ei_idx] = 0
+                            } else {
+                                ek[ei_idx] = 1
+                                ei[ei_idx] = tag_v
+                            }
+                            resolved_enum = 1
+                        }
+                        evi3 += 1
+                    }
                 }
-                ffi += 1
+                if resolved_enum == 0 {
+                    var ffi = 0
+                    while ffi < len(field_names) {
+                        if field_names[ffi] == es[ei_idx] {
+                            ei[ei_idx] = field_offs[ffi]
+                        }
+                        ffi += 1
+                    }
+                }
             }
         } else if ek[ei_idx] == 12 {
             let mnm = es[ei_idx]
-            var is_meth = 0
-            var mmi = 0
-            while mmi < len(method_names) {
-                if method_names[mmi] == mnm {
-                    is_meth = 1
+            let recv_id = ea[ei_idx]
+            var resolved_ec = 0
+            if ek[recv_id] == 3 {
+                let rnm = es[recv_id]
+                var evi4 = 0
+                while evi4 < len(enum_names) {
+                    if enum_owners[evi4] == rnm && enum_names[evi4] == mnm {
+                        let tag_v = enum_vals[evi4]
+                        let old_start = eb[ei_idx]
+                        let old_cnt = ec[ei_idx]
+                        let t_e = add_expr(ek, ei, es, ea, eb, ec, 1, tag_v, "", 0, 0, 0)
+                        let ns = len(call_args)
+                        call_args = push(call_args, t_e)
+                        var cai = 0
+                        while cai < old_cnt {
+                            call_args = push(call_args, call_args[old_start + cai])
+                            cai += 1
+                        }
+                        ek[ei_idx] = 10
+                        ei[ei_idx] = old_cnt + 1
+                        ea[ei_idx] = ns
+                        eb[ei_idx] = old_cnt + 1
+                        ec[ei_idx] = 0
+                        resolved_ec = 1
+                    }
+                    evi4 += 1
                 }
-                mmi += 1
             }
-            if is_meth == 1 {
-                let recv_id = ea[ei_idx]
-                let old_start = eb[ei_idx]
-                let old_cnt = ec[ei_idx]
-                let new_start = len(call_args)
-                call_args = push(call_args, recv_id)
-                var cai = 0
-                while cai < old_cnt {
-                    call_args = push(call_args, call_args[old_start + cai])
-                    cai += 1
+            if resolved_ec == 0 {
+                var is_meth = 0
+                var mmi = 0
+                while mmi < len(method_names) {
+                    if method_names[mmi] == mnm {
+                        is_meth = 1
+                    }
+                    mmi += 1
                 }
-                ek[ei_idx] = 6
-                es[ei_idx] = "__m__" ++ mnm
-                ea[ei_idx] = new_start
-                eb[ei_idx] = old_cnt + 1
-                ec[ei_idx] = 0
-            } else {
-                ek[ei_idx] = 6
-                ea[ei_idx] = eb[ei_idx]
-                eb[ei_idx] = ec[ei_idx]
-                ec[ei_idx] = 0
+                if is_meth == 1 {
+                    let old_start = eb[ei_idx]
+                    let old_cnt = ec[ei_idx]
+                    let new_start = len(call_args)
+                    call_args = push(call_args, recv_id)
+                    var cai = 0
+                    while cai < old_cnt {
+                        call_args = push(call_args, call_args[old_start + cai])
+                        cai += 1
+                    }
+                    ek[ei_idx] = 6
+                    es[ei_idx] = "__m__" ++ mnm
+                    ea[ei_idx] = new_start
+                    eb[ei_idx] = old_cnt + 1
+                    ec[ei_idx] = 0
+                } else {
+                    ek[ei_idx] = 6
+                    ea[ei_idx] = eb[ei_idx]
+                    eb[ei_idx] = ec[ei_idx]
+                    ec[ei_idx] = 0
+                }
             }
         }
         ei_idx += 1
@@ -1570,34 +2380,108 @@ pub fn compile_taut_file(src Text) Text {
         si_idx += 1
     }
 
-    // L0 Interval & Division-by-Zero Verification Pass
+    // Generic Function Monomorphization Pass (`fn same[T](a T, b T)` -> `same__Int`, `same__Text`)!
+    var me_idx = 0
+    while me_idx < len(ek) {
+        if ek[me_idx] == 6 {
+            let cfi = find_fn_idx(fn_names, es[me_idx])
+            if cfi >= 0 && fn_tcnt[cfi] > 0 {
+                var cty = 0
+                if ei[me_idx] == 2 {
+                    cty = 1
+                } else if ei[me_idx] == 3 {
+                    cty = 2
+                } else if ei[me_idx] == 0 && eb[me_idx] > 0 {
+                    let a0 = call_args[ea[me_idx]]
+                    if ek[a0] == 2 || (ek[a0] == 4 && es[a0] == "++") {
+                        cty = 1
+                    }
+                }
+                let sfx = if cty == 1 { "__Text" } else if cty == 2 { "__List" } else { "__Int" }
+                let mname = fn_names[cfi] ++ sfx
+                if find_fn_idx(fn_names, mname) < 0 {
+                    let ops = fn_pstart[cfi]
+                    let opc = fn_pcnt[cfi]
+                    let nps = len(p_names)
+                    var pi = 0
+                    while pi < opc {
+                        let oidx = ops + pi
+                        p_names = push(p_names, p_names[oidx])
+                        let spty = if p_tpidx[oidx] == 0 { cty } else { p_ty[oidx] }
+                        p_ty = push(p_ty, spty)
+                        p_inout = push(p_inout, p_inout[oidx])
+                        p_has_min = push(p_has_min, p_has_min[oidx])
+                        p_min = push(p_min, p_min[oidx])
+                        p_tpidx = push(p_tpidx, -1)
+                        pi += 1
+                    }
+                    let srty = if fn_rtpidx[cfi] == 0 { cty } else { fn_rty[cfi] }
+                    fn_names = push(fn_names, mname)
+                    fn_pstart = push(fn_pstart, nps)
+                    fn_pcnt = push(fn_pcnt, opc)
+                    fn_rty = push(fn_rty, srty)
+                    fn_body = push(fn_body, fn_body[cfi])
+                    fn_tcnt = push(fn_tcnt, 0)
+                    fn_rtpidx = push(fn_rtpidx, -1)
+                }
+                es[me_idx] = mname
+            }
+        }
+        me_idx += 1
+    }
+
+    // Closure Lifting Pass: lift `|x Int| ...` lambdas into top-level `__clo_N(__env, ...)` functions!
+    var clo_seq = 0
+    let pre_clo_fn_cnt = len(fn_names)
+    var cfi_i = 0
+    while cfi_i < pre_clo_fn_cnt {
+        if fn_tcnt[cfi_i] == 0 {
+            var vis List[Text] = []
+            var pi = 0
+            while pi < fn_pcnt[cfi_i] {
+                vis = push(vis, p_names[fn_pstart[cfi_i] + pi])
+                pi += 1
+            }
+            let _ = collect_stmt_locals(fn_body[cfi_i], sk, ss, sb, sc, sn, vis)
+            let _ = lift_closures_in_stmt(fn_body[cfi_i], vis, clo_seq, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, fn_rty, fn_body, fn_tcnt, p_names, p_ty, p_inout, p_has_min, p_min)
+        }
+        cfi_i += 1
+    }
+
+    // L0 Interval, Division-by-Zero & Call-Site Refinement Verification Pass
     var fi = 0
     while fi < len(fn_names) {
-        var en List[Text] = []
-        var elo List[Int] = []
-        var ehi List[Int] = []
-        var pi = 0
-        while pi < fn_pcnt[fi] {
-            let idx = fn_pstart[fi] + pi
-            if p_has_min[idx] == 1 {
-                en = push(en, p_names[idx])
-                elo = push(elo, p_min[idx])
-                ehi = push(ehi, 1000000)
+        if fn_tcnt[fi] == 0 {
+            var en List[Text] = []
+            var elo List[Int] = []
+            var ehi List[Int] = []
+            var pi = 0
+            while pi < fn_pcnt[fi] {
+                let idx = fn_pstart[fi] + pi
+                if p_has_min[idx] == 1 {
+                    en = push(en, p_names[idx])
+                    elo = push(elo, p_min[idx])
+                    ehi = push(ehi, 1000000)
+                }
+                pi += 1
             }
-            pi += 1
-        }
-        let verr = verify_stmt_list(fn_body[fi], ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, en, elo, ehi)
-        if len(verr) > 0 {
-            return "ERR:" ++ fn_names[fi] ++ ":" ++ verr
+            let verr = verify_stmt_list(fn_body[fi], ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn, fn_names, fn_pstart, fn_pcnt, p_has_min, p_min, en, elo, ehi)
+            if len(verr) > 0 {
+                return "ERR:" ++ fn_names[fi] ++ ":" ++ verr
+            }
         }
         fi += 1
     }
 
-    // Emit LLVM 22 IR for all functions
+    // Emit LLVM 22 IR for all concrete & monomorphized functions + lifted closures
     let body_buf = buf_new()
     var str_lits List[Text] = []
     var fi2 = 0
     while fi2 < len(fn_names) {
+        if fn_tcnt[fi2] > 0 {
+            fi2 += 1
+            continue
+        }
         let fname = fn_names[fi2]
         let ps = fn_pstart[fi2]
         let pc = fn_pcnt[fi2]
@@ -1657,7 +2541,25 @@ pub fn compile_taut_file(src Text) Text {
     return buf_finish(hdr)
 }
 
-// Multi-file dotted `import mod.sub` preprocessor directly in the 0%-Rust Stage-3 self-hosted compiler!
+// Multi-file dotted `import mod.sub` + selective `import mod.{sym1, sym2}` preprocessor!
+pure fn src_declares_symbol(src Text, sym Text) Bool {
+    let n = len(src)
+    let m = len(sym)
+    if m == 0 { return true }
+    var i = 0
+    while i + m <= n {
+        if str_slice(src, i, i + m) == sym {
+            let prev_ok = if i == 0 { true } else { !is_alpha(byte_at(src, i - 1) & 255) && !is_digit(byte_at(src, i - 1) & 255) }
+            let next_ok = if i + m == n { true } else { !is_alpha(byte_at(src, i + m) & 255) && !is_digit(byte_at(src, i + m) & 255) }
+            if prev_ok && next_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
 pure fn dirname_of(path Text) Text {
     var i = len(path) - 1
     while i >= 0 {
@@ -1720,6 +2622,28 @@ fn preprocess_imports_rec(src Text, base_dir Text, inout seen List[Text], depth 
                     matched_imp = 1
                 } else {
                     let full = base_dir ++ dotted_to_rel_taut(mod_clean)
+                    let isrc = sys_read_file(full)
+                    // Validate selective `import pkg.{sym1, sym2}` symbols Fail-Closed!
+                    if q < len(line) && byte_at(line, q) == 123 {
+                        var sp = q + 1
+                        while sp < len(line) && byte_at(line, sp) != 125 {
+                            while sp < len(line) && (byte_at(line, sp) == 32 || byte_at(line, sp) == 44) {
+                                sp += 1
+                            }
+                            let ss_start = sp
+                            while sp < len(line) && (is_alpha(byte_at(line, sp) & 255) || is_digit(byte_at(line, sp) & 255)) {
+                                sp += 1
+                            }
+                            if sp > ss_start {
+                                let sym = str_slice(line, ss_start, sp)
+                                if !src_declares_symbol(isrc, sym) {
+                                    return "__IMPORT_ERR__:missing symbol `" ++ sym ++ "` in module `" ++ mod_clean ++ "`"
+                                }
+                            } else if sp < len(line) && byte_at(line, sp) != 125 {
+                                sp += 1
+                            }
+                        }
+                    }
                     var already = 0
                     var si = 0
                     while si < len(seen) {
@@ -1728,9 +2652,11 @@ fn preprocess_imports_rec(src Text, base_dir Text, inout seen List[Text], depth 
                     }
                     if already == 0 {
                         seen = push(seen, full)
-                        let isrc = sys_read_file(full)
                         if len(isrc) > 0 {
                             let expanded = preprocess_imports_rec(isrc, dirname_of(full), seen, depth + 1)
+                            if len(expanded) >= 15 && str_slice(expanded, 0, 15) == "__IMPORT_ERR__:" {
+                                return expanded
+                            }
                             let _ = buf_push_str(out, expanded)
                             let _ = buf_push_str(out, "\n")
                         }
@@ -1765,6 +2691,10 @@ pub fn main() Int {
     var seen List[Text] = []
     seen = push(seen, in_path)
     let src = preprocess_imports_rec(raw_src, dirname_of(in_path), seen, 0)
+    if len(src) >= 15 && str_slice(src, 0, 15) == "__IMPORT_ERR__:" {
+        let _ = io.println("IMPORT FAIL: " ++ src)
+        return 3
+    }
     let ll = compile_taut_file(src)
     if len(ll) >= 4 && str_slice(ll, 0, 4) == "ERR:" {
         let _ = io.println("VERIFY FAIL: " ++ ll)
