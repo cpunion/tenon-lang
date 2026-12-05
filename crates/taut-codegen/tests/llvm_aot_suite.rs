@@ -10264,22 +10264,26 @@ pub fn main() Int {{
     assert!(rep.ok, "wide overflow record verify failed: {:?}", rep.diagnostics);
 
     // 1. JIT execution + zero-leak + COW check
-    let stats_before = taut_rt::perceus::snapshot_stats();
-    let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT wide overflow record");
-    let jit_val = jit.call_0("main").expect("JIT main wide overflow record");
-    let stats_after = taut_rt::perceus::snapshot_stats();
-    assert_eq!(jit_val, 116, "JIT expected 100 + 10 + 68 - 62 = 116");
-    assert!(
-        stats_after.cow_clones > stats_before.cow_clones,
-        "expected COW clone on shared 70-field overflow record (before={} after={})",
-        stats_before.cow_clones,
-        stats_after.cow_clones
-    );
-    assert_eq!(
-        stats_after.live_objects, stats_before.live_objects,
-        "JIT overflow RC bitmap leaked {} objects!",
-        stats_after.live_objects as isize - stats_before.live_objects as isize
-    );
+    {
+        let _guard = PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        taut_rt::perceus::reset_stats();
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT wide overflow record");
+        let jit_val = jit.call_0("main").expect("JIT main wide overflow record");
+        let stats_after = taut_rt::perceus::snapshot_stats();
+        assert_eq!(jit_val, 116, "JIT expected 100 + 10 + 68 - 62 = 116");
+        assert!(
+            stats_after.cow_clones > 0,
+            "expected COW clone on shared 70-field overflow record (after={})",
+            stats_after.cow_clones
+        );
+        assert_eq!(
+            stats_after.live_objects, 0,
+            "JIT overflow RC bitmap leaked {} objects!",
+            stats_after.live_objects
+        );
+    }
 
     // 2. LLVM AOT execution + zero-leak check
     let aot_bin = std::env::temp_dir().join(format!(
