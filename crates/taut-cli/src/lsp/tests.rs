@@ -1575,3 +1575,179 @@ pub fn live_edit() Int {
             live_comps
         );
     }
+
+    #[test]
+    fn lsp_counterexample_is_sanitized_and_attached_as_structured_data() {
+        let src = r#"pub record BoundedWindow {
+    lo Int
+    hi Int
+    where lo <= hi
+}
+
+pub fn widen_bad(inout w BoundedWindow, delta Int) {
+    mutate w {
+        w.lo = w.lo + delta
+    }
+}
+"#;
+        let uri = "file:///tmp/taut_lsp_cex_sanitized.taut";
+        let mut input = Vec::new();
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "taut", "version": 1, "text": src } }
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "method": "exit", "params": null
+        })));
+
+        let mut out = Vec::new();
+        let mut srv = LspServer::new();
+        assert!(srv.run_loop(&mut input.as_slice(), &mut out));
+        let msgs = read_all_messages(&out);
+
+        let diag_notif = msgs
+            .iter()
+            .find(|m| m.get("method") == Some(&json!("textDocument/publishDiagnostics")))
+            .expect("publishDiagnostics");
+        let diags = diag_notif["params"]["diagnostics"].as_array().unwrap();
+        assert!(!diags.is_empty(), "expected record invariant failure diagnostic");
+
+        let d = &diags[0];
+        let msg = d["message"].as_str().unwrap();
+        assert!(
+            msg.contains("Z3 counterexample:"),
+            "expected concrete counterexample in LSP diagnostic message, got: {}",
+            msg
+        );
+        for banned in ["__ssa_", "__len__", "__up_", "__sh_"] {
+            assert!(
+                !msg.contains(banned),
+                "internal SSA token `{}` leaked into LSP diagnostic: {}",
+                banned,
+                msg
+            );
+        }
+        let ce_obj = d["data"]["counterexample"]
+            .as_object()
+            .expect("expected structured data.counterexample object on LSP diagnostic");
+        assert!(
+            !ce_obj.is_empty(),
+            "expected non-empty structured counterexample map, got: {:?}",
+            d
+        );
+        for key in ce_obj.keys() {
+            assert!(
+                !key.starts_with("__"),
+                "internal key `{}` leaked into structured counterexample: {:?}",
+                key,
+                ce_obj
+            );
+        }
+    }
+
+    #[test]
+    fn lsp_zero_annotation_countdown_loop_shows_bounds_nsw_and_hover_summary() {
+        let src = r#"pub fn sum_reverse(xs List[Int]) Int {
+    var acc = 0
+    var i = len(xs) - 1
+    while i >= 0 {
+        acc = acc + xs[i]
+        i -= 1
+    }
+    acc
+}
+"#;
+        let uri = "file:///tmp/taut_lsp_zero_annot_countdown.taut";
+        let mut input = Vec::new();
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "taut", "version": 1, "text": src } }
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 8 } }
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/inlayHint",
+            "params": { "textDocument": { "uri": uri } }
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/codeLens",
+            "params": { "textDocument": { "uri": uri } }
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null
+        })));
+        input.extend_from_slice(&frame(&json!({
+            "jsonrpc": "2.0", "method": "exit", "params": null
+        })));
+
+        let mut out = Vec::new();
+        let mut srv = LspServer::new();
+        assert!(srv.run_loop(&mut input.as_slice(), &mut out));
+        let msgs = read_all_messages(&out);
+
+        let diag_notif = msgs
+            .iter()
+            .find(|m| m.get("method") == Some(&json!("textDocument/publishDiagnostics")))
+            .expect("publishDiagnostics");
+        assert!(
+            diag_notif["params"]["diagnostics"].as_array().unwrap().is_empty(),
+            "expected zero diagnostics on valid zero-annotation countdown loop, got: {:?}",
+            diag_notif
+        );
+
+        let hover_md = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(2)))
+            .unwrap()["result"]["contents"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(
+            hover_md.contains("Auto-proved (zero annotation)")
+                && hover_md.contains("bounds check"),
+            "expected zero-annotation auto-proved bounds summary in hover, got:\n{}",
+            hover_md
+        );
+
+        let hints = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(3)))
+            .unwrap()["result"]
+            .as_array()
+            .unwrap();
+        let fn_hint = hints
+            .iter()
+            .find(|h| h["position"]["line"] == json!(0))
+            .expect("expected function-line inlay hint");
+        let hint_lbl = fn_hint["label"].as_str().unwrap();
+        assert!(
+            hint_lbl.contains("bounds") && hint_lbl.contains("nsw"),
+            "expected bounds + nsw badges on countdown loop inlay hint, got: {}",
+            hint_lbl
+        );
+
+        let lenses = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(4)))
+            .unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            lenses.iter().any(|l| {
+                let t = l["command"]["title"].as_str().unwrap_or("");
+                t.contains("bounds check") && t.contains("nsw")
+            }),
+            "expected bounds + nsw code lens on countdown loop, got: {:?}",
+            lenses
+        );
+    }

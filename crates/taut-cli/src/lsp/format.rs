@@ -587,15 +587,103 @@ pub(super) fn format_fn_hover(f: &FnDecl, impl_target: Option<&str>, report: Opt
         out.push_str(&format!("\n\nMethod on `{}`", t));
     }
     if let Some(rep) = report {
-        let l0 = rep.proofs.iter().filter(|p| p.tier == ProofTier::L0Fast).count();
-        let l1 = rep.proofs.iter().filter(|p| p.tier == ProofTier::L1Smt).count();
-        if l0 + l1 > 0 {
+        let fn_start = f.span.start;
+        let fn_end = f.body.span.end.max(f.span.end);
+        let fn_l0 = rep
+            .proofs
+            .iter()
+            .filter(|p| {
+                p.span.file_id == f.span.file_id
+                    && p.span.start >= fn_start
+                    && p.span.start <= fn_end
+                    && p.tier == ProofTier::L0Fast
+            })
+            .count();
+        let fn_l1 = rep
+            .proofs
+            .iter()
+            .filter(|p| {
+                p.span.file_id == f.span.file_id
+                    && p.span.start >= fn_start
+                    && p.span.start <= fn_end
+                    && p.tier == ProofTier::L1Smt
+            })
+            .count();
+        let fn_bounds = rep
+            .mir
+            .proved_safe_indices
+            .iter()
+            .filter(|&&off| off >= fn_start && off <= fn_end)
+            .count();
+        let fn_no_ov = rep
+            .mir
+            .proved_no_overflow
+            .iter()
+            .filter(|&&off| off >= fn_start && off <= fn_end)
+            .count();
+        let fn_has_err = rep.diagnostics.iter().any(|d| {
+            d.span.file_id == f.span.file_id && d.span.start >= fn_start && d.span.start <= fn_end
+        });
+        let status = if fn_has_err {
+            "FAIL"
+        } else if rep.ok {
+            "PASS"
+        } else {
+            "PASS (other errors in file)"
+        };
+
+        if fn_l0 + fn_l1 > 0 {
             out.push_str(&format!(
                 "\n\n*Verification*: {} L0-fast + {} L1-Z3 proofs checked ({})",
-                l0,
-                l1,
-                if rep.ok { "PASS" } else { "FAIL" }
+                fn_l0, fn_l1, status
             ));
+        } else {
+            let mod_l0 = rep.summary.l0_fast_proofs;
+            let mod_l1 = rep.summary.l1_smt_proofs;
+            if mod_l0 + mod_l1 > 0 {
+                out.push_str(&format!(
+                    "\n\n*Verification*: {} L0-fast + {} L1-Z3 module proofs checked ({})",
+                    mod_l0,
+                    mod_l1,
+                    if rep.ok { "PASS" } else { "FAIL" }
+                ));
+            }
+        }
+
+        let mut auto_parts = Vec::new();
+        if fn_bounds > 0 {
+            auto_parts.push(format!(
+                "{} bounds check{} elided",
+                fn_bounds,
+                if fn_bounds == 1 { "" } else { "s" }
+            ));
+        }
+        if fn_no_ov > 0 {
+            auto_parts.push(format!("{} overflow-free (nsw)", fn_no_ov));
+        }
+        if fn_bounds > 0 && rep.summary.farkas_kernel_audited > 0 {
+            auto_parts.push(format!(
+                "{} Farkas kernel-audited",
+                rep.summary.farkas_kernel_audited
+            ));
+        }
+        if !auto_parts.is_empty() {
+            out.push_str(&format!(
+                "\n\n*Auto-proved (zero annotation)*: {}",
+                auto_parts.join(" · ")
+            ));
+        }
+
+        let summary_key = if let Some(t) = impl_target {
+            let base = t.split('[').next().unwrap_or(t);
+            format!("__m__{}__{}", base, f.name)
+        } else {
+            f.name.clone()
+        };
+        if let Some(fs) = rep.mir.fn_summaries.get(&summary_key) {
+            if let Some((lo, hi)) = fs.inferred_ret_interval {
+                out.push_str(&format!("\n\n*Inferred return range*: `[{}, {}]`", lo, hi));
+            }
         }
     }
     out

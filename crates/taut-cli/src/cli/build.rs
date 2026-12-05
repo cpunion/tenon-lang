@@ -320,6 +320,12 @@ fn run_polyglot_export(
         let py_proj = export_dir.join("pyproject.toml");
         fs::write(&py_proj, taut_llvm::polyglot::emit_python_pyproject(&mod_name))
             .map_err(|e| e.to_string())?;
+        let py_setup = export_dir.join("setup.py");
+        fs::write(&py_setup, taut_llvm::polyglot::emit_python_setup_py(&mod_name))
+            .map_err(|e| e.to_string())?;
+        let py_manifest = export_dir.join("MANIFEST.in");
+        fs::write(&py_manifest, taut_llvm::polyglot::emit_python_manifest_in(&mod_name))
+            .map_err(|e| e.to_string())?;
         let py_cfg = detect_python_config(None);
         if !py_cfg.includes.is_empty() {
             let mut cmd = std::process::Command::new("clang");
@@ -356,7 +362,7 @@ fn run_polyglot_export(
             }
             let gil_tag = if py_cfg.gil_disabled { " [PEP 703 No-GIL]" } else { "" };
             println!(
-                "  [python] `{}` ({} bytes native C-API `.so`{}) + `{}`",
+                "  [python] `{}` ({} bytes native C-API `.so`{}) + `{}` + PEP 517 wheel (`pyproject.toml`, `setup.py`)",
                 py_so.display(),
                 sz,
                 gil_tag,
@@ -364,7 +370,7 @@ fn run_polyglot_export(
             );
         } else {
             println!(
-                "  [python] emitted `{}` + `{}` (install python3 headers to compile `.so`)",
+                "  [python] emitted `{}` + `{}` + PEP 517 wheel (`pyproject.toml`, `setup.py`) (install python3 headers to compile `.so`)",
                 py_c.display(),
                 py_i.display()
             );
