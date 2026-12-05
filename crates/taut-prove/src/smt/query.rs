@@ -12,6 +12,7 @@ impl SmtQuery {
             premises: Vec::new(),
             goal: "true".into(),
             rlimit: 500_000,
+            speculative: false,
         }
     }
 
@@ -1371,13 +1372,21 @@ impl SmtQuery {
             };
             let goal_uses_fp = uses_fp && Self::smt_expr_uses_fp(&self.goal, &fp_syms);
             let drop_fp = uses_fp && !goal_uses_fp;
-            if drop_fp || self.premises.len() >= 8 {
+            if drop_fp || self.premises.len() >= 8 || (self.speculative && self.premises.len() >= 3) {
                 let coi = self.cone_of_influence_premises(drop_fp, &fp_syms);
                 if coi.len() < self.premises.len() {
                     let mut fast_q = self.clone();
                     fast_q.premises = coi;
-                    if fast_q.solve_rendered() == SmtOutcome::Proved {
+                    let fast_out = fast_q.solve_rendered();
+                    if fast_out == SmtOutcome::Proved {
                         return SmtOutcome::Proved;
+                    }
+                    // For optimization-only speculative queries (e.g. bounds-check elision),
+                    // if the complete transitive COI already hit Unknown or Counterexample
+                    // (without dropping FP premises), adding unrelated premises will not help
+                    // except on dead-code contradictions; skip redundant full-premise Z3 retry.
+                    if self.speculative && !drop_fp {
+                        return fast_out;
                     }
                 }
             }
@@ -1405,8 +1414,13 @@ impl SmtQuery {
         let mut outcome = run_z3(&script, &self.vars);
         // Older Z3 versions can exhaust their nonlinear budget on products of
         // provably equal tensor dimensions. Use the same tactic as MIR.
-        if matches!(outcome, SmtOutcome::Unknown(_)) && script.contains("(* ")
-            && let Some(retry) = simplified_z3_check(&script) {
+        // For speculative bounds-elision with a linear goal, skip nonlinear tactic retry on
+        // unrelated nonlinear premises (e.g. fee/hash multiplications).
+        if matches!(outcome, SmtOutcome::Unknown(_))
+            && script.contains("(* ")
+            && (!self.speculative || self.goal.contains("(* "))
+            && let Some(retry) = simplified_z3_check(&script)
+        {
             outcome = run_z3(&retry, &self.vars);
         }
         if outcome == SmtOutcome::Proved {

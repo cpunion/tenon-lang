@@ -661,7 +661,7 @@ pub(super) fn format_fn_hover(f: &FnDecl, impl_target: Option<&str>, report: Opt
         if fn_no_ov > 0 {
             auto_parts.push(format!("{} overflow-free (nsw)", fn_no_ov));
         }
-        if fn_bounds > 0 && rep.summary.farkas_kernel_audited > 0 {
+        if (fn_bounds > 0 || fn_no_ov > 0) && rep.summary.farkas_kernel_audited > 0 {
             auto_parts.push(format!(
                 "{} Farkas kernel-audited",
                 rep.summary.farkas_kernel_audited

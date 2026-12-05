@@ -82,7 +82,7 @@ impl LspServer {
                     .filter(|&&off| off >= fn_start && off <= fn_end)
                     .count();
                 let is_fip = rep.mir.fip_verified_fns.contains(fn_key);
-                let has_farkas = fn_bounds > 0 && rep.summary.farkas_kernel_audited > 0;
+                let has_farkas = (fn_bounds > 0 || fn_no_ov > 0) && rep.summary.farkas_kernel_audited > 0;
                 if fn_l0 + fn_l1 + fn_bounds + fn_no_ov > 0 || is_fip {
                     let mut parts = Vec::new();
                     if fn_l0 + fn_l1 > 0 {
@@ -302,7 +302,7 @@ impl LspServer {
                     if no_ov_proved > 0 {
                         badges.push(format!("⚡ {} nsw", no_ov_proved));
                     }
-                    if bounds_elided > 0 && rep.summary.farkas_kernel_audited > 0 {
+                    if (bounds_elided > 0 || no_ov_proved > 0) && rep.summary.farkas_kernel_audited > 0 {
                         badges.push("🛡 Farkas-audited".into());
                     }
                     if f.attrs.iter().any(|a| a.name == "gpu.kernel") {

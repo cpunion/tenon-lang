@@ -2205,6 +2205,11 @@ impl CheckerCtx {
                                                     notes: vec!["guard denominator with `if denom != 0`".into()],
                                                     counterexample: BTreeMap::new(),
                                                 });
+                                            } else {
+                                                self.proved_nonzero_divs.insert(span.start);
+                                                if let Some(rule) = self.try_audit_nonzero_div_farkas(value, env) {
+                                                    self.record_farkas_audit("`/=` denominator != 0", rule);
+                                                }
                                             }
                                         }
                                     }
@@ -2215,6 +2220,18 @@ impl CheckerCtx {
                                             let target_sk = lhs_ty.and_then(|t| self.scalar_kind_of_ty(t));
                                             if crate::mir::prove_binop_no_overflow(bop, target, value, target_sk, env) {
                                                 self.proved_no_overflow.insert(span.start);
+                                                if let Some(rule) = self.try_audit_overflow_farkas(
+                                                    bop,
+                                                    target,
+                                                    value,
+                                                    target_sk,
+                                                    env,
+                                                ) {
+                                                    self.record_farkas_audit(
+                                                        format!("overflow-free compound `{:?}` (nsw)", bop),
+                                                        rule,
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -2592,6 +2609,18 @@ impl CheckerCtx {
                                                     let target_sk = field_decl.and_then(|f| self.scalar_kind_of_ty(&f.ty));
                                                     if crate::mir::prove_binop_no_overflow(bop, target, value, target_sk, env) {
                                                         self.proved_no_overflow.insert(span.start);
+                                                        if let Some(rule) = self.try_audit_overflow_farkas(
+                                                            bop,
+                                                            target,
+                                                            value,
+                                                            target_sk,
+                                                            env,
+                                                        ) {
+                                                            self.record_farkas_audit(
+                                                                format!("overflow-free field `{:?}` (nsw)", bop),
+                                                                rule,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2924,8 +2953,11 @@ impl CheckerCtx {
                                         )
                                     {
                                         self.proved_safe_indices.insert(target.span.start);
-                                        if self.try_audit_list_bounds_farkas(&lpath, index, env) {
-                                            self.farkas_kernel_audited += 1;
+                                        if let Some(rule) = self.try_audit_list_bounds_farkas(&lpath, index, env) {
+                                            self.record_farkas_audit(
+                                                format!("in-bounds index write `{}[...]`", lpath),
+                                                rule,
+                                            );
                                         }
                                         self.proofs.push(ProofRecord {
                                             obligation: format!(

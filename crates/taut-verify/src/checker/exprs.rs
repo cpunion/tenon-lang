@@ -242,6 +242,18 @@ impl CheckerCtx {
                             && prove_binop_no_overflow(*op, left, right, l_sk.or(r_sk), env)
                         {
                             self.proved_no_overflow.insert(expr.span.start);
+                            if let Some(rule) = self.try_audit_overflow_farkas(
+                                *op,
+                                left,
+                                right,
+                                l_sk.or(r_sk),
+                                env,
+                            ) {
+                                self.record_farkas_audit(
+                                    format!("overflow-free `{:?}` (nsw)", op),
+                                    rule,
+                                );
+                            }
                         }
                     }
                     BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
@@ -340,6 +352,9 @@ impl CheckerCtx {
                         };
                         if matches!(env.check_predicate(&ne_zero, None), L0Result::Proved) {
                             self.proved_nonzero_divs.insert(expr.span.start);
+                            if let Some(rule) = self.try_audit_nonzero_div_farkas(right, env) {
+                                self.record_farkas_audit("division denominator != 0", rule);
+                            }
                             self.proofs.push(ProofRecord {
                                 obligation: "division denominator != 0".into(),
                                 tier: ProofTier::L0Fast,
@@ -356,6 +371,9 @@ impl CheckerCtx {
                         }
                     } else {
                         self.proved_nonzero_divs.insert(expr.span.start);
+                        if let Some(rule) = self.try_audit_nonzero_div_farkas(right, env) {
+                            self.record_farkas_audit("division denominator != 0 (elided)", rule);
+                        }
                         self.proofs.push(ProofRecord {
                             obligation: "division denominator != 0 (elided)".into(),
                             tier: ProofTier::L0Fast,
@@ -822,19 +840,19 @@ impl CheckerCtx {
                                 None,
                             )
                             .is_ok();
-                            let ok_hi = taut_prove::proof_kernel::verify_kernel_rule(
-                                &taut_prove::proof_kernel::KernelRule::FarkasUnsat {
-                                    constraints: vec![
-                                        taut_prove::proof_kernel::FarkasLinearLe { terms: vec![("idx".into(), 1)], rhs: hi },
-                                        taut_prove::proof_kernel::FarkasLinearLe { terms: vec![("idx".into(), -1)], rhs: -n },
-                                    ],
-                                    multipliers: vec![1, 1],
-                                },
-                                None,
-                            )
-                            .is_ok();
+                            let upper_rule = taut_prove::proof_kernel::KernelRule::FarkasUnsat {
+                                constraints: vec![
+                                    taut_prove::proof_kernel::FarkasLinearLe { terms: vec![("idx".into(), 1)], rhs: hi },
+                                    taut_prove::proof_kernel::FarkasLinearLe { terms: vec![("idx".into(), -1)], rhs: -n },
+                                ],
+                                multipliers: vec![1, 1],
+                            };
+                            let ok_hi = taut_prove::proof_kernel::verify_kernel_rule(&upper_rule, None).is_ok();
                             if ok_lo && ok_hi {
-                                self.farkas_kernel_audited += 1;
+                                self.record_farkas_audit(
+                                    format!("array index in bounds 0..{} (elided)", len),
+                                    upper_rule,
+                                );
                             }
                         }
                         self.proofs.push(ProofRecord {
@@ -853,8 +871,14 @@ impl CheckerCtx {
                             smt_premises,
                         ) {
                             self.proved_safe_indices.insert(expr.span.start);
-                            if self.try_audit_list_bounds_farkas(&lpath, index, env) {
-                                self.farkas_kernel_audited += 1;
+                            if let Some(rule) = self.try_audit_list_bounds_farkas(&lpath, index, env) {
+                                self.record_farkas_audit(
+                                    format!(
+                                        "list index `{}[...]` in bounds `0 <= idx < len({})`",
+                                        lpath, lpath
+                                    ),
+                                    rule,
+                                );
                             }
                             self.proofs.push(ProofRecord {
                                 obligation: format!(

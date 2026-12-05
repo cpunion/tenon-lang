@@ -412,13 +412,27 @@ pub fn verify_kernel_cert(cert: &KernelProofCert, cert_dir: Option<&Path>) -> Re
     Ok(())
 }
 
-/// Builds a self-contained `KernelProofBundle` from recorded `ProofRecord`s and exported `.smt2` certs.
-pub fn build_kernel_proof_bundle(
+/// Builds a self-contained `KernelProofBundle` from recorded `ProofRecord`s, exported `.smt2` certs,
+/// and concrete in-process `FarkasUnsat` / algebraic `KernelRule` witnesses.
+pub fn build_kernel_proof_bundle_with_witnesses(
     proofs: &[ProofRecord],
     smt_certs: &[ExportedProofCert],
+    witnesses: &[(String, KernelRule)],
 ) -> KernelProofBundle {
     let mut certs = Vec::new();
     let mut next_id = 1usize;
+
+    for (obligation, rule) in witnesses {
+        if verify_kernel_rule(rule, None).is_ok() {
+            certs.push(KernelProofCert::new(
+                next_id,
+                obligation.clone(),
+                "L0-FarkasKernel".into(),
+                vec![rule.clone()],
+            ));
+            next_id += 1;
+        }
+    }
 
     for sc in smt_certs {
         let prefix = &sc.sha256[..12.min(sc.sha256.len())];
@@ -477,21 +491,39 @@ pub fn build_kernel_proof_bundle(
     }
 }
 
-/// Exports `kernel_proofs.json` into `dir` alongside SMT-LIB2 certificates.
-pub fn export_kernel_proof_bundle(
+/// Builds a self-contained `KernelProofBundle` from recorded `ProofRecord`s and exported `.smt2` certs.
+pub fn build_kernel_proof_bundle(
+    proofs: &[ProofRecord],
+    smt_certs: &[ExportedProofCert],
+) -> KernelProofBundle {
+    build_kernel_proof_bundle_with_witnesses(proofs, smt_certs, &[])
+}
+
+/// Exports `kernel_proofs.json` into `dir` alongside SMT-LIB2 certificates (including real Farkas witnesses).
+pub fn export_kernel_proof_bundle_with_witnesses(
     dir: &Path,
     proofs: &[ProofRecord],
     smt_certs: &[ExportedProofCert],
+    witnesses: &[(String, KernelRule)],
 ) -> Result<usize, String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create proof dir `{}`: {}", dir.display(), e))?;
-    let bundle = build_kernel_proof_bundle(proofs, smt_certs);
+    let bundle = build_kernel_proof_bundle_with_witnesses(proofs, smt_certs, witnesses);
     let count = bundle.count;
     let json = serde_json::to_string_pretty(&bundle)
         .map_err(|e| format!("failed to serialize kernel proof bundle: {}", e))?;
     std::fs::write(dir.join("kernel_proofs.json"), json)
         .map_err(|e| format!("failed to write kernel_proofs.json: {}", e))?;
     Ok(count)
+}
+
+/// Exports `kernel_proofs.json` into `dir` alongside SMT-LIB2 certificates.
+pub fn export_kernel_proof_bundle(
+    dir: &Path,
+    proofs: &[ProofRecord],
+    smt_certs: &[ExportedProofCert],
+) -> Result<usize, String> {
+    export_kernel_proof_bundle_with_witnesses(dir, proofs, smt_certs, &[])
 }
 
 /// Audits `kernel_proofs.json` inside `dir` using ONLY the minimal in-process Rust kernel (zero external binaries).
