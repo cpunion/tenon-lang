@@ -20,10 +20,33 @@
 #  define TAUT_UNLIKELY(x)              (x)
 #  define TAUT_NOINLINE                 __declspec(noinline)
 #  define TAUT_ATOMIC_LOAD64(p)         ((int64_t)_InterlockedCompareExchange64((volatile long long*)(p), 0, 0))
-#  define TAUT_ATOMIC_STORE64(p, v)     ((void)_InterlockedExchange64((volatile long long*)(p), (long long)(v)))
-#  define TAUT_ATOMIC_ADD64(p, v)       ((int64_t)(_InterlockedExchangeAdd64((volatile long long*)(p), (long long)(v)) + (long long)(v)))
-#  define TAUT_ATOMIC_SUB64(p, v)       ((int64_t)(_InterlockedExchangeAdd64((volatile long long*)(p), -(long long)(v)) - (long long)(v)))
-#  define TAUT_ATOMIC_FETCH_SUB64(p, v) ((int64_t)_InterlockedExchangeAdd64((volatile long long*)(p), -(long long)(v)))
+#  if defined(_M_IX86)
+static __inline long long taut_msvc_x86_xchg64(volatile long long* p, long long v) {
+    long long old = _InterlockedCompareExchange64(p, 0, 0);
+    for (;;) {
+        long long prev = _InterlockedCompareExchange64(p, v, old);
+        if (prev == old) return old;
+        old = prev;
+    }
+}
+static __inline long long taut_msvc_x86_xadd64(volatile long long* p, long long d) {
+    long long old = _InterlockedCompareExchange64(p, 0, 0);
+    for (;;) {
+        long long prev = _InterlockedCompareExchange64(p, old + d, old);
+        if (prev == old) return old;
+        old = prev;
+    }
+}
+#    define TAUT_ATOMIC_STORE64(p, v)     ((void)taut_msvc_x86_xchg64((volatile long long*)(p), (long long)(v)))
+#    define TAUT_ATOMIC_ADD64(p, v)       ((int64_t)(taut_msvc_x86_xadd64((volatile long long*)(p), (long long)(v)) + (long long)(v)))
+#    define TAUT_ATOMIC_SUB64(p, v)       ((int64_t)(taut_msvc_x86_xadd64((volatile long long*)(p), -(long long)(v)) - (long long)(v)))
+#    define TAUT_ATOMIC_FETCH_SUB64(p, v) ((int64_t)taut_msvc_x86_xadd64((volatile long long*)(p), -(long long)(v)))
+#  else
+#    define TAUT_ATOMIC_STORE64(p, v)     ((void)_InterlockedExchange64((volatile long long*)(p), (long long)(v)))
+#    define TAUT_ATOMIC_ADD64(p, v)       ((int64_t)(_InterlockedExchangeAdd64((volatile long long*)(p), (long long)(v)) + (long long)(v)))
+#    define TAUT_ATOMIC_SUB64(p, v)       ((int64_t)(_InterlockedExchangeAdd64((volatile long long*)(p), -(long long)(v)) - (long long)(v)))
+#    define TAUT_ATOMIC_FETCH_SUB64(p, v) ((int64_t)_InterlockedExchangeAdd64((volatile long long*)(p), -(long long)(v)))
+#  endif
 #else
 #  define TAUT_LIKELY(x)                __builtin_expect(!!(x), 1)
 #  define TAUT_UNLIKELY(x)              __builtin_expect(!!(x), 0)
