@@ -1,0 +1,55 @@
+// std/collections/cyclic_graph_test.taut — Adversarial tests for dynamic cyclic graphs,
+// ABA generational handle safety, edge compaction, `phase(g)` read-only traversal, and zero leaks.
+
+import std.collections.store
+import std.collections.cyclic_graph as cg
+
+@test
+fn cyclic_graph_handles_cycles_aba_and_compaction() {
+    var g = cg.CyclicGraph.new()
+    let a = g.add_node(10)
+    let b = g.add_node(20)
+    let c = g.add_node(30)
+
+    // Create 3-cycle A -> B -> C -> A, 2-cycle A <-> B, and self-loop A -> A
+    assert g.add_edge(a, b)
+    assert g.add_edge(b, c)
+    assert g.add_edge(c, a)
+    assert g.add_edge(b, a)
+    assert g.add_edge(a, a)
+    assert g.node_count() == 3
+    assert g.edge_count() == 5
+
+    // Read-only traversal inside lexical `phase(g)` block
+    var sum_before = 0
+    phase(g) {
+        sum_before = g.sum_2hop_from(a, 8)
+    }
+    assert sum_before > 0
+
+    // Delete B while A and C hold incoming cyclic edges to B
+    assert g.remove_node(b)
+    assert !g.is_valid(b)
+    assert g.get_or(b, -999) == -999
+    assert !g.remove_node(b)
+
+    // Reuse B's physical slot with new node D (ABA test: old handle `b` must STILL be rejected!)
+    let d = g.add_node(999)
+    assert cg.node_slot(d) == cg.node_slot(b)
+    assert cg.node_gen(d) > cg.node_gen(b)
+    assert !g.is_valid(b)
+    assert g.is_valid(d)
+    assert g.get_or(d, -1) == 999
+
+    // Stale edge A -> B must NOT resolve to D (999)!
+    var sum_after = 0
+    phase(g) {
+        sum_after = g.sum_2hop_from(a, 8)
+    }
+    // Only A -> A (10 + 10 + 10*3 = 50) should contribute (B's stale edge skipped!)
+    assert sum_after == 50
+
+    // Compact A's stale edge back to freelist
+    let pruned = g.compact_node_edges(a)
+    assert pruned == 1
+}

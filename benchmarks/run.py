@@ -44,6 +44,7 @@ BENCHMARKS = [
     ("14_binary_heap", "300k MinHeap Priority Queue ops"),
     ("15_ordered_map", "100k Balanced OrderedMap (AVL/BTree)"),
     ("16_pod_record_vec", "500k Flat POD Record List push+5x scan"),
+    ("17_cyclic_graph_churn", "40k Dynamic Cyclic Graph (120k churn + 2-hop phase walk)"),
 ]
 
 LANGS = ["c", "rust", "go", "taut"]
