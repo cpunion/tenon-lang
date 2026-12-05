@@ -174,6 +174,51 @@ impl CheckerCtx {
                 let r_int = self.is_int_ty(&rt);
                 let l_sk = self.scalar_kind_of_ty(&lt);
                 let r_sk = self.scalar_kind_of_ty(&rt);
+                let l_simd = taut_syntax::layout::SimdKind::from_type_expr(&lt);
+                let r_simd = taut_syntax::layout::SimdKind::from_type_expr(&rt);
+                if (l_simd.is_some() || r_simd.is_some())
+                    && matches!(
+                        op,
+                        BinOp::Add
+                            | BinOp::Sub
+                            | BinOp::Mul
+                            | BinOp::Div
+                            | BinOp::Mod
+                            | BinOp::BitAnd
+                            | BinOp::BitOr
+                            | BinOp::BitXor
+                            | BinOp::Shl
+                            | BinOp::Shr
+                    )
+                {
+                    if l_simd != r_simd {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0205".into(),
+                            message: format!(
+                                "cannot mix `{}` and `{}` in SIMD expression",
+                                lt.display_name(),
+                                rt.display_name()
+                            ),
+                            span: expr.span,
+                            notes: vec!["both operands must have the same SIMD vector type".into()],
+                            counterexample: BTreeMap::new(),
+                        });
+                    } else if let Some(sk) = l_simd {
+                        if sk.binop_builtin(*op).is_none() && user_op_method.is_none() {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0205".into(),
+                                message: format!(
+                                    "operator `{:?}` is not supported on SIMD type `{}`",
+                                    op,
+                                    sk.canonical_name()
+                                ),
+                                span: expr.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
+                } else {
                 match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                         if (l_float && r_int)
@@ -277,6 +322,7 @@ impl CheckerCtx {
                         }
                     }
                     _ => {}
+                }
                 }
                 if matches!(op, BinOp::Div | BinOp::Mod) && !l_float && !r_float && user_op_method.is_none() {
                     let denom = env.eval_abs_int(right, None);

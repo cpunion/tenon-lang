@@ -795,7 +795,7 @@ impl LspServer {
             "Int", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
             "ISize", "USize", "Float", "Float16", "BFloat16", "Float32", "Float64", "Bool", "Text", "Bytes", "BytesSlice",
             "List", "Map", "Option", "Result", "Store", "Channel", "Mutex", "AtomicInt", "Ptr",
-            "MutPtr", "Float16x8", "Float32x4", "Float64x4", "Int32x4", "Int64x4", "UInt8x16",
+            "MutPtr", "Float16x8", "Float32x4", "Float32x8", "Float64x4", "Int32x4", "Int64x4", "UInt8x16",
             "Tensor", "Matrix", "Tensor3D", "Tensor4D", "Shape",
         ] {
             if seen.insert(ty.into()) {

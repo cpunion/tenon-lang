@@ -1,0 +1,119 @@
+import std.simd.simd
+
+@test
+fn simd_first_class_operators_across_all_vector_types() {
+    let a4 = simd_f32x4_new(1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32)
+    let b4 = simd_f32x4_new(5.0 as Float32, 6.0 as Float32, 7.0 as Float32, 8.0 as Float32)
+    let c4 = (a4 + b4) * simd_f32x4_splat(2.0 as Float32) - a4
+    // lanes: (6*2-1)=11, (8*2-2)=14, (10*2-3)=17, (12*2-4)=20 -> sum = 62
+    assert c4.reduce_sum() == 62.0 as Float32
+
+    let d4 = simd_f64x4_new(10.0, 20.0, 30.0, 40.0)
+    let e4 = simd_f64x4_splat(2.0)
+    assert (d4 / e4).reduce_sum() == 50.0
+
+    let i4 = simd_i32x4_new(1 as Int32, 2 as Int32, 3 as Int32, 4 as Int32)
+    let j4 = simd_i32x4_splat(3 as Int32)
+    assert (i4 * j4 + j4).reduce_sum() == 42 as Int32
+
+    let l4 = simd_i64x4_new(10, 20, 30, 40)
+    let m4 = simd_i64x4_splat(5)
+    assert ((l4 - m4) * m4).reduce_sum() == 400
+
+    let u1 = simd_u8x16_splat(0xAA as UInt8)
+    let u2 = simd_u8x16_splat(0x55 as UInt8)
+    let ux = u1 ^ u2
+    assert ux.reduce_sum() == 16 * 255
+}
+
+@test
+fn simd_f32x8_arithmetic_fma_load_dot_select() {
+    let xs = [
+        1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32,
+        5.0 as Float32, 6.0 as Float32, 7.0 as Float32, 8.0 as Float32,
+        9.0 as Float32, 10.0 as Float32
+    ]
+    let v = simd.f32x8_load(xs, 0)
+    assert v.lane(0) == 1.0 as Float32
+    assert v.lane(7) == 8.0 as Float32
+    assert v.reduce_sum() == 36.0 as Float32
+
+    // Partial tail load zero-pads OOB lanes cleanly
+    let tail = simd.f32x8_load(xs, 8)
+    assert tail.lane(0) == 9.0 as Float32
+    assert tail.lane(1) == 10.0 as Float32
+    assert tail.lane(2) == 0.0 as Float32
+    assert tail.reduce_sum() == 19.0 as Float32
+
+    let lo = simd_f32x4_new(1.0 as Float32, 1.0 as Float32, 1.0 as Float32, 1.0 as Float32)
+    let hi = simd_f32x4_new(2.0 as Float32, 2.0 as Float32, 2.0 as Float32, 2.0 as Float32)
+    let w = simd.f32x8_from_halves(lo, hi)
+    // dot([1..8], [1,1,1,1, 2,2,2,2]) = (1+2+3+4) + 2*(5+6+7+8) = 10 + 52 = 62
+    assert v.dot(w) == 62.0 as Float32
+
+    let fma_v = v.fma(w, simd.f32x8_splat(1.0 as Float32))
+    assert fma_v.reduce_sum() == 70.0 as Float32
+
+    // Lane select: even lanes (0b01010101 = 85) from v, odd lanes from w
+    let sel = v.select(85, w)
+    // lanes: [1, 1, 3, 1, 5, 2, 7, 2] -> sum = 22
+    assert sel.reduce_sum() == 22.0 as Float32
+
+    // First-class operators on Float32x8
+    assert ((v + w) - w).reduce_sum() == 36.0 as Float32
+}
+
+@test
+fn simd_bytes_masks_and_u8x16_shuffle() {
+    let s = "012345\"789\\bcdef"
+    let m_quote = simd.text_cmpeq_mask16(s, 0, 34)
+    assert m_quote == (1 << 6)
+    assert ctz(m_quote) == 6
+
+    let m_bs = simd.text_cmpeq_mask16(s, 0, 92)
+    assert m_bs == (1 << 10)
+
+    let v = simd.u8x16_load_text(s, 0)
+    assert v.cmpeq_mask(34) == (1 << 6)
+    assert v.cmpeq_vec_mask(simd_u8x16_splat(92 as UInt8)) == (1 << 10)
+
+    // Control byte check (< 32)
+    var ctrl = bytes_filled(16, 128)
+    ctrl = bytes_set(ctrl, 3, 10)
+    ctrl = bytes_set(ctrl, 11, 254)
+    assert simd.bytes_cmpeq_mask16(ctrl, 0, 128) == (65535 ^ (1 << 3) ^ (1 << 11))
+    assert simd.bytes_cmplt_mask16(ctrl, 0, 32) == (1 << 3)
+    assert simd.bytes_cmpgt_mask16(ctrl, 0, 200) == (1 << 11)
+    assert simd.u8x16_load_bytes(ctrl, 0).cmplt_mask(32) == (1 << 3)
+
+    // OOB returns 0 safely
+    assert simd.bytes_cmpeq_mask16(ctrl, 1, 128) == 0
+    assert simd.bytes_cmpeq_mask16(ctrl, -1, 128) == 0
+
+    // 16-byte lookup table shuffle
+    let tbl = simd.u8x16_load_text("ABCDEFGHIJKLMNOP", 0)
+    var idx_b = bytes_filled(16, 255)
+    idx_b = bytes_set(idx_b, 0, 15)
+    idx_b = bytes_set(idx_b, 1, 0)
+    idx_b = bytes_set(idx_b, 2, 7)
+    let idxs = simd.u8x16_load_bytes(idx_b, 0)
+    let shuf = tbl.shuffle(idxs)
+    assert shuf.lane(0) == 80 as UInt8
+    assert shuf.lane(1) == 65 as UInt8
+    assert shuf.lane(2) == 72 as UInt8
+    assert shuf.lane(3) == 0 as UInt8
+}
+
+@test
+fn simd_f32x4_and_f64x4_load_and_select() {
+    let fs = [1.5, 2.5, 3.5, 4.5, 5.5]
+    let vf = simd.f64x4_load(fs, 0)
+    assert vf.reduce_sum() == 12.0
+    let vft = simd.f64x4_load(fs, 3)
+    assert vft.lane(0) == 4.5
+    assert vft.lane(1) == 5.5
+    assert vft.lane(2) == 0.0
+    let sel = vf.select(5, simd_f64x4_splat(10.0))
+    // mask 0b0101 -> [1.5, 10.0, 3.5, 10.0] = 25.0
+    assert sel.reduce_sum() == 25.0
+}

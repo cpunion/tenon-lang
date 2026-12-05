@@ -315,6 +315,27 @@ impl JitProgram {
         jit_builder.symbol("taut_simd_u8x16_set_lane", systems::taut_simd_u8x16_set_lane as *const u8);
         jit_builder.symbol("taut_simd_u8x16_binop", systems::taut_simd_u8x16_binop as *const u8);
         jit_builder.symbol("taut_simd_u8x16_reduce_sum", systems::taut_simd_u8x16_reduce_sum as *const u8);
+        jit_builder.symbol("taut_simd_bytes_cmpeq_mask16", systems::taut_simd_bytes_cmpeq_mask16 as *const u8);
+        jit_builder.symbol("taut_simd_bytes_cmplt_mask16", systems::taut_simd_bytes_cmplt_mask16 as *const u8);
+        jit_builder.symbol("taut_simd_bytes_cmpgt_mask16", systems::taut_simd_bytes_cmpgt_mask16 as *const u8);
+        jit_builder.symbol("taut_simd_u8x16_load_bytes", systems::taut_simd_u8x16_load_bytes as *const u8);
+        jit_builder.symbol("taut_simd_u8x16_cmpeq_mask", systems::taut_simd_u8x16_cmpeq_mask as *const u8);
+        jit_builder.symbol("taut_simd_u8x16_cmpeq_vec_mask", systems::taut_simd_u8x16_cmpeq_vec_mask as *const u8);
+        jit_builder.symbol("taut_simd_u8x16_cmplt_mask", systems::taut_simd_u8x16_cmplt_mask as *const u8);
+        jit_builder.symbol("taut_simd_u8x16_shuffle", systems::taut_simd_u8x16_shuffle as *const u8);
+        jit_builder.symbol("taut_simd_f32x4_load", systems::taut_simd_f32x4_load as *const u8);
+        jit_builder.symbol("taut_simd_f64x4_load", systems::taut_simd_f64x4_load as *const u8);
+        jit_builder.symbol("taut_simd_f32x4_select", systems::taut_simd_f32x4_select as *const u8);
+        jit_builder.symbol("taut_simd_f64x4_select", systems::taut_simd_f64x4_select as *const u8);
+        jit_builder.symbol("taut_simd_f32x8_splat", systems::taut_simd_f32x8_splat as *const u8);
+        jit_builder.symbol("taut_simd_f32x8_from_halves", systems::taut_simd_f32x8_from_halves as *const u8);
+        jit_builder.symbol("taut_simd_f32x8_load", systems::taut_simd_f32x8_load as *const u8);
+        jit_builder.symbol("taut_simd_f32x8_lane", systems::taut_simd_f32x8_lane as *const u8);
+        jit_builder.symbol("taut_simd_f32x8_binop", systems::taut_simd_f32x8_binop as *const u8);
+        jit_builder.symbol("taut_simd_f32x8_fma", systems::taut_simd_f32x8_fma as *const u8);
+        jit_builder.symbol("taut_simd_f32x8_reduce_sum", systems::taut_simd_f32x8_reduce_sum as *const u8);
+        jit_builder.symbol("taut_simd_f32x8_dot", systems::taut_simd_f32x8_dot as *const u8);
+        jit_builder.symbol("taut_simd_f32x8_select", systems::taut_simd_f32x8_select as *const u8);
 
         // Register dynamic C `extern "C"` symbols via dlsym / lazy `@ffi.link` dlopen!
         let mut extern_fns: BTreeMap<String, ExternFnDecl> = BTreeMap::new();

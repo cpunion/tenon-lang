@@ -1849,6 +1849,7 @@ impl<'a> LlvmFnGen<'a> {
         match resolve_alias_ty(ty, self.alias_bases) {
             TypeExpr::Named { name, .. } => match name.as_str() {
                 "Float64x4" => Some(("<4 x double>", 32, 18)),
+                "Float32x8" => Some(("<8 x float>", 32, 18)),
                 "Int64x4" => Some(("<4 x i64>", 32, 18)),
                 "Float32x4" => Some(("<4 x float>", 16, 17)),
                 "Float16x8" => Some(("<8 x half>", 16, 17)),
@@ -1858,6 +1859,177 @@ impl<'a> LlvmFnGen<'a> {
             },
             _ => None,
         }
+    }
+
+    /// Zero-alloc direct 16-byte SIMD comparison bitmask on `Text` or `Bytes` (`pred`: "eq", "ult", "ugt").
+    fn emit_simd_bytes_cmp_mask16(
+        &mut self,
+        buf: &str,
+        off: &str,
+        target: &str,
+        pred: &str,
+    ) -> String {
+        self.slot_id += 1;
+        let rslot = format!("%sbmask_{}", self.slot_id);
+        self.entry_allocas
+            .push_str(&format!("  {} = alloca i64, align 8\n", rslot));
+        let chk_l = self.fresh_lbl("sbmask_chk");
+        let ok_l = self.fresh_lbl("sbmask_ok");
+        let oob_l = self.fresh_lbl("sbmask_oob");
+        let end_l = self.fresh_lbl("sbmask_end");
+        let nz = self.fresh_tmp();
+        let ge0 = self.fresh_tmp();
+        let pre_ok = self.fresh_tmp();
+        let base = self.fresh_tmp();
+        let lp = self.fresh_tmp();
+        let len_v = self.fresh_tmp();
+        let end_off = self.fresh_tmp();
+        let in_b = self.fresh_tmp();
+        let data = self.fresh_tmp();
+        let ep = self.fresh_tmp();
+        let vec = self.fresh_tmp();
+        let t8 = self.fresh_tmp();
+        let s0 = self.fresh_tmp();
+        let splat = self.fresh_tmp();
+        let cmp = self.fresh_tmp();
+        let m16 = self.fresh_tmp();
+        let m64 = self.fresh_tmp();
+        let out = self.fresh_tmp();
+        self.code.push_str(&format!(
+            "  {} = icmp ne i64 {}, 0\n  {} = icmp sge i64 {}, 0\n  {} = and i1 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = add i64 {}, 16\n  {} = icmp ule i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = getelementptr inbounds i8, ptr {}, i64 {}\n  {} = load <16 x i8>, ptr {}, align 1\n  {} = trunc i64 {} to i8\n  {} = insertelement <16 x i8> undef, i8 {}, i32 0\n  {} = shufflevector <16 x i8> {}, <16 x i8> undef, <16 x i32> zeroinitializer\n  {} = icmp {} <16 x i8> {}, {}\n  {} = bitcast <16 x i1> {} to i16\n  {} = zext i16 {} to i64\n  store i64 {}, ptr {}, align 8\n  br label %{}\n{}:\n  store i64 0, ptr {}, align 8\n  br label %{}\n{}:\n  {} = load i64, ptr {}, align 8\n",
+            nz, buf, ge0, off, pre_ok, nz, ge0, pre_ok, chk_l, oob_l,
+            chk_l, base, buf, lp, base, len_v, lp, end_off, off, in_b, end_off, len_v, in_b, ok_l, oob_l,
+            ok_l, data, base, ep, data, off, vec, ep, t8, target, s0, t8, splat, s0, cmp, pred, vec, splat, m16, cmp, m64, m16, m64, rslot, end_l,
+            oob_l, rslot, end_l,
+            end_l, out, rslot
+        ));
+        out
+    }
+
+    /// Loads `lanes` contiguous elements of size `elem_bytes` from a Taut `Text`/`Bytes`/`List`
+    /// starting at element index `off` directly into an LLVM vector SSA register (`vec_ty`),
+    /// with a zero-overhead full-vector fast path and safe zero-padded partial/OOB fallback.
+    fn emit_simd_mem_load_reg(
+        &mut self,
+        buf: &str,
+        off: &str,
+        vec_ty: &str,
+        lanes: usize,
+        elem_bytes: usize,
+        align: usize,
+    ) -> String {
+        self.slot_id += 1;
+        let rslot = format!("%sload_{}", self.slot_id);
+        self.entry_allocas
+            .push_str(&format!("  {} = alloca {}, align {}\n", rslot, vec_ty, align.max(8)));
+        let chk_l = self.fresh_lbl("sload_chk");
+        let full_l = self.fresh_lbl("sload_full");
+        let tail_chk_l = self.fresh_lbl("sload_tchk");
+        let tail_l = self.fresh_lbl("sload_tail");
+        let oob_l = self.fresh_lbl("sload_oob");
+        let end_l = self.fresh_lbl("sload_end");
+        let nz = self.fresh_tmp();
+        let ge0 = self.fresh_tmp();
+        let pre_ok = self.fresh_tmp();
+        let base = self.fresh_tmp();
+        let lp = self.fresh_tmp();
+        let len_v = self.fresh_tmp();
+        let end_off = self.fresh_tmp();
+        let full_ok = self.fresh_tmp();
+        let data = self.fresh_tmp();
+        let boff = self.fresh_tmp();
+        let ep = self.fresh_tmp();
+        let fv = self.fresh_tmp();
+        let has_tail = self.fresh_tmp();
+        let avail = self.fresh_tmp();
+        let abytes = self.fresh_tmp();
+        let tdata = self.fresh_tmp();
+        let tboff = self.fresh_tmp();
+        let tep = self.fresh_tmp();
+        let out = self.fresh_tmp();
+        self.code.push_str(&format!(
+            "  {} = icmp ne i64 {}, 0\n  {} = icmp sge i64 {}, 0\n  {} = and i1 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = add i64 {}, {}\n  {} = icmp ule i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n  {} = getelementptr inbounds i8, ptr {}, i64 {}\n  {} = load {}, ptr {}, align {}\n  store {} {}, ptr {}, align {}\n  br label %{}\n{}:\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  store {} zeroinitializer, ptr {}, align {}\n  {} = sub i64 {}, {}\n  {} = mul i64 {}, {}\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n  {} = getelementptr inbounds i8, ptr {}, i64 {}\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n  br label %{}\n{}:\n  store {} zeroinitializer, ptr {}, align {}\n  br label %{}\n{}:\n  {} = load {}, ptr {}, align {}\n",
+            nz, buf, ge0, off, pre_ok, nz, ge0, pre_ok, chk_l, oob_l,
+            chk_l, base, buf, lp, base, len_v, lp, end_off, off, lanes, full_ok, end_off, len_v, full_ok, full_l, tail_chk_l,
+            full_l, data, base, boff, off, elem_bytes, ep, data, boff, fv, vec_ty, ep, align, vec_ty, fv, rslot, align.max(8), end_l,
+            tail_chk_l, has_tail, off, len_v, has_tail, tail_l, oob_l,
+            tail_l, vec_ty, rslot, align.max(8), avail, len_v, off, abytes, avail, elem_bytes, tdata, base, tboff, off, elem_bytes, tep, tdata, tboff, rslot, tep, abytes, end_l,
+            oob_l, vec_ty, rslot, align.max(8), end_l,
+            end_l, out, vec_ty, rslot, align.max(8)
+        ));
+        out
+    }
+
+    fn emit_simd_float_binop_reg(
+        &mut self,
+        va: &str,
+        vb: &str,
+        op_expr: &Expr,
+        vec_ty: &str,
+        intrinsic_suffix: &str,
+        temps: &mut Vec<String>,
+    ) -> Result<String, String> {
+        let op_const = match &op_expr.kind {
+            ExprKind::Int(n) => Some(*n),
+            _ => None,
+        };
+        let res = self.fresh_tmp();
+        match op_const {
+            Some(0) => self.code.push_str(&format!("  {} = fadd {} {}, {}\n", res, vec_ty, va, vb)),
+            Some(1) => self.code.push_str(&format!("  {} = fsub {} {}, {}\n", res, vec_ty, va, vb)),
+            Some(2) => self.code.push_str(&format!("  {} = fmul {} {}, {}\n", res, vec_ty, va, vb)),
+            Some(3) => self.code.push_str(&format!("  {} = fdiv {} {}, {}\n", res, vec_ty, va, vb)),
+            Some(4) => self.code.push_str(&format!(
+                "  {} = call {} @llvm.minnum.{}({} {}, {} {})\n",
+                res, vec_ty, intrinsic_suffix, vec_ty, va, vec_ty, vb
+            )),
+            Some(_) => self.code.push_str(&format!(
+                "  {} = call {} @llvm.maxnum.{}({} {}, {} {})\n",
+                res, vec_ty, intrinsic_suffix, vec_ty, va, vec_ty, vb
+            )),
+            None => {
+                let opv = self.lower_expr_borrowed(op_expr, temps)?;
+                let r0 = self.fresh_tmp();
+                let r1 = self.fresh_tmp();
+                let r2 = self.fresh_tmp();
+                let r3 = self.fresh_tmp();
+                let r4 = self.fresh_tmp();
+                let r5 = self.fresh_tmp();
+                let c0 = self.fresh_tmp();
+                let c1 = self.fresh_tmp();
+                let c2 = self.fresh_tmp();
+                let c3 = self.fresh_tmp();
+                let c4 = self.fresh_tmp();
+                let s1 = self.fresh_tmp();
+                let s2 = self.fresh_tmp();
+                let s3 = self.fresh_tmp();
+                let s4 = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = fadd {} {}, {}\n  {} = fsub {} {}, {}\n  {} = fmul {} {}, {}\n  {} = fdiv {} {}, {}\n  {} = call {} @llvm.minnum.{}({} {}, {} {})\n  {} = call {} @llvm.maxnum.{}({} {}, {} {})\n  {} = icmp eq i64 {}, 0\n  {} = icmp eq i64 {}, 1\n  {} = icmp eq i64 {}, 2\n  {} = icmp eq i64 {}, 3\n  {} = icmp eq i64 {}, 4\n  {} = select i1 {}, {} {}, {} {}\n  {} = select i1 {}, {} {}, {} {}\n  {} = select i1 {}, {} {}, {} {}\n  {} = select i1 {}, {} {}, {} {}\n  {} = select i1 {}, {} {}, {} {}\n",
+                    r0, vec_ty, va, vb, r1, vec_ty, va, vb, r2, vec_ty, va, vb, r3, vec_ty, va, vb,
+                    r4, vec_ty, intrinsic_suffix, vec_ty, va, vec_ty, vb,
+                    r5, vec_ty, intrinsic_suffix, vec_ty, va, vec_ty, vb,
+                    c0, opv, c1, opv, c2, opv, c3, opv, c4, opv,
+                    s1, c4, vec_ty, r4, vec_ty, r5,
+                    s2, c3, vec_ty, r3, vec_ty, s1,
+                    s3, c2, vec_ty, r2, vec_ty, s2,
+                    s4, c1, vec_ty, r1, vec_ty, s3,
+                    res, c0, vec_ty, r0, vec_ty, s4
+                ));
+            }
+        }
+        Ok(res)
+    }
+
+    fn emit_simd_select_reg(&mut self, mask: &str, va: &str, vb: &str, vec_ty: &str, lanes: usize) -> String {
+        let mt = self.fresh_tmp();
+        let mv = self.fresh_tmp();
+        let res = self.fresh_tmp();
+        self.code.push_str(&format!(
+            "  {} = trunc i64 {} to i{}\n  {} = bitcast i{} {} to <{} x i1>\n  {} = select <{} x i1> {}, {} {}, {} {}\n",
+            mt, mask, lanes, mv, lanes, mt, lanes, res, lanes, mv, vec_ty, va, vec_ty, vb
+        ));
+        res
     }
 
     /// Evaluates a SIMD vector expression directly into an LLVM vector SSA register (`<4 x double>`, etc.)
@@ -2051,6 +2223,144 @@ impl<'a> LlvmFnGen<'a> {
                         ));
                         return Ok(vs);
                     }
+                    ("simd_u8x16_load_bytes", "<16 x i8>") if args.len() == 2 => {
+                        let buf = self.lower_expr_borrowed(&args[0].value, temps)?;
+                        let off = self.lower_expr_borrowed(&args[1].value, temps)?;
+                        return Ok(self.emit_simd_mem_load_reg(&buf, &off, "<16 x i8>", 16, 1, 1));
+                    }
+                    ("simd_f32x4_load", "<4 x float>") if args.len() == 2 => {
+                        let xs = self.lower_expr_borrowed(&args[0].value, temps)?;
+                        let off = self.lower_expr_borrowed(&args[1].value, temps)?;
+                        return Ok(self.emit_simd_mem_load_reg(&xs, &off, "<4 x float>", 4, 4, 4));
+                    }
+                    ("simd_f64x4_load", "<4 x double>") if args.len() == 2 => {
+                        let xs = self.lower_expr_borrowed(&args[0].value, temps)?;
+                        let off = self.lower_expr_borrowed(&args[1].value, temps)?;
+                        return Ok(self.emit_simd_mem_load_reg(&xs, &off, "<4 x double>", 4, 8, 8));
+                    }
+                    ("simd_f32x8_splat", "<8 x float>") if args.len() == 1 => {
+                        let raw = self.lower_expr_borrowed(&args[0].value, temps)?;
+                        let t = self.fresh_tmp();
+                        let f = self.fresh_tmp();
+                        let v0 = self.fresh_tmp();
+                        let vs = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = trunc i64 {} to i32\n  {} = bitcast i32 {} to float\n  {} = insertelement <8 x float> undef, float {}, i32 0\n  {} = shufflevector <8 x float> {}, <8 x float> undef, <8 x i32> zeroinitializer\n",
+                            t, raw, f, t, v0, f, vs, v0
+                        ));
+                        return Ok(vs);
+                    }
+                    ("simd_f32x8_from_halves", "<8 x float>") if args.len() == 2 => {
+                        let vlo = self.lower_simd_vec_reg(&args[0].value, "<4 x float>", 16, temps)?;
+                        let vhi = self.lower_simd_vec_reg(&args[1].value, "<4 x float>", 16, temps)?;
+                        let v8 = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = shufflevector <4 x float> {}, <4 x float> {}, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n",
+                            v8, vlo, vhi
+                        ));
+                        return Ok(v8);
+                    }
+                    ("simd_f32x8_load", "<8 x float>") if args.len() == 2 => {
+                        let xs = self.lower_expr_borrowed(&args[0].value, temps)?;
+                        let off = self.lower_expr_borrowed(&args[1].value, temps)?;
+                        return Ok(self.emit_simd_mem_load_reg(&xs, &off, "<8 x float>", 8, 4, 4));
+                    }
+                    ("simd_f32x4_binop", "<4 x float>") if args.len() == 3 => {
+                        let va = self.lower_simd_vec_reg(&args[0].value, "<4 x float>", 16, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[1].value, "<4 x float>", 16, temps)?;
+                        return self.emit_simd_float_binop_reg(&va, &vb, &args[2].value, "<4 x float>", "v4f32", temps);
+                    }
+                    ("simd_f64x4_binop", "<4 x double>") if args.len() == 3 => {
+                        let va = self.lower_simd_vec_reg(&args[0].value, "<4 x double>", 32, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[1].value, "<4 x double>", 32, temps)?;
+                        return self.emit_simd_float_binop_reg(&va, &vb, &args[2].value, "<4 x double>", "v4f64", temps);
+                    }
+                    ("simd_f32x8_binop", "<8 x float>") if args.len() == 3 => {
+                        let va = self.lower_simd_vec_reg(&args[0].value, "<8 x float>", 32, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[1].value, "<8 x float>", 32, temps)?;
+                        return self.emit_simd_float_binop_reg(&va, &vb, &args[2].value, "<8 x float>", "v8f32", temps);
+                    }
+                    ("simd_f32x4_fma", "<4 x float>") if args.len() == 3 => {
+                        let va = self.lower_simd_vec_reg(&args[0].value, "<4 x float>", 16, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[1].value, "<4 x float>", 16, temps)?;
+                        let vc = self.lower_simd_vec_reg(&args[2].value, "<4 x float>", 16, temps)?;
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call <4 x float> @llvm.fma.v4f32(<4 x float> {}, <4 x float> {}, <4 x float> {})\n",
+                            res, va, vb, vc
+                        ));
+                        return Ok(res);
+                    }
+                    ("simd_f64x4_fma", "<4 x double>") if args.len() == 3 => {
+                        let va = self.lower_simd_vec_reg(&args[0].value, "<4 x double>", 32, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[1].value, "<4 x double>", 32, temps)?;
+                        let vc = self.lower_simd_vec_reg(&args[2].value, "<4 x double>", 32, temps)?;
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call <4 x double> @llvm.fma.v4f64(<4 x double> {}, <4 x double> {}, <4 x double> {})\n",
+                            res, va, vb, vc
+                        ));
+                        return Ok(res);
+                    }
+                    ("simd_f32x8_fma", "<8 x float>") if args.len() == 3 => {
+                        let va = self.lower_simd_vec_reg(&args[0].value, "<8 x float>", 32, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[1].value, "<8 x float>", 32, temps)?;
+                        let vc = self.lower_simd_vec_reg(&args[2].value, "<8 x float>", 32, temps)?;
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call <8 x float> @llvm.fma.v8f32(<8 x float> {}, <8 x float> {}, <8 x float> {})\n",
+                            res, va, vb, vc
+                        ));
+                        return Ok(res);
+                    }
+                    ("simd_f32x4_select", "<4 x float>") if args.len() == 3 => {
+                        let m = self.lower_expr_borrowed(&args[0].value, temps)?;
+                        let va = self.lower_simd_vec_reg(&args[1].value, "<4 x float>", 16, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[2].value, "<4 x float>", 16, temps)?;
+                        return Ok(self.emit_simd_select_reg(&m, &va, &vb, "<4 x float>", 4));
+                    }
+                    ("simd_f64x4_select", "<4 x double>") if args.len() == 3 => {
+                        let m = self.lower_expr_borrowed(&args[0].value, temps)?;
+                        let va = self.lower_simd_vec_reg(&args[1].value, "<4 x double>", 32, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[2].value, "<4 x double>", 32, temps)?;
+                        return Ok(self.emit_simd_select_reg(&m, &va, &vb, "<4 x double>", 4));
+                    }
+                    ("simd_f32x8_select", "<8 x float>") if args.len() == 3 => {
+                        let m = self.lower_expr_borrowed(&args[0].value, temps)?;
+                        let va = self.lower_simd_vec_reg(&args[1].value, "<8 x float>", 32, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[2].value, "<8 x float>", 32, temps)?;
+                        return Ok(self.emit_simd_select_reg(&m, &va, &vb, "<8 x float>", 8));
+                    }
+                    ("simd_i32x4_binop", "<4 x i32>") if args.len() == 3 => {
+                        let va = self.lower_simd_vec_reg(&args[0].value, "<4 x i32>", 16, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[1].value, "<4 x i32>", 16, temps)?;
+                        if let ExprKind::Int(op) = &args[2].value.kind {
+                            let res = self.fresh_tmp();
+                            let ins = match op { 0 => "add", 1 => "sub", _ => "mul" };
+                            self.code.push_str(&format!("  {} = {} <4 x i32> {}, {}\n", res, ins, va, vb));
+                            return Ok(res);
+                        }
+                    }
+                    ("simd_i64x4_binop", "<4 x i64>") if args.len() == 3 => {
+                        let va = self.lower_simd_vec_reg(&args[0].value, "<4 x i64>", 32, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[1].value, "<4 x i64>", 32, temps)?;
+                        if let ExprKind::Int(op) = &args[2].value.kind {
+                            let res = self.fresh_tmp();
+                            let ins = match op { 0 => "add", 1 => "sub", _ => "mul" };
+                            self.code.push_str(&format!("  {} = {} <4 x i64> {}, {}\n", res, ins, va, vb));
+                            return Ok(res);
+                        }
+                    }
+                    ("simd_u8x16_binop", "<16 x i8>") if args.len() == 3 => {
+                        let va = self.lower_simd_vec_reg(&args[0].value, "<16 x i8>", 16, temps)?;
+                        let vb = self.lower_simd_vec_reg(&args[1].value, "<16 x i8>", 16, temps)?;
+                        if let ExprKind::Int(op) = &args[2].value.kind {
+                            let res = self.fresh_tmp();
+                            let ins = match op { 0 => "add", 1 => "sub", _ => "xor" };
+                            self.code.push_str(&format!("  {} = {} <16 x i8> {}, {}\n", res, ins, va, vb));
+                            return Ok(res);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2087,16 +2397,6 @@ impl<'a> LlvmFnGen<'a> {
                 obj, bytes, di, obj, dp, di
             ));
             (obj, dp)
-        };
-        let load_vec = |cg: &mut Self, h: &str, vty: &str| -> String {
-            let di = cg.fresh_tmp();
-            let dp = cg.fresh_tmp();
-            let v = cg.fresh_tmp();
-            cg.code.push_str(&format!(
-                "  {} = call i64 @__tn_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n  {} = load {}, ptr {}, align 8\n",
-                di, h, dp, di, v, vty, dp
-            ));
-            v
         };
 
         let out = match fname {
@@ -2533,9 +2833,8 @@ impl<'a> LlvmFnGen<'a> {
                 obj
             }
             "simd_u8x16_lane" if args.len() == 2 => {
-                let vh = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let v = self.lower_simd_vec_reg(&args[0].value, "<16 x i8>", 16, &mut temps)?;
                 let idx = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
-                let v = load_vec(self, &vh, "<16 x i8>");
                 let i32x = self.fresh_tmp();
                 let el = self.fresh_tmp();
                 let ex = self.fresh_tmp();
@@ -2561,10 +2860,8 @@ impl<'a> LlvmFnGen<'a> {
                 uniq
             }
             "simd_u8x16_binop" if args.len() == 3 => {
-                let ah = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                let bh = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
-                let va = load_vec(self, &ah, "<16 x i8>");
-                let vb = load_vec(self, &bh, "<16 x i8>");
+                let va = self.lower_simd_vec_reg(&args[0].value, "<16 x i8>", 16, &mut temps)?;
+                let vb = self.lower_simd_vec_reg(&args[1].value, "<16 x i8>", 16, &mut temps)?;
                 let (obj, dp) = alloc_vec(self, 16);
                 let op_const = match &args[2].value.kind {
                     ExprKind::Int(n) => Some(*n),
@@ -2593,8 +2890,7 @@ impl<'a> LlvmFnGen<'a> {
                 obj
             }
             "simd_u8x16_reduce_sum" if args.len() == 1 => {
-                let vh = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                let v = load_vec(self, &vh, "<16 x i8>");
+                let v = self.lower_simd_vec_reg(&args[0].value, "<16 x i8>", 16, &mut temps)?;
                 let ext = self.fresh_tmp();
                 // Zero-extend <16 x i8> -> <16 x i32> so sum doesn't wrap at 255!
                 let sum32 = self.fresh_tmp();
@@ -2615,6 +2911,242 @@ impl<'a> LlvmFnGen<'a> {
                     sum32, acc, sum64, sum32
                 ));
                 sum64
+            }
+            "simd_bytes_cmpeq_mask16" if args.len() == 3 => {
+                let buf = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let off = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let tgt = self.lower_expr_borrowed(&args[2].value, &mut temps)?;
+                self.emit_simd_bytes_cmp_mask16(&buf, &off, &tgt, "eq")
+            }
+            "simd_bytes_cmplt_mask16" if args.len() == 3 => {
+                let buf = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let off = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let bnd = self.lower_expr_borrowed(&args[2].value, &mut temps)?;
+                self.emit_simd_bytes_cmp_mask16(&buf, &off, &bnd, "ult")
+            }
+            "simd_bytes_cmpgt_mask16" if args.len() == 3 => {
+                let buf = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let off = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let bnd = self.lower_expr_borrowed(&args[2].value, &mut temps)?;
+                self.emit_simd_bytes_cmp_mask16(&buf, &off, &bnd, "ugt")
+            }
+            "simd_u8x16_load_bytes" if args.len() == 2 => {
+                let buf = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let off = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let vec = self.emit_simd_mem_load_reg(&buf, &off, "<16 x i8>", 16, 1, 1);
+                let (obj, dp) = alloc_vec(self, 16);
+                self.code.push_str(&format!("  store <16 x i8> {}, ptr {}, align 8\n", vec, dp));
+                obj
+            }
+            "simd_u8x16_cmpeq_mask" if args.len() == 2 => {
+                let v = self.lower_simd_vec_reg(&args[0].value, "<16 x i8>", 16, &mut temps)?;
+                let tgt = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let t8 = self.fresh_tmp();
+                let s0 = self.fresh_tmp();
+                let splat = self.fresh_tmp();
+                let cmp = self.fresh_tmp();
+                let m16 = self.fresh_tmp();
+                let m64 = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = trunc i64 {} to i8\n  {} = insertelement <16 x i8> undef, i8 {}, i32 0\n  {} = shufflevector <16 x i8> {}, <16 x i8> undef, <16 x i32> zeroinitializer\n  {} = icmp eq <16 x i8> {}, {}\n  {} = bitcast <16 x i1> {} to i16\n  {} = zext i16 {} to i64\n",
+                    t8, tgt, s0, t8, splat, s0, cmp, v, splat, m16, cmp, m64, m16
+                ));
+                m64
+            }
+            "simd_u8x16_cmpeq_vec_mask" if args.len() == 2 => {
+                let va = self.lower_simd_vec_reg(&args[0].value, "<16 x i8>", 16, &mut temps)?;
+                let vb = self.lower_simd_vec_reg(&args[1].value, "<16 x i8>", 16, &mut temps)?;
+                let cmp = self.fresh_tmp();
+                let m16 = self.fresh_tmp();
+                let m64 = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = icmp eq <16 x i8> {}, {}\n  {} = bitcast <16 x i1> {} to i16\n  {} = zext i16 {} to i64\n",
+                    cmp, va, vb, m16, cmp, m64, m16
+                ));
+                m64
+            }
+            "simd_u8x16_cmplt_mask" if args.len() == 2 => {
+                let v = self.lower_simd_vec_reg(&args[0].value, "<16 x i8>", 16, &mut temps)?;
+                let bnd = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let t8 = self.fresh_tmp();
+                let s0 = self.fresh_tmp();
+                let splat = self.fresh_tmp();
+                let cmp = self.fresh_tmp();
+                let m16 = self.fresh_tmp();
+                let m64 = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = trunc i64 {} to i8\n  {} = insertelement <16 x i8> undef, i8 {}, i32 0\n  {} = shufflevector <16 x i8> {}, <16 x i8> undef, <16 x i32> zeroinitializer\n  {} = icmp ult <16 x i8> {}, {}\n  {} = bitcast <16 x i1> {} to i16\n  {} = zext i16 {} to i64\n",
+                    t8, bnd, s0, t8, splat, s0, cmp, v, splat, m16, cmp, m64, m16
+                ));
+                m64
+            }
+            "simd_u8x16_shuffle" if args.len() == 2 => {
+                let vt = self.lower_simd_vec_reg(&args[0].value, "<16 x i8>", 16, &mut temps)?;
+                let vi = self.lower_simd_vec_reg(&args[1].value, "<16 x i8>", 16, &mut temps)?;
+                self.slot_id += 1;
+                let tslot = format!("%stbl_{}", self.slot_id);
+                self.entry_allocas
+                    .push_str(&format!("  {} = alloca <16 x i8>, align 16\n", tslot));
+                self.code.push_str(&format!("  store <16 x i8> {}, ptr {}, align 16\n", vt, tslot));
+                let mut acc = "zeroinitializer".to_string();
+                for lane in 0..16 {
+                    let idx8 = self.fresh_tmp();
+                    let inb = self.fresh_tmp();
+                    let safe_idx = self.fresh_tmp();
+                    let idx64 = self.fresh_tmp();
+                    let ep = self.fresh_tmp();
+                    let val = self.fresh_tmp();
+                    let sel = self.fresh_tmp();
+                    let nxt = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = extractelement <16 x i8> {}, i32 {}\n  {} = icmp ult i8 {}, 16\n  {} = select i1 {}, i8 {}, i8 0\n  {} = zext i8 {} to i64\n  {} = getelementptr inbounds i8, ptr {}, i64 {}\n  {} = load i8, ptr {}, align 1\n  {} = select i1 {}, i8 {}, i8 0\n  {} = insertelement <16 x i8> {}, i8 {}, i32 {}\n",
+                        idx8, vi, lane, inb, idx8, safe_idx, inb, idx8, idx64, safe_idx, ep, tslot, idx64, val, ep, sel, inb, val, nxt, acc, sel, lane
+                    ));
+                    acc = nxt;
+                }
+                let (obj, dp) = alloc_vec(self, 16);
+                self.code.push_str(&format!("  store <16 x i8> {}, ptr {}, align 8\n", acc, dp));
+                obj
+            }
+            "simd_f32x4_load" if args.len() == 2 => {
+                let xs = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let off = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let vec = self.emit_simd_mem_load_reg(&xs, &off, "<4 x float>", 4, 4, 4);
+                let (obj, dp) = alloc_vec(self, 16);
+                self.code.push_str(&format!("  store <4 x float> {}, ptr {}, align 8\n", vec, dp));
+                obj
+            }
+            "simd_f64x4_load" if args.len() == 2 => {
+                let xs = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let off = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let vec = self.emit_simd_mem_load_reg(&xs, &off, "<4 x double>", 4, 8, 8);
+                let (obj, dp) = alloc_vec(self, 32);
+                self.code.push_str(&format!("  store <4 x double> {}, ptr {}, align 8\n", vec, dp));
+                obj
+            }
+            "simd_f32x4_select" if args.len() == 3 => {
+                let m = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let va = self.lower_simd_vec_reg(&args[1].value, "<4 x float>", 16, &mut temps)?;
+                let vb = self.lower_simd_vec_reg(&args[2].value, "<4 x float>", 16, &mut temps)?;
+                let res = self.emit_simd_select_reg(&m, &va, &vb, "<4 x float>", 4);
+                let (obj, dp) = alloc_vec(self, 16);
+                self.code.push_str(&format!("  store <4 x float> {}, ptr {}, align 8\n", res, dp));
+                obj
+            }
+            "simd_f64x4_select" if args.len() == 3 => {
+                let m = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let va = self.lower_simd_vec_reg(&args[1].value, "<4 x double>", 32, &mut temps)?;
+                let vb = self.lower_simd_vec_reg(&args[2].value, "<4 x double>", 32, &mut temps)?;
+                let res = self.emit_simd_select_reg(&m, &va, &vb, "<4 x double>", 4);
+                let (obj, dp) = alloc_vec(self, 32);
+                self.code.push_str(&format!("  store <4 x double> {}, ptr {}, align 8\n", res, dp));
+                obj
+            }
+            "simd_f32x8_splat" if args.len() == 1 => {
+                let raw = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let t = self.fresh_tmp();
+                let f = self.fresh_tmp();
+                let v0 = self.fresh_tmp();
+                let vs = self.fresh_tmp();
+                let (obj, dp) = alloc_vec(self, 32);
+                self.code.push_str(&format!(
+                    "  {} = trunc i64 {} to i32\n  {} = bitcast i32 {} to float\n  {} = insertelement <8 x float> undef, float {}, i32 0\n  {} = shufflevector <8 x float> {}, <8 x float> undef, <8 x i32> zeroinitializer\n  store <8 x float> {}, ptr {}, align 8\n",
+                    t, raw, f, t, v0, f, vs, v0, vs, dp
+                ));
+                obj
+            }
+            "simd_f32x8_from_halves" if args.len() == 2 => {
+                let vlo = self.lower_simd_vec_reg(&args[0].value, "<4 x float>", 16, &mut temps)?;
+                let vhi = self.lower_simd_vec_reg(&args[1].value, "<4 x float>", 16, &mut temps)?;
+                let v8 = self.fresh_tmp();
+                let (obj, dp) = alloc_vec(self, 32);
+                self.code.push_str(&format!(
+                    "  {} = shufflevector <4 x float> {}, <4 x float> {}, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n  store <8 x float> {}, ptr {}, align 8\n",
+                    v8, vlo, vhi, v8, dp
+                ));
+                obj
+            }
+            "simd_f32x8_load" if args.len() == 2 => {
+                let xs = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let off = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let vec = self.emit_simd_mem_load_reg(&xs, &off, "<8 x float>", 8, 4, 4);
+                let (obj, dp) = alloc_vec(self, 32);
+                self.code.push_str(&format!("  store <8 x float> {}, ptr {}, align 8\n", vec, dp));
+                obj
+            }
+            "simd_f32x8_lane" if args.len() == 2 => {
+                let v = self.lower_simd_vec_reg(&args[0].value, "<8 x float>", 32, &mut temps)?;
+                let idx = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                let i32x = self.fresh_tmp();
+                let f = self.fresh_tmp();
+                let b = self.fresh_tmp();
+                let z = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = trunc i64 {} to i32\n  {} = extractelement <8 x float> {}, i32 {}\n  {} = bitcast float {} to i32\n  {} = zext i32 {} to i64\n",
+                    i32x, idx, f, v, i32x, b, f, z, b
+                ));
+                z
+            }
+            "simd_f32x8_binop" if args.len() == 3 => {
+                let va = self.lower_simd_vec_reg(&args[0].value, "<8 x float>", 32, &mut temps)?;
+                let vb = self.lower_simd_vec_reg(&args[1].value, "<8 x float>", 32, &mut temps)?;
+                let res = self.emit_simd_float_binop_reg(&va, &vb, &args[2].value, "<8 x float>", "v8f32", &mut temps)?;
+                let (obj, dp) = alloc_vec(self, 32);
+                self.code.push_str(&format!("  store <8 x float> {}, ptr {}, align 8\n", res, dp));
+                obj
+            }
+            "simd_f32x8_fma" if args.len() == 3 => {
+                let va = self.lower_simd_vec_reg(&args[0].value, "<8 x float>", 32, &mut temps)?;
+                let vb = self.lower_simd_vec_reg(&args[1].value, "<8 x float>", 32, &mut temps)?;
+                let vc = self.lower_simd_vec_reg(&args[2].value, "<8 x float>", 32, &mut temps)?;
+                let (obj, dp) = alloc_vec(self, 32);
+                let res = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = call <8 x float> @llvm.fma.v8f32(<8 x float> {}, <8 x float> {}, <8 x float> {})\n  store <8 x float> {}, ptr {}, align 8\n",
+                    res, va, vb, vc, res, dp
+                ));
+                obj
+            }
+            "simd_f32x8_reduce_sum" if args.len() == 1 => {
+                let v = self.lower_simd_vec_reg(&args[0].value, "<8 x float>", 32, &mut temps)?;
+                let sum = self.fresh_tmp();
+                let b = self.fresh_tmp();
+                let z = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = call float @llvm.vector.reduce.fadd.v8f32(float -0.0, <8 x float> {})\n  {} = bitcast float {} to i32\n  {} = zext i32 {} to i64\n",
+                    sum, v, b, sum, z, b
+                ));
+                z
+            }
+            "simd_f32x8_dot" if args.len() == 2 => {
+                let va = self.lower_simd_vec_reg(&args[0].value, "<8 x float>", 32, &mut temps)?;
+                let vb = self.lower_simd_vec_reg(&args[1].value, "<8 x float>", 32, &mut temps)?;
+                let prod = self.fresh_tmp();
+                let lo4 = self.fresh_tmp();
+                let hi4 = self.fresh_tmp();
+                let p4 = self.fresh_tmp();
+                let lo2 = self.fresh_tmp();
+                let hi2 = self.fresh_tmp();
+                let p2 = self.fresh_tmp();
+                let e0 = self.fresh_tmp();
+                let e1 = self.fresh_tmp();
+                let sum = self.fresh_tmp();
+                let b = self.fresh_tmp();
+                let z = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = fmul <8 x float> {}, {}\n  {} = shufflevector <8 x float> {}, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n  {} = shufflevector <8 x float> {}, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n  {} = fadd <4 x float> {}, {}\n  {} = shufflevector <4 x float> {}, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n  {} = shufflevector <4 x float> {}, <4 x float> poison, <2 x i32> <i32 2, i32 3>\n  {} = fadd <2 x float> {}, {}\n  {} = extractelement <2 x float> {}, i32 0\n  {} = extractelement <2 x float> {}, i32 1\n  {} = fadd float {}, {}\n  {} = bitcast float {} to i32\n  {} = zext i32 {} to i64\n",
+                    prod, va, vb, lo4, prod, hi4, prod, p4, lo4, hi4, lo2, p4, hi2, p4, p2, lo2, hi2, e0, p2, e1, p2, sum, e0, e1, b, sum, z, b
+                ));
+                z
+            }
+            "simd_f32x8_select" if args.len() == 3 => {
+                let m = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                let va = self.lower_simd_vec_reg(&args[1].value, "<8 x float>", 32, &mut temps)?;
+                let vb = self.lower_simd_vec_reg(&args[2].value, "<8 x float>", 32, &mut temps)?;
+                let res = self.emit_simd_select_reg(&m, &va, &vb, "<8 x float>", 8);
+                let (obj, dp) = alloc_vec(self, 32);
+                self.code.push_str(&format!("  store <8 x float> {}, ptr {}, align 8\n", res, dp));
+                obj
             }
             _ => return Ok(None),
         };

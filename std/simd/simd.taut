@@ -1,5 +1,57 @@
 // Taut Standard Library — Hardware SIMD Vectors
-// Compiles to native LLVM `<4 x float>`, `<4 x double>`, `<4 x i32>`, `<4 x i64>`, `<16 x i8>` IR in AOT.
+// Compiles to native LLVM `<4 x float>`, `<8 x float>`, `<4 x double>`, `<4 x i32>`, `<4 x i64>`, `<16 x i8>` IR in AOT.
+
+pub pure fn bytes_cmpeq_mask16(buf Bytes, off Int, target Int) Int {
+    simd_bytes_cmpeq_mask16(buf, off, target)
+}
+
+pub pure fn bytes_cmplt_mask16(buf Bytes, off Int, bound Int) Int {
+    simd_bytes_cmplt_mask16(buf, off, bound)
+}
+
+pub pure fn bytes_cmpgt_mask16(buf Bytes, off Int, bound Int) Int {
+    simd_bytes_cmpgt_mask16(buf, off, bound)
+}
+
+pub pure fn text_cmpeq_mask16(s Text, off Int, target Int) Int {
+    simd_bytes_cmpeq_mask16(s, off, target)
+}
+
+pub pure fn text_cmplt_mask16(s Text, off Int, bound Int) Int {
+    simd_bytes_cmplt_mask16(s, off, bound)
+}
+
+pub pure fn text_cmpgt_mask16(s Text, off Int, bound Int) Int {
+    simd_bytes_cmpgt_mask16(s, off, bound)
+}
+
+pub pure fn f32x4_load(xs List[Float32], off Int) Float32x4 {
+    simd_f32x4_load(xs, off)
+}
+
+pub pure fn f32x8_load(xs List[Float32], off Int) Float32x8 {
+    simd_f32x8_load(xs, off)
+}
+
+pub pure fn f32x8_splat(v Float32) Float32x8 {
+    simd_f32x8_splat(v)
+}
+
+pub pure fn f32x8_from_halves(lo Float32x4, hi Float32x4) Float32x8 {
+    simd_f32x8_from_halves(lo, hi)
+}
+
+pub pure fn f64x4_load(xs List[Float], off Int) Float64x4 {
+    simd_f64x4_load(xs, off)
+}
+
+pub pure fn u8x16_load_bytes(buf Bytes, off Int) UInt8x16 {
+    simd_u8x16_load_bytes(buf, off)
+}
+
+pub pure fn u8x16_load_text(s Text, off Int) UInt8x16 {
+    simd_u8x16_load_bytes(s, off)
+}
 
 impl Float32x4 {
     pub pure fn lane(self, idx Int) Float32 {
@@ -34,12 +86,62 @@ impl Float32x4 {
         simd_f32x4_fma(self, b, c)
     }
 
+    pub pure fn select(self, mask Int, other Float32x4) Float32x4 {
+        simd_f32x4_select(mask, self, other)
+    }
+
     pub pure fn reduce_sum(self) Float32 {
         simd_f32x4_reduce_sum(self)
     }
 
     pub pure fn dot(self, other Float32x4) Float32 {
         simd_f32x4_dot(self, other)
+    }
+}
+
+impl Float32x8 {
+    pub pure fn lane(self, idx Int) Float32 {
+        simd_f32x8_lane(self, idx)
+    }
+
+    pub pure fn add(self, other Float32x8) Float32x8 {
+        simd_f32x8_binop(self, other, 0)
+    }
+
+    pub pure fn sub(self, other Float32x8) Float32x8 {
+        simd_f32x8_binop(self, other, 1)
+    }
+
+    pub pure fn mul(self, other Float32x8) Float32x8 {
+        simd_f32x8_binop(self, other, 2)
+    }
+
+    pub pure fn div(self, other Float32x8) Float32x8 {
+        simd_f32x8_binop(self, other, 3)
+    }
+
+    pub pure fn min(self, other Float32x8) Float32x8 {
+        simd_f32x8_binop(self, other, 4)
+    }
+
+    pub pure fn max(self, other Float32x8) Float32x8 {
+        simd_f32x8_binop(self, other, 5)
+    }
+
+    pub pure fn fma(self, b Float32x8, c Float32x8) Float32x8 {
+        simd_f32x8_fma(self, b, c)
+    }
+
+    pub pure fn select(self, mask Int, other Float32x8) Float32x8 {
+        simd_f32x8_select(mask, self, other)
+    }
+
+    pub pure fn reduce_sum(self) Float32 {
+        simd_f32x8_reduce_sum(self)
+    }
+
+    pub pure fn dot(self, other Float32x8) Float32 {
+        simd_f32x8_dot(self, other)
     }
 }
 
@@ -74,6 +176,10 @@ impl Float64x4 {
 
     pub pure fn fma(self, b Float64x4, c Float64x4) Float64x4 {
         simd_f64x4_fma(self, b, c)
+    }
+
+    pub pure fn select(self, mask Int, other Float64x4) Float64x4 {
+        simd_f64x4_select(mask, self, other)
     }
 
     pub pure fn reduce_sum(self) Float {
@@ -148,6 +254,22 @@ impl UInt8x16 {
 
     pub pure fn xor(self, other UInt8x16) UInt8x16 {
         simd_u8x16_binop(self, other, 2)
+    }
+
+    pub pure fn cmpeq_mask(self, target Int) Int {
+        simd_u8x16_cmpeq_mask(self, target)
+    }
+
+    pub pure fn cmpeq_vec_mask(self, other UInt8x16) Int {
+        simd_u8x16_cmpeq_vec_mask(self, other)
+    }
+
+    pub pure fn cmplt_mask(self, bound Int) Int {
+        simd_u8x16_cmplt_mask(self, bound)
+    }
+
+    pub pure fn shuffle(self, indices UInt8x16) UInt8x16 {
+        simd_u8x16_shuffle(self, indices)
     }
 
     pub pure fn reduce_sum(self) Int {

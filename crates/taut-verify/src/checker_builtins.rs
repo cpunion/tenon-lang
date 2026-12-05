@@ -332,6 +332,31 @@ pub(crate) const BUILTIN_SIGS: &[BuiltinSig] = &[
     BuiltinSig { name: "simd_u8x16_set_lane", arity: 3, is_pure: true, allocates: false, param_types: &["UInt8x16", "AnyInt", "UInt8"], ret_type: "UInt8x16" },
     BuiltinSig { name: "simd_u8x16_binop", arity: 3, is_pure: true, allocates: false, param_types: &["UInt8x16", "UInt8x16", "AnyInt"], ret_type: "UInt8x16" },
     BuiltinSig { name: "simd_u8x16_reduce_sum", arity: 1, is_pure: true, allocates: false, param_types: &["UInt8x16"], ret_type: "Int" },
+    // Zero-alloc direct-memory 16-byte SIMD bitmask probes (Text & Bytes)
+    BuiltinSig { name: "simd_bytes_cmpeq_mask16", arity: 3, is_pure: true, allocates: false, param_types: &["Any", "AnyInt", "AnyInt"], ret_type: "Int" },
+    BuiltinSig { name: "simd_bytes_cmplt_mask16", arity: 3, is_pure: true, allocates: false, param_types: &["Any", "AnyInt", "AnyInt"], ret_type: "Int" },
+    BuiltinSig { name: "simd_bytes_cmpgt_mask16", arity: 3, is_pure: true, allocates: false, param_types: &["Any", "AnyInt", "AnyInt"], ret_type: "Int" },
+    // UInt8x16 loads, comparisons, bitmasks, and PSHUFB/TBL shuffle
+    BuiltinSig { name: "simd_u8x16_load_bytes", arity: 2, is_pure: true, allocates: false, param_types: &["Any", "AnyInt"], ret_type: "UInt8x16" },
+    BuiltinSig { name: "simd_u8x16_cmpeq_mask", arity: 2, is_pure: true, allocates: false, param_types: &["UInt8x16", "AnyInt"], ret_type: "Int" },
+    BuiltinSig { name: "simd_u8x16_cmpeq_vec_mask", arity: 2, is_pure: true, allocates: false, param_types: &["UInt8x16", "UInt8x16"], ret_type: "Int" },
+    BuiltinSig { name: "simd_u8x16_cmplt_mask", arity: 2, is_pure: true, allocates: false, param_types: &["UInt8x16", "AnyInt"], ret_type: "Int" },
+    BuiltinSig { name: "simd_u8x16_shuffle", arity: 2, is_pure: true, allocates: false, param_types: &["UInt8x16", "UInt8x16"], ret_type: "UInt8x16" },
+    // Float32x4 / Float64x4 direct memory loads & lane-mask select
+    BuiltinSig { name: "simd_f32x4_load", arity: 2, is_pure: true, allocates: false, param_types: &["Any", "AnyInt"], ret_type: "Float32x4" },
+    BuiltinSig { name: "simd_f64x4_load", arity: 2, is_pure: true, allocates: false, param_types: &["Any", "AnyInt"], ret_type: "Float64x4" },
+    BuiltinSig { name: "simd_f32x4_select", arity: 3, is_pure: true, allocates: false, param_types: &["AnyInt", "Float32x4", "Float32x4"], ret_type: "Float32x4" },
+    BuiltinSig { name: "simd_f64x4_select", arity: 3, is_pure: true, allocates: false, param_types: &["AnyInt", "Float64x4", "Float64x4"], ret_type: "Float64x4" },
+    // 256-bit Float32x8 (<8 x float>, AVX2 / dual-NEON)
+    BuiltinSig { name: "simd_f32x8_splat", arity: 1, is_pure: true, allocates: false, param_types: &["Float32"], ret_type: "Float32x8" },
+    BuiltinSig { name: "simd_f32x8_from_halves", arity: 2, is_pure: true, allocates: false, param_types: &["Float32x4", "Float32x4"], ret_type: "Float32x8" },
+    BuiltinSig { name: "simd_f32x8_load", arity: 2, is_pure: true, allocates: false, param_types: &["Any", "AnyInt"], ret_type: "Float32x8" },
+    BuiltinSig { name: "simd_f32x8_lane", arity: 2, is_pure: true, allocates: false, param_types: &["Float32x8", "AnyInt"], ret_type: "Float32" },
+    BuiltinSig { name: "simd_f32x8_binop", arity: 3, is_pure: true, allocates: false, param_types: &["Float32x8", "Float32x8", "AnyInt"], ret_type: "Float32x8" },
+    BuiltinSig { name: "simd_f32x8_fma", arity: 3, is_pure: true, allocates: false, param_types: &["Float32x8", "Float32x8", "Float32x8"], ret_type: "Float32x8" },
+    BuiltinSig { name: "simd_f32x8_reduce_sum", arity: 1, is_pure: true, allocates: false, param_types: &["Float32x8"], ret_type: "Float32" },
+    BuiltinSig { name: "simd_f32x8_dot", arity: 2, is_pure: true, allocates: false, param_types: &["Float32x8", "Float32x8"], ret_type: "Float32" },
+    BuiltinSig { name: "simd_f32x8_select", arity: 3, is_pure: true, allocates: false, param_types: &["AnyInt", "Float32x8", "Float32x8"], ret_type: "Float32x8" },
 ];
 
 pub(crate) fn is_unsafe_builtin(name: &str) -> bool {

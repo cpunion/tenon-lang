@@ -397,6 +397,12 @@ impl LowerCtx {
             } => named_ty("Bool"),
             ExprKind::Binary { op, left, right } => {
                 let lt = self.infer_expr_ty(left, var_types);
+                let lbase = self.resolve_alias(&lt);
+                if let Some(sk) = SimdKind::from_type_expr(&lbase) {
+                    if sk.binop_builtin(*op).is_some() {
+                        return named_ty(sk.canonical_name());
+                    }
+                }
                 let op_method = match op {
                     BinOp::Add => Some("add"),
                     BinOp::Sub => Some("sub"),
@@ -770,8 +776,22 @@ impl LowerCtx {
                     if matches!(fname.as_str(), "int_to_float" | "parse_float" | "simd_f64x4_lane" | "simd_f64x4_reduce_sum" | "simd_f64x4_dot") {
                         return named_ty("Float");
                     }
-                    if matches!(fname.as_str(), "parse_f32" | "simd_f32x4_lane" | "simd_f32x4_reduce_sum" | "simd_f32x4_dot") {
+                    if matches!(fname.as_str(), "parse_f32" | "simd_f32x4_lane" | "simd_f32x4_reduce_sum" | "simd_f32x4_dot" | "simd_f32x8_lane" | "simd_f32x8_reduce_sum" | "simd_f32x8_dot") {
                         return named_ty("Float32");
+                    }
+                    if matches!(
+                        fname.as_str(),
+                        "simd_u8x16_reduce_sum"
+                            | "simd_u8x16_cmpeq_mask"
+                            | "simd_u8x16_cmpeq_vec_mask"
+                            | "simd_u8x16_cmplt_mask"
+                            | "simd_bytes_cmpeq_mask16"
+                            | "simd_bytes_cmplt_mask16"
+                            | "simd_bytes_cmpgt_mask16"
+                            | "simd_i64x4_lane"
+                            | "simd_i64x4_reduce_sum"
+                    ) {
+                        return named_ty("Int");
                     }
                     if matches!(fname.as_str(), "bytes_get" | "slice_get" | "simd_u8x16_lane") {
                         return named_ty("UInt8");
@@ -819,6 +839,9 @@ impl LowerCtx {
                     }
                     if fname.starts_with("simd_f32x4_") {
                         return named_ty("Float32x4");
+                    }
+                    if fname.starts_with("simd_f32x8_") {
+                        return named_ty("Float32x8");
                     }
                     if fname.starts_with("simd_f64x4_") {
                         return named_ty("Float64x4");

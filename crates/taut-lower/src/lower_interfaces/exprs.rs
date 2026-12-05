@@ -132,6 +132,30 @@ impl LowerCtx {
                 } else {
                     ll0
                 };
+                // First-class SIMD arithmetic/bitwise operators (+, -, *, /, ^) lower directly to
+                // simd_*_binop builtins so LLVM AOT fuses them in vector registers with zero boxing.
+                let l_simd_ty = self.resolve_alias(&self.infer_expr_ty(&ll, var_types));
+                if let Some(sk) = taut_syntax::layout::SimdKind::from_type_expr(&l_simd_ty) {
+                    if let Some((builtin, code)) = sk.binop_builtin(*op) {
+                        return Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Ident(builtin.to_string()),
+                                    span: sp,
+                                }),
+                                args: vec![
+                                    CallArg { name: None, value: ll },
+                                    CallArg { name: None, value: lr },
+                                    CallArg {
+                                        name: None,
+                                        value: Expr { kind: ExprKind::Int(code), span: sp },
+                                    },
+                                ],
+                            },
+                            span: sp,
+                        };
+                    }
+                }
                 if let Some(op_method) = match op {
                     BinOp::Add => Some("add"),
                     BinOp::Sub => Some("sub"),

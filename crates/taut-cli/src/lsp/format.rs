@@ -900,6 +900,7 @@ pub(super) fn builtin_hover(word: &str) -> Option<String> {
         "Float" | "Float64" => "`Float` (`Float64`): IEEE-754 64-bit floating-point (`f64`).",
         "Float32" => "`Float32`: IEEE-754 32-bit floating-point (`f32`).",
         "Float32x4" => "`Float32x4`: 128-bit SIMD vector (`<4 x float>`, 16-byte aligned, LLVM native vector IR).",
+        "Float32x8" => "`Float32x8`: 256-bit SIMD vector (`<8 x float>`, 32-byte aligned, AVX2 / dual-NEON native LLVM vector IR).",
         "Float64x4" => "`Float64x4`: 256-bit SIMD vector (`<4 x double>`, 32-byte aligned, LLVM native vector IR).",
         "Int32x4" => "`Int32x4`: 128-bit SIMD vector (`<4 x i32>`).",
         "UInt8x16" => "`UInt8x16`: 128-bit SIMD vector (`<16 x i8>`).",
