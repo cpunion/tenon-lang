@@ -139,6 +139,104 @@ pub(crate) fn cmd_cache(args: &[String]) -> ExitCode {
     }
 }
 
+fn parse_semver_major(ver: &str) -> Option<u64> {
+    ver.trim()
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+fn collect_taut_sources_rel(root: &Path) -> std::collections::BTreeMap<String, PathBuf> {
+    let mut out = std::collections::BTreeMap::new();
+    fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, PathBuf>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "target" || name == "vendor" {
+                continue;
+            }
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("taut")
+                && !name.ends_with("_test.taut")
+            {
+                if let Ok(rel) = p.strip_prefix(base) {
+                    out.insert(rel.to_string_lossy().to_string(), p);
+                }
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out
+}
+
+/// M4 Package Evolution Gate: runs `taut_evolve::check_evolution` across matching `.taut` modules
+/// between `prev_dir` and `cur_dir`, blocking breaking schema changes unless SemVer major bumped.
+fn check_pkg_evolution_semver_gate(
+    prev_dir: &Path,
+    cur_dir: &Path,
+    cur_ver: &str,
+) -> Result<String, String> {
+    let prev_ver = taut_syntax::TautManifest::load_from_dir(prev_dir)
+        .ok()
+        .flatten()
+        .map(|m| m.version)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "0.1.0".into());
+    let prev_major = parse_semver_major(&prev_ver).unwrap_or(0);
+    let cur_major = parse_semver_major(cur_ver).unwrap_or(0);
+    let is_major_bump = cur_major > prev_major;
+
+    let prev_files = collect_taut_sources_rel(prev_dir);
+    let cur_files = collect_taut_sources_rel(cur_dir);
+    let mut checked_files = 0usize;
+    let mut breaking_notes = Vec::new();
+
+    for (rel, prev_path) in &prev_files {
+        let Some(cur_path) = cur_files.get(rel) else {
+            continue;
+        };
+        let prev_src = fs::read_to_string(prev_path)
+            .map_err(|e| format!("failed to read `{}`: {}", prev_path.display(), e))?;
+        let cur_src = fs::read_to_string(cur_path)
+            .map_err(|e| format!("failed to read `{}`: {}", cur_path.display(), e))?;
+        if !prev_src.contains("evolve.schema") && !cur_src.contains("evolve.schema") {
+            continue;
+        }
+        let p1 = super::common::load_and_parse(&prev_path.to_string_lossy())
+            .map_err(|e| format!("evolution baseline `{}` parse failed: {}", prev_path.display(), e))?;
+        let p2 = super::common::load_and_parse(&cur_path.to_string_lossy())
+            .map_err(|e| format!("evolution target `{}` parse failed: {}", cur_path.display(), e))?;
+        let rep = taut_evolve::check_evolution(&p1, &p2);
+        checked_files += 1;
+        if !rep.safe_to_release {
+            let details: Vec<String> = rep
+                .entities
+                .iter()
+                .map(|ent| format!("{} ({:?})", ent.record_name, ent.verdict))
+                .collect();
+            breaking_notes.push(format!("{}: {}", rel, details.join(", ")));
+        }
+    }
+
+    if !breaking_notes.is_empty() && !is_major_bump {
+        return Err(format!(
+            "SemVer evolution gate blocked release `v{}` -> `v{}`: breaking `@evolve.schema` change detected without major version bump ({}); add a verified `@evolve.migration` lens or bump major version to `{}.0.0`",
+            prev_ver,
+            cur_ver,
+            breaking_notes.join("; "),
+            prev_major + 1
+        ));
+    }
+
+    Ok(format!(
+        "evolution gate verified {} schema module(s) (`v{}` -> `v{}`, major_bump={})",
+        checked_files, prev_ver, cur_ver, is_major_bump
+    ))
+}
+
 pub(crate) fn cmd_pkg(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!("usage: taut pkg <init|lock|verify|tree|update|audit|export-repo|add|sync|vendor|publish|search|login|logout|serve|check> [dir] [--workspace]");
@@ -172,6 +270,10 @@ pub(crate) fn cmd_pkg(args: &[String]) -> ExitCode {
         "publish" => {
             let dir = PathBuf::from(args.get(1).filter(|a| !a.starts_with('-')).map(|s| s.as_str()).unwrap_or("."));
             let allow_private = args.iter().any(|a| a == "--allow-private");
+            let prev_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--prev")
+                .map(|w| PathBuf::from(&w[1]));
             let reg_arg = args
                 .windows(2)
                 .find(|w| w[0] == "--registry")
@@ -186,6 +288,12 @@ pub(crate) fn cmd_pkg(args: &[String]) -> ExitCode {
             } else {
                 manifest.version.clone()
             };
+            if let Some(ref pdir) = prev_dir {
+                if let Err(msg) = check_pkg_evolution_semver_gate(pdir, &dir, &pkg_ver) {
+                    eprintln!("error: {}", msg);
+                    return ExitCode::from(1);
+                }
+            }
             if pkg_name.is_empty() {
                 eprintln!("error: `taut.toml` missing package `name`");
                 return ExitCode::from(1);
@@ -464,12 +572,36 @@ pub(crate) fn cmd_pkg(args: &[String]) -> ExitCode {
         }
         "verify" => {
             let workspace_mode = args.iter().any(|a| a == "--workspace");
+            let evolve_against = args
+                .windows(2)
+                .find(|w| w[0] == "--evolve-against")
+                .map(|w| PathBuf::from(&w[1]));
             let dir = PathBuf::from(
                 args.get(1)
                     .filter(|a| !a.starts_with('-'))
                     .map(|s| s.as_str())
                     .unwrap_or("."),
             );
+            if let Some(ref pdir) = evolve_against {
+                let cur_ver = taut_syntax::TautManifest::load_from_dir(&dir)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.version)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "0.1.0".into());
+                match check_pkg_evolution_semver_gate(pdir, &dir, &cur_ver) {
+                    Ok(summary) => {
+                        println!("PASS: {}", summary);
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {}", msg);
+                        return ExitCode::from(1);
+                    }
+                }
+                if !dir.join("taut.lock").is_file() {
+                    return ExitCode::SUCCESS;
+                }
+            }
             let targets: Vec<PathBuf> = if workspace_mode {
                 match taut_syntax::resolve_workspace_member_dirs(&dir) {
                     Ok(ms) => ms,

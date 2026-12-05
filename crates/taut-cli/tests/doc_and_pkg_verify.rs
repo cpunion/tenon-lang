@@ -141,3 +141,108 @@ fn taut_pkg_verify_passes_clean_and_fails_closed_on_tampering() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn taut_pkg_evolution_semver_gate_blocks_breaking_minor_and_allows_major_bump() {
+    let base = std::env::temp_dir().join(format!("taut_pkg_evolve_gate_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let v1_dir = base.join("v1");
+    let v2_minor_dir = base.join("v2_minor");
+    let v2_major_dir = base.join("v2_major");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::create_dir_all(&v2_minor_dir).unwrap();
+    fs::create_dir_all(&v2_major_dir).unwrap();
+
+    fs::write(
+        v1_dir.join("taut.toml"),
+        "[package]\nname = \"orders\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        v1_dir.join("schema.taut"),
+        r#"import std.evolve
+
+@evolve.schema(version = 1)
+pub record Order {
+    amount Int where self >= 0
+}
+"#,
+    )
+    .unwrap();
+
+    // Breaking schema narrowing (amount >= 0 -> amount > 0) with only a minor bump (1.1.0) MUST fail closed!
+    fs::write(
+        v2_minor_dir.join("taut.toml"),
+        "[package]\nname = \"orders\"\nversion = \"1.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        v2_minor_dir.join("schema.taut"),
+        r#"import std.evolve
+
+@evolve.schema(version = 2)
+pub record Order {
+    amount Int where self > 0
+}
+"#,
+    )
+    .unwrap();
+
+    let bad = Command::new(taut_bin())
+        .args([
+            "pkg",
+            "verify",
+            v2_minor_dir.to_str().unwrap(),
+            "--evolve-against",
+            v1_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run taut pkg verify --evolve-against (minor breaking)");
+    assert!(
+        !bad.status.success(),
+        "breaking schema change on minor bump MUST fail closed! stdout={}\nstderr={}",
+        String::from_utf8_lossy(&bad.stdout),
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_err.contains("SemVer evolution gate blocked release"),
+        "expected SemVer evolution gate diagnostic, got:\n{bad_err}"
+    );
+
+    // Same breaking schema change with a major SemVer bump (2.0.0) MUST be allowed!
+    fs::write(
+        v2_major_dir.join("taut.toml"),
+        "[package]\nname = \"orders\"\nversion = \"2.0.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        v2_major_dir.join("schema.taut"),
+        r#"import std.evolve
+
+@evolve.schema(version = 2)
+pub record Order {
+    amount Int where self > 0
+}
+"#,
+    )
+    .unwrap();
+
+    let ok = Command::new(taut_bin())
+        .args([
+            "pkg",
+            "verify",
+            v2_major_dir.to_str().unwrap(),
+            "--evolve-against",
+            v1_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run taut pkg verify --evolve-against (major bump)");
+    assert!(
+        ok.status.success(),
+        "major SemVer bump should satisfy evolution gate: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
