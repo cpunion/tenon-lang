@@ -13,6 +13,12 @@ pub interface Iterator {
     pure fn next(inout self) Option[Self.Item]
 }
 
+/// Core asynchronous stream protocol (`async` pull-based iterator).
+pub interface AsyncIterator {
+    type Item
+    async fn next_async(inout self) Option[Self.Item]
+}
+
 // =========================================================================
 // Lazy Source Iterators
 // =========================================================================

@@ -200,6 +200,43 @@ static void test_tsan_chan_select2(void) {
     taut_rc_dec(ch_b);
 }
 
+static void test_tsan_chan_select_n(void) {
+    int64_t chans[4];
+    for (int i = 0; i < 4; i++) {
+        chans[i] = taut_chan_bounded(2, 0);
+        taut_rc_mark_shared(chans[i]);
+    }
+    int64_t v = -1;
+    assert(taut_chan_select_n_timeout(chans, 4, 10, &v) == -2);
+
+    pthread_t th[4];
+    SelectProdArg args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i].ch = chans[i];
+        args[i].delay_ms = i * 2;
+        args[i].count = 24;
+        args[i].base = (int64_t)(i + 1) * 1000;
+        assert(pthread_create(&th[i], NULL, select_producer, &args[i]) == 0);
+    }
+
+    int counts[4] = {0, 0, 0, 0};
+    int64_t total = 0;
+    for (;;) {
+        int64_t idx = taut_chan_select_n_timeout(chans, 4, 2000, &v);
+        if (idx == -1) break;
+        assert(idx >= 0 && idx < 4);
+        counts[idx]++;
+        total += v;
+    }
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+        assert(counts[i] == 24);
+        taut_rc_dec(chans[i]);
+    }
+    int64_t expected = 24 * (1000 + 2000 + 3000 + 4000) + 4 * (24 * 23 / 2);
+    assert(total == expected);
+}
+
 /* ---- 4. Cross-OS Non-Blocking Reactor (kqueue/epoll) + Loopback Socket I/O ---- */
 typedef struct {
     int port;
@@ -292,6 +329,9 @@ int main(void) {
     assert(taut_rt_live_objects() == 0);
 
     test_tsan_chan_select2();
+    assert(taut_rt_live_objects() == 0);
+
+    test_tsan_chan_select_n();
     assert(taut_rt_live_objects() == 0);
 
     test_tsan_os_reactor_loopback();

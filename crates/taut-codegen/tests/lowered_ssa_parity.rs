@@ -207,3 +207,52 @@ pub pure fn fip_rebuild(a Int, b Int) Int {
     );
     assert_three_way_parity(&module, "fip_rebuild", &[10, 6], 116);
 }
+
+#[test]
+fn unified_ssa_ir_tuples_payload_enums_and_phase_three_way_parity() {
+    let src = r#"
+pub record BoxedPair {
+    a Int
+    b Int
+}
+
+pub enum Shape {
+    Circle(Int)
+    Rect(Int, Int)
+}
+
+pub pure fn make_tuple(x Int, y Int) (Int, BoxedPair) {
+    let bp = BoxedPair { a = x + 1, b = y + 2 }
+    (x * 3, bp)
+}
+
+pub pure fn eval_shape(s Shape) Int {
+    match s {
+        Circle(r) => r * r
+        Rect(w, h) => w * h
+    }
+}
+
+pub pure fn tuple_enum_phase_pipeline(x Int, y Int) Int {
+    let (k, bp) = make_tuple(x, y)
+    var acc = k
+    phase(bp) {
+        acc = acc + bp.a + bp.b
+    }
+    let s1 = if x > y { Shape.Circle(x) } else { Shape.Rect(x, y) }
+    acc + eval_shape(s1)
+}
+"#;
+    let module = build_lowered(src);
+    assert!(
+        module.fns.contains_key("make_tuple")
+            && module.fns.contains_key("eval_shape")
+            && module.fns.contains_key("tuple_enum_phase_pipeline"),
+        "expected tuple/enum/phase fns lowered, skipped={:?}",
+        module.skipped_reasons
+    );
+    // x=5, y=3 -> k=15, bp=(6,5) -> acc=26, Circle(5)=25 -> 51
+    assert_three_way_parity(&module, "tuple_enum_phase_pipeline", &[5, 3], 51);
+    // x=3, y=5 -> k=9, bp=(4,7) -> acc=20, Rect(3,5)=15 -> 35
+    assert_three_way_parity(&module, "tuple_enum_phase_pipeline", &[3, 5], 35);
+}

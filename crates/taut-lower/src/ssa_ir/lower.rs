@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use taut_mir::{BasicBlock, MirFunction, MirInst, MirProgram, MirTerminator, MirType, MirVal};
 use taut_syntax::{Item, TypeExpr};
 
-use crate::layout::{LayoutTable, RecordLayout};
+use crate::layout::{LayoutTable, RecordLayout, TAG_TUPLE};
 use crate::lower_interfaces::PreparedProgram;
 use crate::ownership::OwnershipPlan;
 use crate::ssa_ir::{
@@ -133,6 +133,15 @@ fn resolve_type_name(ty: &TypeExpr, layouts: &LayoutTable) -> String {
 }
 
 fn type_expr_to_lowered(ty: &TypeExpr, layouts: &LayoutTable) -> Result<LoweredType, String> {
+    if let TypeExpr::Tuple(elems, _) = ty {
+        if elems.len() > 64 {
+            return Err("tuple > 64 elements outside unified SSA subset".into());
+        }
+        for e in elems {
+            let _ = type_expr_to_lowered(e, layouts)?;
+        }
+        return Ok(LoweredType::RcPtr);
+    }
     let head = resolve_type_name(ty, layouts);
     match head.as_str() {
         "Int" | "Int64" | "ISize" | "Int32" | "UInt32" | "Int16" | "UInt16" | "Int8" | "UInt8"
@@ -179,10 +188,15 @@ struct LowerFnBuilder<'a> {
     val_types: BTreeMap<LoweredVal, LoweredType>,
     val_record: BTreeMap<LoweredVal, String>,
     val_enum: BTreeMap<LoweredVal, String>,
+    val_tuple_elems: BTreeMap<LoweredVal, Vec<LoweredType>>,
+    val_tuple_elem_noms: BTreeMap<LoweredVal, Vec<Option<(String, bool)>>>,
     slots: Vec<LoweredSlot>,
     slot_map: BTreeMap<String, usize>,
     slot_record: BTreeMap<String, String>,
     slot_enum: BTreeMap<String, String>,
+    slot_tuple_elems: BTreeMap<String, Vec<LoweredType>>,
+    slot_tuple_elem_noms: BTreeMap<String, Vec<Option<(String, bool)>>>,
+    block_enum_variant: BTreeMap<taut_mir::BlockId, String>,
     stack_promoted_vals: BTreeSet<LoweredVal>,
     stack_promoted_slots: BTreeSet<usize>,
     loop_slots: BTreeSet<usize>,
@@ -444,6 +458,8 @@ fn lower_single_fn(
     for bb in &mf.blocks {
         for inst in &bb.insts {
             match inst {
+                MirInst::Unsupported { reason, .. }
+                    if reason == "non-exhaustive match fallthrough" => {}
                 MirInst::Unsupported { reason, .. } => {
                     return Err(format!("unsupported MIR inst: {}", reason));
                 }
@@ -451,9 +467,7 @@ fn lower_single_fn(
                 | MirInst::AllocList { .. }
                 | MirInst::LoadIndex { .. }
                 | MirInst::StoreIndex { .. }
-                | MirInst::MethodCall { .. }
-                | MirInst::AllocTuple { .. }
-                | MirInst::TupleLoad { .. } => {
+                | MirInst::MethodCall { .. } => {
                     return Err(format!("instruction {:?} outside unified SSA subset", inst));
                 }
                 _ => {}
@@ -473,10 +487,15 @@ fn lower_single_fn(
         val_types: BTreeMap::new(),
         val_record: BTreeMap::new(),
         val_enum: BTreeMap::new(),
+        val_tuple_elems: BTreeMap::new(),
+        val_tuple_elem_noms: BTreeMap::new(),
         slots: Vec::new(),
         slot_map: BTreeMap::new(),
         slot_record: BTreeMap::new(),
         slot_enum: BTreeMap::new(),
+        slot_tuple_elems: BTreeMap::new(),
+        slot_tuple_elem_noms: BTreeMap::new(),
+        block_enum_variant: BTreeMap::new(),
         stack_promoted_vals: BTreeSet::new(),
         stack_promoted_slots: BTreeSet::new(),
         loop_slots: BTreeSet::new(),
@@ -488,7 +507,23 @@ fn lower_single_fn(
         let lty = type_expr_to_lowered(pty, layouts)?;
         b.ensure_slot(pname, lty);
         let head = resolve_type_name(pty, layouts);
-        if layouts.records.contains_key(&head) {
+        if let TypeExpr::Tuple(elems, _) = pty {
+            let mut etys = Vec::with_capacity(elems.len());
+            let mut enoms = Vec::with_capacity(elems.len());
+            for e in elems {
+                etys.push(type_expr_to_lowered(e, layouts)?);
+                let eh = resolve_type_name(e, layouts);
+                if layouts.records.contains_key(&eh) {
+                    enoms.push(Some((eh, false)));
+                } else if layouts.enum_names.contains(&eh) {
+                    enoms.push(Some((eh, true)));
+                } else {
+                    enoms.push(None);
+                }
+            }
+            b.slot_tuple_elems.insert(pname.clone(), etys);
+            b.slot_tuple_elem_noms.insert(pname.clone(), enoms);
+        } else if layouts.records.contains_key(&head) {
             b.slot_record.insert(pname.clone(), head);
         } else if layouts.enum_names.contains(&head) {
             b.slot_enum.insert(pname.clone(), head);
@@ -586,6 +621,17 @@ fn lower_single_fn(
                 _ => {}
             }
         }
+        // Track `EnumTagEq(v, variant)` -> `Branch(cond, then_bb)` so `EnumFieldLoad` in `then_bb`
+        // resolves exact payload `TypeExpr` (scalar vs RC record/enum) instead of `MirType::Any`.
+        if let MirTerminator::Branch { cond, then_bb, .. } = &bb.term {
+            for inst in &bb.insts {
+                if let MirInst::EnumTagEq { dst, variant, .. } = inst {
+                    if dst == cond {
+                        b.block_enum_variant.insert(*then_bb, variant.clone());
+                    }
+                }
+            }
+        }
     }
 
     // Pre-allocate block IDs & block parameter LoweredVals for all MIR blocks so forward edges resolve!
@@ -614,11 +660,71 @@ fn lower_single_fn(
         bb_params_map.insert(bb.id, lparams);
     }
 
-    // Lower each basic block sequentially.
-    let mut lowered_blocks: Vec<LoweredBlock> = Vec::with_capacity(mf.blocks.len());
-    for (bb_idx, bb) in mf.blocks.iter().enumerate() {
+    // Compute Reverse Post-Order (RPO) over CFG blocks so every dominating block (including
+    // `pat_v_ok` enum/tuple destructuring blocks) is lowered BEFORE blocks that consume its
+    // `MirVal`s or local slots, while preserving original `LoweredBlockId` indices.
+    let rpo_indices: Vec<usize> = {
+        let mut visited = vec![false; mf.blocks.len()];
+        let mut post = Vec::with_capacity(mf.blocks.len());
+        fn dfs_post(
+            idx: usize,
+            blocks: &[BasicBlock],
+            id_to_idx: &BTreeMap<taut_mir::BlockId, usize>,
+            visited: &mut [bool],
+            post: &mut Vec<usize>,
+        ) {
+            if idx >= blocks.len() || visited[idx] {
+                return;
+            }
+            visited[idx] = true;
+            let succs: Vec<taut_mir::BlockId> = match &blocks[idx].term {
+                MirTerminator::Jump { target, .. } => vec![*target],
+                MirTerminator::Branch {
+                    then_bb, else_bb, ..
+                } => vec![*then_bb, *else_bb],
+                MirTerminator::Return(_) | MirTerminator::Unreachable => Vec::new(),
+            };
+            for s in succs {
+                if let Some(&sidx) = id_to_idx.get(&s) {
+                    dfs_post(sidx, blocks, id_to_idx, visited, post);
+                }
+            }
+            post.push(idx);
+        }
+        let id_to_idx: BTreeMap<taut_mir::BlockId, usize> = mf
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, bb)| (bb.id, i))
+            .collect();
+        dfs_post(0, &mf.blocks, &id_to_idx, &mut visited, &mut post);
+        post.reverse();
+        for i in 0..mf.blocks.len() {
+            if !visited[i] {
+                post.push(i);
+            }
+        }
+        post
+    };
+
+    // Lower each basic block in RPO order, placing results at their canonical `LoweredBlockId` index.
+    let mut lowered_blocks_opt: Vec<Option<LoweredBlock>> = vec![None; mf.blocks.len()];
+    // Track actual lowered edge argument types targeting each block parameter (for refining `MirType::Any` merge params).
+    let mut incoming_param_tys: BTreeMap<(LoweredBlockId, usize), LoweredType> = BTreeMap::new();
+    for bb_idx in rpo_indices {
+        let bb = &mf.blocks[bb_idx];
         let lbid = bb_id_map[&bb.id];
-        let lparams = bb_params_map[&bb.id].clone();
+        let mut lparams = bb_params_map[&bb.id].clone();
+        if bb_idx > 0 {
+            for (pidx, bp) in bb.params.iter().enumerate() {
+                if matches!(bp.ty, MirType::Any) {
+                    if let Some(&refined_ty) = incoming_param_tys.get(&(lbid, pidx)) {
+                        lparams[pidx].ty = refined_ty;
+                        b.val_types.insert(lparams[pidx].val, refined_ty);
+                    }
+                }
+            }
+        }
         let mut insts: Vec<LoweredInst> = Vec::new();
         // Track owned RcPtr SSA values produced in this block (excluding entry borrowed params).
         let mut owned_rc_vals: Vec<LoweredVal> = Vec::new();
@@ -708,11 +814,34 @@ fn lower_single_fn(
             MirTerminator::Unreachable => LoweredTerminator::Unreachable,
         };
 
+        // Record concrete outgoing edge argument types to refine downstream `MirType::Any` merge params.
+        let mut record_edge = |target_id: LoweredBlockId, args: &[LoweredVal]| {
+            for (k, a) in args.iter().enumerate() {
+                if let Some(&aty) = b.val_types.get(a) {
+                    incoming_param_tys.entry((target_id, k)).or_insert(aty);
+                }
+            }
+        };
+        match &term {
+            LoweredTerminator::Jump { target, args } => record_edge(*target, args),
+            LoweredTerminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                record_edge(*then_bb, then_args);
+                record_edge(*else_bb, else_args);
+            }
+            LoweredTerminator::Return(_) | LoweredTerminator::Unreachable => {}
+        }
+
         // Insert exact Perceus RC temporary cleanup (consuming vs non-consuming uses) +
         // Return slot cleanup!
         finalize_block_perceus_rc(&mut b, &mut insts, &mut term, &owned_rc_vals);
 
-        lowered_blocks.push(LoweredBlock {
+        lowered_blocks_opt[bb_idx] = Some(LoweredBlock {
             id: lbid,
             label: bb.label.clone(),
             params: lparams,
@@ -720,6 +849,11 @@ fn lower_single_fn(
             term,
         });
     }
+
+    let lowered_blocks: Vec<LoweredBlock> = lowered_blocks_opt
+        .into_iter()
+        .map(|o| o.expect("all MIR blocks lowered in RPO"))
+        .collect();
 
     Ok(LoweredFn {
         name: mf.name.clone(),
@@ -778,6 +912,12 @@ fn lower_block_body(
                 if let Some(en) = b.slot_enum.get(name).cloned() {
                     b.val_enum.insert(lv, en);
                 }
+                if let Some(te) = b.slot_tuple_elems.get(name).cloned() {
+                    b.val_tuple_elems.insert(lv, te);
+                }
+                if let Some(tn) = b.slot_tuple_elem_noms.get(name).cloned() {
+                    b.val_tuple_elem_noms.insert(lv, tn);
+                }
                 if b.stack_promoted_slots.contains(&slot) {
                     b.stack_promoted_vals.insert(lv);
                     insts.push(LoweredInst::LoadSlot {
@@ -823,6 +963,12 @@ fn lower_block_body(
                 }
                 if let Some(en) = b.val_enum.get(&lval).cloned() {
                     b.slot_enum.insert(name.clone(), en);
+                }
+                if let Some(te) = b.val_tuple_elems.get(&lval).cloned() {
+                    b.slot_tuple_elems.insert(name.clone(), te);
+                }
+                if let Some(tn) = b.val_tuple_elem_noms.get(&lval).cloned() {
+                    b.slot_tuple_elem_noms.insert(name.clone(), tn);
                 }
                 if sty.is_rc() {
                     let old = b.fresh_val(LoweredType::RcPtr);
@@ -1049,9 +1195,32 @@ fn lower_block_body(
             } => {
                 let ltarget = b.map_mir_val(*target)?;
                 let stack_promoted = b.stack_promoted_vals.contains(&ltarget);
-                let fty = mir_ty_to_lowered(*ty)?;
+                let ename = b.val_enum.get(&ltarget).cloned();
+                let active_variant = b.block_enum_variant.get(&bb.id).cloned();
+                let payload_ty_expr: Option<TypeExpr> = active_variant
+                    .as_ref()
+                    .and_then(|v| {
+                        ename
+                            .as_ref()
+                            .and_then(|en| b.layouts.enum_variants.get(&format!("{}.{}", en, v)))
+                            .or_else(|| b.layouts.enum_variants.get(v))
+                    })
+                    .and_then(|ev| ev.payload_tys.get(*index).cloned());
+                let fty = if let Some(ref pte) = payload_ty_expr {
+                    type_expr_to_lowered(pte, b.layouts)?
+                } else {
+                    mir_ty_to_lowered(*ty)?
+                };
                 let lv = b.fresh_val(fty);
                 b.val_map.insert(*dst, lv);
+                if let Some(ref pte) = payload_ty_expr {
+                    let phead = resolve_type_name(pte, b.layouts);
+                    if b.layouts.records.contains_key(&phead) {
+                        b.val_record.insert(lv, phead);
+                    } else if b.layouts.enum_names.contains(&phead) {
+                        b.val_enum.insert(lv, phead);
+                    }
+                }
                 insts.push(LoweredInst::LoadObjField {
                     dst: lv,
                     obj: ltarget,
@@ -1146,6 +1315,91 @@ fn lower_block_body(
                     stack_promoted,
                 });
             }
+            MirInst::AllocTuple { dst, elems } => {
+                if elems.len() > 64 {
+                    return Err("tuple > 64 elements outside unified SSA subset".into());
+                }
+                let mut lelems = Vec::with_capacity(elems.len());
+                let mut elem_tys = Vec::with_capacity(elems.len());
+                let mut elem_noms = Vec::with_capacity(elems.len());
+                let mut rc_mask: u64 = 0;
+                for (i, e) in elems.iter().enumerate() {
+                    let le = b.map_mir_val(*e)?;
+                    let ety = b.val_types[&le];
+                    if ety.is_rc() {
+                        rc_mask |= 1u64 << i;
+                    }
+                    let nom = if let Some(rn) = b.val_record.get(&le) {
+                        Some((rn.clone(), false))
+                    } else if let Some(en) = b.val_enum.get(&le) {
+                        Some((en.clone(), true))
+                    } else {
+                        None
+                    };
+                    lelems.push(le);
+                    elem_tys.push(ety);
+                    elem_noms.push(nom);
+                }
+                let lv = b.fresh_val(LoweredType::RcPtr);
+                b.val_map.insert(*dst, lv);
+                b.val_tuple_elems.insert(lv, elem_tys);
+                b.val_tuple_elem_noms.insert(lv, elem_noms);
+                owned_rc_vals.push(lv);
+                insts.push(LoweredInst::AllocObj {
+                    dst: lv,
+                    tag: TAG_TUPLE,
+                    field_count: lelems.len(),
+                    rc_mask: rc_mask as i64,
+                    stack_promoted: false,
+                });
+                for (fidx, lfval) in lelems.into_iter().enumerate() {
+                    insts.push(LoweredInst::InitObjField {
+                        obj: lv,
+                        field_idx: fidx,
+                        val: lfval,
+                        stack_promoted: false,
+                    });
+                }
+            }
+            MirInst::TupleLoad {
+                dst,
+                target,
+                index,
+                ty,
+            } => {
+                let ltarget = b.map_mir_val(*target)?;
+                let stack_promoted = b.stack_promoted_vals.contains(&ltarget);
+                let fty = b
+                    .val_tuple_elems
+                    .get(&ltarget)
+                    .and_then(|v| v.get(*index).copied())
+                    .unwrap_or(mir_ty_to_lowered(*ty)?);
+                let lv = b.fresh_val(fty);
+                b.val_map.insert(*dst, lv);
+                if let Some(Some((nom, is_enum))) = b
+                    .val_tuple_elem_noms
+                    .get(&ltarget)
+                    .and_then(|v| v.get(*index))
+                    .cloned()
+                {
+                    if is_enum {
+                        b.val_enum.insert(lv, nom);
+                    } else {
+                        b.val_record.insert(lv, nom);
+                    }
+                }
+                insts.push(LoweredInst::LoadObjField {
+                    dst: lv,
+                    obj: ltarget,
+                    field_idx: *index,
+                    ty: fty,
+                    stack_promoted,
+                });
+                if fty.is_rc() {
+                    insts.push(LoweredInst::RcInc { val: lv });
+                    owned_rc_vals.push(lv);
+                }
+            }
             MirInst::Call {
                 dst, callee, args, ..
             } => {
@@ -1162,6 +1416,23 @@ fn lower_block_body(
                 }
                 let lv = b.fresh_val(rty);
                 b.val_map.insert(*dst, lv);
+                if let Some(TypeExpr::Tuple(elems, _)) = sig_ret {
+                    let mut etys = Vec::with_capacity(elems.len());
+                    let mut enoms = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        etys.push(type_expr_to_lowered(e, b.layouts)?);
+                        let eh = resolve_type_name(e, b.layouts);
+                        if b.layouts.records.contains_key(&eh) {
+                            enoms.push(Some((eh, false)));
+                        } else if b.layouts.enum_names.contains(&eh) {
+                            enoms.push(Some((eh, true)));
+                        } else {
+                            enoms.push(None);
+                        }
+                    }
+                    b.val_tuple_elems.insert(lv, etys);
+                    b.val_tuple_elem_noms.insert(lv, enoms);
+                }
                 if let Some(rt) = sig_ret {
                     let head = resolve_type_name(rt, b.layouts);
                     if b.layouts.records.contains_key(&head) {
@@ -1179,6 +1450,32 @@ fn lower_block_body(
                     args: largs,
                     ret_ty: rty,
                 });
+            }
+            MirInst::Unsupported { dst, reason }
+                if reason == "non-exhaustive match fallthrough" =>
+            {
+                let mut target_ty = LoweredType::I64;
+                if let MirTerminator::Jump { target, args } = &bb.term {
+                    if let Some(pos) = args.iter().position(|a| a == dst) {
+                        if let Some(tbb) = b.mf.blocks.get(target.0 as usize) {
+                            if let Some(bp) = tbb.params.get(pos) {
+                                if !matches!(bp.ty, MirType::Any) {
+                                    if let Ok(lt) = mir_ty_to_lowered(bp.ty) {
+                                        target_ty = lt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let lv = b.fresh_val(target_ty);
+                b.val_map.insert(*dst, lv);
+                match target_ty {
+                    LoweredType::Bool => insts.push(LoweredInst::ConstBool { dst: lv, val: false }),
+                    LoweredType::F64 => insts.push(LoweredInst::ConstF64 { dst: lv, val: 0.0 }),
+                    LoweredType::Unit => insts.push(LoweredInst::ConstUnit { dst: lv }),
+                    _ => insts.push(LoweredInst::ConstI64 { dst: lv, val: 0 }),
+                }
             }
             MirInst::RcMove { .. } => {}
             _ => return Err(format!("unsupported MIR instruction {:?}", inst)),
