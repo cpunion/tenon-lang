@@ -1868,6 +1868,25 @@ pub(super) fn encode_expr_with_mode(
             }
             match op {
                 BinOp::BitAnd => {
+                    // Pure-LIA exact encoding for constant power-of-two masks `x & (2^k - 1)`:
+                    // For all signed/unsigned two's-complement integers `x` and `m = 2^k - 1` (0 <= k <= 60),
+                    // `x & m` is mathematically identical to Euclidean `(mod x (m + 1))` in SMT-LIB LIA!
+                    if let ExprKind::Int(m) = right.kind {
+                        if m == 0 {
+                            return Ok("0".into());
+                        }
+                        if m > 0 && m <= (1i64 << 60) && (m & (m + 1)) == 0 {
+                            return Ok(format!("(mod {} {})", l, m + 1));
+                        }
+                    }
+                    if let ExprKind::Int(m) = left.kind {
+                        if m == 0 {
+                            return Ok("0".into());
+                        }
+                        if m > 0 && m <= (1i64 << 60) && (m & (m + 1)) == 0 {
+                            return Ok(format!("(mod {} {})", r, m + 1));
+                        }
+                    }
                     return Ok(format!(
                         "(bv2nat (bvand ((_ int2bv 64) {}) ((_ int2bv 64) {})))",
                         l, r
@@ -1892,6 +1911,18 @@ pub(super) fn encode_expr_with_mode(
                     ));
                 }
                 BinOp::Shr => {
+                    // Pure-LIA exact encoding for constant arithmetic right shift `x >> k` (0 <= k <= 60):
+                    // Two's-complement arithmetic shift right by `k` is exact floor division by `2^k`,
+                    // which equals SMT-LIB Euclidean `(div x 2^k)` for all signed `i64` (and unsigned >= 0)!
+                    if let ExprKind::Int(k) = right.kind {
+                        if k == 0 {
+                            return Ok(l);
+                        }
+                        if (1..=60).contains(&k) {
+                            let d = 1i64 << k;
+                            return Ok(format!("(div {} {})", l, d));
+                        }
+                    }
                     return Ok(format!(
                         "(bv2nat (bvlshr ((_ int2bv 64) {}) ((_ int2bv 64) {})))",
                         l, r
@@ -2161,7 +2192,7 @@ pub(super) fn encode_expr_with_mode(
                     }
                     if let ExprKind::Ident(var) = &args[0].value.kind {
                         let resolved = subst.get(var).map(|s| s.as_str()).unwrap_or(var.as_str());
-                        return Ok(smt_ident(&format!("__len__{}", resolved)));
+                        return Ok(smt_ident(&format!("__len__{}", resolved.replace('.', "__"))));
                     }
                     if let ExprKind::Field { target, field } = &args[0].value.kind {
                         if let ExprKind::Ident(base) = &target.kind {

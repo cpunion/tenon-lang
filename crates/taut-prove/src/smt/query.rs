@@ -842,12 +842,68 @@ impl SmtQuery {
     }
 
     pub fn add_premise_expr(&mut self, expr: &Expr, subst: &BTreeMap<String, String>) -> Result<(), String> {
-        if !self.is_expr_declared(expr, subst) {
-            return Err("premise references non-SMT variable".into());
+        if self.is_expr_declared(expr, subst) {
+            if let Ok(s) = self.encode_expr(expr, subst) {
+                self.premises.push(s);
+                return Ok(());
+            }
         }
-        let s = self.encode_expr(expr, subst)?;
-        self.premises.push(s);
-        Ok(())
+        // Sound conjunction & De Morgan fallback when part of a compound premise is non-SMT:
+        //   - `A && B`    <=>  (assert A) and (assert B)
+        //   - `!(A || B)` <=>  (assert !A) and (assert !B)
+        //   - `!!A`       <=>  (assert A)
+        // Preserves every SMT-encodable conjunct (e.g., `if map.get(k) != 0 || x >= MAX { return }`).
+        match &expr.kind {
+            ExprKind::Binary {
+                op: BinOp::And,
+                left,
+                right,
+            } => {
+                let r1 = self.add_premise_expr(left, subst);
+                let r2 = self.add_premise_expr(right, subst);
+                match (r1, r2) {
+                    (Ok(()), _) | (_, Ok(())) => Ok(()),
+                    (Err(e), Err(_)) => Err(e),
+                }
+            }
+            ExprKind::Unary {
+                op: UnOp::Not,
+                expr: inner,
+            } => match &inner.kind {
+                ExprKind::Binary {
+                    op: BinOp::Or,
+                    left,
+                    right,
+                } => {
+                    let nl = Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::Not,
+                            expr: left.clone(),
+                        },
+                        span: left.span,
+                    };
+                    let nr = Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::Not,
+                            expr: right.clone(),
+                        },
+                        span: right.span,
+                    };
+                    let r1 = self.add_premise_expr(&nl, subst);
+                    let r2 = self.add_premise_expr(&nr, subst);
+                    match (r1, r2) {
+                        (Ok(()), _) | (_, Ok(())) => Ok(()),
+                        (Err(e), Err(_)) => Err(e),
+                    }
+                }
+                ExprKind::Unary {
+                    op: UnOp::Not,
+                    expr: double_inner,
+                } => self.add_premise_expr(double_inner, subst),
+                _ => Err("premise references non-SMT variable".into()),
+            },
+            _ => Err("premise references non-SMT variable".into()),
+        }
     }
 
     pub(super) fn expr_vars_declared(

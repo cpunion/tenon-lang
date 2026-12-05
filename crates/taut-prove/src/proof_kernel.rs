@@ -28,6 +28,14 @@ pub enum KernelCmp {
     Gt,
 }
 
+/// A single integer linear inequality `sum_j (coeff_j * var_j) <= rhs` for Farkas' Lemma UNSAT auditing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FarkasLinearLe {
+    /// Sparse `(var_name, coeff)` pairs on the LHS.
+    pub terms: Vec<(String, i64)>,
+    pub rhs: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "rule", rename_all = "snake_case")]
 pub enum KernelRule {
@@ -85,6 +93,15 @@ pub enum KernelRule {
         rhs: String,
         template: String,
         substituted: String,
+    },
+    /// Independent solver-free Farkas' Lemma UNSAT certificate for linear integer/real arithmetic:
+    /// Proves that `constraints` (each `sum_j a_{i,j} x_j <= b_i`) are mutually unsatisfiable via
+    /// non-negative integer multipliers `lambda_i >= 0` satisfying:
+    ///   1. For every variable `x_j`: `sum_i lambda_i * a_{i,j} == 0` (exact `i128`), and
+    ///   2. `sum_i lambda_i * b_i < 0` (exact `i128`), yielding `0 <= negative` (contradiction).
+    FarkasUnsat {
+        constraints: Vec<FarkasLinearLe>,
+        multipliers: Vec<i64>,
     },
     /// Binds an L1/L2 SMT proof obligation to its exact SHA-256 `.smt2` certificate on disk.
     SmtCertIntegrity {
@@ -291,6 +308,60 @@ pub fn verify_kernel_rule(rule: &KernelRule, cert_dir: Option<&Path>) -> Result<
             }
             if template.replace(lhs.as_str(), rhs.as_str()) != *substituted {
                 return Err("EqualSubst failed: substituted term mismatch".into());
+            }
+            Ok(())
+        }
+        KernelRule::FarkasUnsat {
+            constraints,
+            multipliers,
+        } => {
+            if constraints.is_empty() || constraints.len() != multipliers.len() {
+                return Err("FarkasUnsat requires non-empty equal-length constraints and multipliers".into());
+            }
+            let mut combined_vars: std::collections::BTreeMap<&str, i128> =
+                std::collections::BTreeMap::new();
+            let mut combined_rhs: i128 = 0;
+            for (idx, (c, &lam)) in constraints.iter().zip(multipliers.iter()).enumerate() {
+                if lam < 0 {
+                    return Err(format!(
+                        "FarkasUnsat failed: multiplier #{} is negative ({})",
+                        idx + 1,
+                        lam
+                    ));
+                }
+                let l128 = i128::from(lam);
+                let rhs_prod = l128
+                    .checked_mul(i128::from(c.rhs))
+                    .ok_or_else(|| "i128 overflow in FarkasUnsat rhs product".to_string())?;
+                combined_rhs = combined_rhs
+                    .checked_add(rhs_prod)
+                    .ok_or_else(|| "i128 overflow in FarkasUnsat rhs sum".to_string())?;
+                for (var, coeff) in &c.terms {
+                    if var.is_empty() {
+                        return Err("FarkasUnsat variable name cannot be empty".into());
+                    }
+                    let prod = l128
+                        .checked_mul(i128::from(*coeff))
+                        .ok_or_else(|| "i128 overflow in FarkasUnsat term product".to_string())?;
+                    let entry = combined_vars.entry(var.as_str()).or_insert(0);
+                    *entry = entry
+                        .checked_add(prod)
+                        .ok_or_else(|| "i128 overflow in FarkasUnsat term sum".to_string())?;
+                }
+            }
+            for (var, coeff_sum) in combined_vars {
+                if coeff_sum != 0 {
+                    return Err(format!(
+                        "FarkasUnsat failed: variable `{}` does not cancel (sum={})",
+                        var, coeff_sum
+                    ));
+                }
+            }
+            if combined_rhs >= 0 {
+                return Err(format!(
+                    "FarkasUnsat failed: combined RHS {} is not strictly negative (no contradiction)",
+                    combined_rhs
+                ));
             }
             Ok(())
         }

@@ -2361,6 +2361,49 @@ impl L0Env {
                         }
                         AbsInt::top()
                     }
+                    BinOp::Shr => {
+                        if r.interval.min == r.interval.max {
+                            let k = r.interval.min;
+                            if (0..=62).contains(&k)
+                                && l.interval.min >= i64::MIN as i128
+                                && l.interval.max <= i64::MAX as i128
+                            {
+                                let shift = k as u32;
+                                let lo = (l.interval.min as i64) >> shift;
+                                let hi = (l.interval.max as i64) >> shift;
+                                return AbsInt {
+                                    interval: Interval {
+                                        min: lo as i128,
+                                        max: hi as i128,
+                                    },
+                                    cong: Congruence::TOP,
+                                    non_zero: lo > 0 || hi < 0,
+                                };
+                            }
+                        }
+                        AbsInt::top()
+                    }
+                    BinOp::Shl => {
+                        if r.interval.min == r.interval.max {
+                            let k = r.interval.min;
+                            if (0..=60).contains(&k) && l.interval.min >= 0 {
+                                let factor = 1i128 << (k as u32);
+                                if let (Some(lo), Some(hi)) = (
+                                    l.interval.min.checked_mul(factor),
+                                    l.interval.max.checked_mul(factor),
+                                ) {
+                                    if hi <= i64::MAX as i128 {
+                                        return AbsInt {
+                                            interval: Interval { min: lo, max: hi },
+                                            cong: Congruence::TOP,
+                                            non_zero: lo > 0,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        AbsInt::top()
+                    }
                     _ => AbsInt::top(),
                 }
             }

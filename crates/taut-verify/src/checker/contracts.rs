@@ -922,6 +922,42 @@ impl CheckerCtx {
                             BTreeMap::new(),
                         ));
                     }
+                } else if self.expr_smt_encodable(&args[0].value) {
+                    // Runtime `list_filled(n, v)` clamps negative `n` to length 0:
+                    // `len(xs) == (if n >= 0 { n } else { 0 })`.
+                    // Recording this exact piecewise equality lets downstream loops like
+                    // `while i <= limit { flags[i] = ... }` automatically prove `limit >= 0`
+                    // and `i < len(flags)` even without an explicit `requires limit >= 0`!
+                    let clamped_rhs = Expr {
+                        kind: ExprKind::If {
+                            cond: Box::new(Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Ge,
+                                    left: Box::new(args[0].value.clone()),
+                                    right: Box::new(Expr { kind: ExprKind::Int(0), span }),
+                                },
+                                span,
+                            }),
+                            then_block: Block {
+                                stmts: Vec::new(),
+                                tail: Some(Box::new(args[0].value.clone())),
+                                span,
+                            },
+                            else_branch: Some(Box::new(Expr { kind: ExprKind::Int(0), span })),
+                        },
+                        span,
+                    };
+                    smt_premises.push((
+                        Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Eq,
+                                left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                                right: Box::new(clamped_rhs),
+                            },
+                            span,
+                        },
+                        BTreeMap::new(),
+                    ));
                 }
             }
             ExprKind::Call { callee, args }

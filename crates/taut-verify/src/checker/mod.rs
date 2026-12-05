@@ -4235,11 +4235,34 @@ impl CheckerCtx {
                     && self.expr_smt_encodable(left)
                     && self.expr_smt_encodable(right)
             }
+            ExprKind::Block(b) => {
+                b.stmts.is_empty() && b.tail.as_deref().is_some_and(|t| self.expr_smt_encodable(t))
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch: Some(eb),
+            } => {
+                then_block.stmts.is_empty()
+                    && self.expr_smt_encodable(cond)
+                    && then_block
+                        .tail
+                        .as_deref()
+                        .is_some_and(|t| self.expr_smt_encodable(t))
+                    && self.expr_smt_encodable(eb)
+            }
             ExprKind::Call { callee, args } => {
                 let ExprKind::Ident(fname) = &callee.kind else {
                     return false;
                 };
-                if fname == "len" && args.len() == 1 && matches!(&args[0].value.kind, ExprKind::Ident(_)) {
+                if fname == "len"
+                    && args.len() == 1
+                    && (matches!(&args[0].value.kind, ExprKind::Ident(_))
+                        || matches!(
+                            &args[0].value.kind,
+                            ExprKind::Field { target, .. } if matches!(&target.kind, ExprKind::Ident(_))
+                        ))
+                {
                     return true;
                 }
                 (self.smt_pure_fns.contains_key(fname) || self.smt_pure_overloads.contains_key(fname))
