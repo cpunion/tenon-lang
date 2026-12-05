@@ -1041,7 +1041,8 @@ void taut_rc_free_obj(int64_t ptr) {
     taut_rc_free_slow((TautObj*)(uintptr_t)ptr);
 }
 
-#define TAUT_SHARED_OWNER_TID 0x7FFFFFFFu
+/* Shared/atomic sentinel MUST be 0u (matching `taut_tls_owner_tid` invariant: 0x7FFFFFFFu = uninit, 1..N = thread tid, 0 = shared/atomic!) */
+#define TAUT_SHARED_OWNER_TID 0u
 
 void taut_rc_make_shared(int64_t ptr) {
     if (TAUT_UNLIKELY(ptr == 0)) return;
