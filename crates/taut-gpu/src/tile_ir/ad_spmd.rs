@@ -362,3 +362,269 @@ fn apply_spmd_sharding(g: &mut TensorIrGraph, devices: usize, zero1_spmd: bool, 
         devices, zero1_spmd, stats.sharded_ops, stats.collectives_inserted, stats.grad_buckets_fused
     ));
 }
+
+/// Rounds an `f32` to exact IEEE-754 BFloat16 (round-to-nearest-even) and widens back to `f32`.
+pub fn round_bf16(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let exp_nan = bits & 0x7F80_0000;
+    if exp_nan == 0x7F80_0000 {
+        return x;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7FFF_u32.wrapping_add(lsb);
+    f32::from_bits(bits.wrapping_add(rounding_bias) & 0xFFFF_0000)
+}
+
+/// Multi-device Ring-AllReduceSum (reduce-scatter + all-gather across `D` devices).
+/// Leaves every device holding the exact elementwise sum across all shards.
+pub fn ring_all_reduce_sum(shards: &mut [Vec<f64>]) -> Result<(), String> {
+    let d = shards.len();
+    if d == 0 {
+        return Ok(());
+    }
+    let n = shards[0].len();
+    if shards.iter().any(|s| s.len() != n) {
+        return Err("ring_all_reduce_sum: mismatched shard lengths".into());
+    }
+    if d == 1 || n == 0 {
+        return Ok(());
+    }
+    // Partition `[0..n)` into `d` contiguous chunks for ring reduce-scatter + all-gather.
+    let chunk = (n + d - 1) / d;
+    let chunk_range = |c: usize| -> (usize, usize) {
+        let lo = (c * chunk).min(n);
+        let hi = ((c + 1) * chunk).min(n);
+        (lo, hi)
+    };
+    // Phase 1: `d - 1` ring reduce-scatter steps.
+    for step in 0..(d - 1) {
+        let mut updates: Vec<(usize, usize, usize, Vec<f64>)> = Vec::with_capacity(d);
+        for rank in 0..d {
+            let send_chunk = (rank + d - step) % d;
+            let dst_rank = (rank + 1) % d;
+            let (lo, hi) = chunk_range(send_chunk);
+            updates.push((dst_rank, lo, hi, shards[rank][lo..hi].to_vec()));
+        }
+        for (dst_rank, lo, hi, data) in updates {
+            for (dst, src) in shards[dst_rank][lo..hi].iter_mut().zip(data.iter()) {
+                *dst += *src;
+            }
+        }
+    }
+    // Phase 2: `d - 1` ring all-gather steps.
+    for step in 0..(d - 1) {
+        let mut copies: Vec<(usize, usize, usize, Vec<f64>)> = Vec::with_capacity(d);
+        for rank in 0..d {
+            let send_chunk = (rank + 1 + d - step) % d;
+            let dst_rank = (rank + 1) % d;
+            let (lo, hi) = chunk_range(send_chunk);
+            copies.push((dst_rank, lo, hi, shards[rank][lo..hi].to_vec()));
+        }
+        for (dst_rank, lo, hi, data) in copies {
+            shards[dst_rank][lo..hi].copy_from_slice(&data);
+        }
+    }
+    Ok(())
+}
+
+/// Concatenates per-device shards along the sharded axis (AllGather collective).
+pub fn all_gather_concat(shards: &[Vec<f64>]) -> Vec<f64> {
+    let mut out = Vec::new();
+    for s in shards {
+        out.extend_from_slice(s);
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct SpmdStepResult {
+    pub loss: f64,
+    pub w1: Vec<f64>,
+    pub w2: Vec<f64>,
+    pub loss_scale: f32,
+}
+
+/// Simulates a 2-layer ReLU MLP training step under Data-Parallel SPMD across `devices` ranks
+/// with Ring-AllReduceSum gradient synchronization (row-major `x[batch, in_dim]`,
+/// `w1[in_dim, hidden]`, `w2[hidden, out_dim]`, `target[batch, out_dim]`).
+pub fn simulate_spmd_dp_mlp_step(
+    x: &[f64],
+    target: &[f64],
+    w1: &[f64],
+    w2: &[f64],
+    batch: usize,
+    in_dim: usize,
+    hidden: usize,
+    out_dim: usize,
+    lr: f64,
+    devices: usize,
+) -> Result<SpmdStepResult, String> {
+    if devices == 0 || batch % devices != 0 {
+        return Err(format!("batch {} must be divisible by devices {}", batch, devices));
+    }
+    let micro_b = batch / devices;
+    let mut grad_w1_shards = vec![vec![0.0f64; in_dim * hidden]; devices];
+    let mut grad_w2_shards = vec![vec![0.0f64; hidden * out_dim]; devices];
+    let mut loss_shards = vec![vec![0.0f64; 1]; devices];
+
+    for rank in 0..devices {
+        let b_start = rank * micro_b;
+        for bi in 0..micro_b {
+            let b = b_start + bi;
+            let mut h = vec![0.0f64; hidden];
+            for j in 0..hidden {
+                let mut acc = 0.0;
+                for i in 0..in_dim {
+                    acc += x[b * in_dim + i] * w1[i * hidden + j];
+                }
+                h[j] = if acc > 0.0 { acc } else { 0.0 };
+            }
+            let mut y = vec![0.0f64; out_dim];
+            let mut dy = vec![0.0f64; out_dim];
+            for k in 0..out_dim {
+                let mut acc = 0.0;
+                for j in 0..hidden {
+                    acc += h[j] * w2[j * out_dim + k];
+                }
+                y[k] = acc;
+                let diff = y[k] - target[b * out_dim + k];
+                loss_shards[rank][0] += 0.5 * diff * diff;
+                dy[k] = diff;
+            }
+            let mut dh = vec![0.0f64; hidden];
+            for j in 0..hidden {
+                let mut acc = 0.0;
+                for k in 0..out_dim {
+                    grad_w2_shards[rank][j * out_dim + k] += h[j] * dy[k];
+                    acc += dy[k] * w2[j * out_dim + k];
+                }
+                dh[j] = if h[j] > 0.0 { acc } else { 0.0 };
+            }
+            for i in 0..in_dim {
+                for j in 0..hidden {
+                    grad_w1_shards[rank][i * hidden + j] += x[b * in_dim + i] * dh[j];
+                }
+            }
+        }
+    }
+
+    ring_all_reduce_sum(&mut grad_w1_shards)?;
+    ring_all_reduce_sum(&mut grad_w2_shards)?;
+    ring_all_reduce_sum(&mut loss_shards)?;
+
+    let inv_b = 1.0 / (batch as f64);
+    let mut new_w1 = w1.to_vec();
+    let mut new_w2 = w2.to_vec();
+    for idx in 0..new_w1.len() {
+        new_w1[idx] -= lr * grad_w1_shards[0][idx] * inv_b;
+    }
+    for idx in 0..new_w2.len() {
+        new_w2[idx] -= lr * grad_w2_shards[0][idx] * inv_b;
+    }
+    Ok(SpmdStepResult {
+        loss: loss_shards[0][0] * inv_b,
+        w1: new_w1,
+        w2: new_w2,
+        loss_scale: 1.0,
+    })
+}
+
+/// Simulates Megatron-style Tensor-Parallel (Column-Parallel W1 + Row-Parallel W2 + AllReduceSum)
+/// forward pass across `devices` ranks (`hidden % devices == 0`).
+pub fn simulate_spmd_tp_mlp_forward(
+    x: &[f64],
+    w1: &[f64],
+    w2: &[f64],
+    batch: usize,
+    in_dim: usize,
+    hidden: usize,
+    out_dim: usize,
+    devices: usize,
+) -> Result<Vec<f64>, String> {
+    if devices == 0 || hidden % devices != 0 {
+        return Err(format!("hidden {} must be divisible by devices {}", hidden, devices));
+    }
+    let h_local = hidden / devices;
+    let mut partial_outs = vec![vec![0.0f64; batch * out_dim]; devices];
+
+    for rank in 0..devices {
+        let h_off = rank * h_local;
+        for b in 0..batch {
+            let mut h_sh = vec![0.0f64; h_local];
+            for jl in 0..h_local {
+                let j = h_off + jl;
+                let mut acc = 0.0;
+                for i in 0..in_dim {
+                    acc += x[b * in_dim + i] * w1[i * hidden + j];
+                }
+                h_sh[jl] = if acc > 0.0 { acc } else { 0.0 };
+            }
+            for k in 0..out_dim {
+                let mut acc = 0.0;
+                for jl in 0..h_local {
+                    let j = h_off + jl;
+                    acc += h_sh[jl] * w2[j * out_dim + k];
+                }
+                partial_outs[rank][b * out_dim + k] = acc;
+            }
+        }
+    }
+
+    ring_all_reduce_sum(&mut partial_outs)?;
+    Ok(partial_outs.into_iter().next().unwrap_or_default())
+}
+
+/// Deterministic BF16 mixed-precision checkpoint state (FP32 master weights + dynamic loss scale).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixedPrecisionCheckpoint {
+    pub step: usize,
+    pub master_w: Vec<f32>,
+    pub loss_scale: f32,
+}
+
+/// Runs `steps` deterministic BF16 mixed-precision SGD steps with dynamic loss scaling and
+/// FP32 master weights, enabling bit-exact checkpoint/resume equivalence checks.
+pub fn run_bf16_mixed_precision_steps(
+    mut ckpt: MixedPrecisionCheckpoint,
+    x: &[f32],
+    target: &[f32],
+    batch: usize,
+    dim: usize,
+    lr: f32,
+    steps: usize,
+) -> (MixedPrecisionCheckpoint, f32) {
+    let mut last_loss = 0.0f32;
+    for _ in 0..steps {
+        let w_bf16: Vec<f32> = ckpt.master_w.iter().map(|&v| round_bf16(v)).collect();
+        let mut grad_scaled = vec![0.0f32; dim];
+        let mut loss_acc = 0.0f32;
+        for b in 0..batch {
+            let mut pred = 0.0f32;
+            for i in 0..dim {
+                let xi = round_bf16(x[b * dim + i]);
+                pred += xi * w_bf16[i];
+            }
+            let diff = pred - target[b];
+            loss_acc += 0.5 * diff * diff;
+            let scaled_diff = diff * ckpt.loss_scale;
+            for i in 0..dim {
+                grad_scaled[i] += scaled_diff * round_bf16(x[b * dim + i]);
+            }
+        }
+        let inv_scale = 1.0f32 / (ckpt.loss_scale * (batch as f32));
+        let has_non_finite = grad_scaled.iter().any(|g| !g.is_finite());
+        if has_non_finite {
+            ckpt.loss_scale = (ckpt.loss_scale * 0.5).max(1.0);
+        } else {
+            for i in 0..dim {
+                ckpt.master_w[i] -= lr * (grad_scaled[i] * inv_scale);
+            }
+            if ckpt.step % 4 == 3 && ckpt.loss_scale < 65536.0 {
+                ckpt.loss_scale *= 2.0;
+            }
+        }
+        ckpt.step += 1;
+        last_loss = loss_acc / (batch as f32);
+    }
+    (ckpt, last_loss)
+}

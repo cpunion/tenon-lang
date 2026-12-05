@@ -28,6 +28,23 @@ Compiler architecture hardening, unified Typed SSA Lowered-IR, MIR Verifier Mile
 - **Contract-Aware `taut doc`, Strict `taut pkg verify` & Release Readiness (PR #79)**:
   - Upgraded `taut doc` (`crates/taut-cli/src/cli/doc.rs`) to emit static HTML (with live sidebar search), Markdown (`API.md`), and `search-index.json` including `///` doc comments, `requires`/`ensures`/`where` contracts, `@domain.attr` tags, `impl` methods, and `@ffi.repr(C)` byte-offset ABI layout tables.
   - Hardened `taut pkg verify` with per-package SHA-256 mismatch diagnostics, placeholder digest rejection, `--workspace` support, and `verify_package_bundle_integrity`; added `packaging/scripts/check-ecosystem-sync.sh`.
+- **Fine-Grained Capability Effects `io[Cap]` & Lexical `phase(store)` Blocks (PR #80)**:
+  - Added explicit capability effect sets `/ io[Fs, Net, Clock, Db, Env, Process, Stdio, Gpu]` and `/ io[]` with Fail-Closed subset enforcement (`E0860`) across syscalls, user callees, and effect-polymorphic callbacks.
+  - Added context-sensitive `phase(store) { ... }` / `phase store { ... }` short access blocks enforcing no `await` (`E0861`), no structural store mutation/reassignment (`E0862`), and no store/view escape (`E0863`) across JIT and LLVM AOT with zero runtime overhead and `live_objects == 0`.
+- **Minimal-TCB Proof Kernel, First-Class Quint Export & MIR Coverage Telemetry (PR #81)**:
+  - Added zero-external-dependency, WASM-compatible `crates/taut-prove/src/proof_kernel.rs` (`taut verify-proofs <dir> --solver kernel|all`) auditing SHA-256 committed algebraic proof steps (`IntervalContains`, `CongruenceAdd`, `BoundsIndexSafe`, `LinearCombination`, `OctagonTriangle`, `InductionTermination`, `SmtCertIntegrity`).
+  - Added first-class Quint (`.qnt` + `.scope.json`) protocol export (`taut modelcheck --export-quint <dir> --backend quint`) for user `impl StateMachine` and built-in distributed protocols, plus MIR verification coverage percentage reporting (`mir_coverage_pct()`).
+- **RPO Unified `ssa_ir` Expansion, Kernel-Parked N-Way `select` & `AsyncIterator` (PR #82)**:
+  - Upgraded `taut-lower::ssa_ir` to Reverse Post-Order (RPO) block lowering with `MirType::Any` merge-param refinement, adding full Tuple (`TAG_TUPLE = 9`) and payload `Enum` destructuring with 3-way differential parity (`Interpreter == Cranelift JIT == LLVM AOT`, `live_objects == 0`).
+  - Added kernel-parked fair round-robin `taut_chan_select_n_timeout` (TSan verified across 4 channels), `std.sync.sync.select_recv_any_timeout`, `std.core.iter.AsyncIterator`, and `ChannelStream[T]`.
+- **Package Evolution SemVer Gate, Multi-Node Raft-KV Substrate, OS Sandbox & `SyncArchetype` (PR #83)**:
+  - Integrated `taut_evolve::check_evolution` into `taut pkg publish --prev` and `taut pkg verify --evolve-against` (Fail-Closed blocking breaking schema changes without a major SemVer bump).
+  - Added multi-node deterministic Raft-KV consensus substrate (`crates/taut-dist/src/raft_substrate.rs`) with split-brain quorum fencing & snapshot recovery, symlink-hardened macOS Apple Seatbelt / Linux rlimit OS sandbox (`crates/taut-dist/src/sandbox.rs`), and extensible `pub interface SyncArchetype` in `std/sync/topology.taut`.
+- **Windows Native CI, Android/Windows ELF/COFF ABI Checks & Stage-3 Expansion (PR #84)**:
+  - Added native `windows-latest` CI job in `.github/workflows/ci.yml` and structural Android AArch64 ELF64 / Windows ARM64 & x86_64 COFF ABI symbol verification (`crates/taut-llvm/tests/cross_target_abi.rs`).
+  - Expanded 0%-Rust Stage-3 self-hosting compiler with `mutate`, `phase(store)`, and LIFO `defer` cleanup blocks while keeping bit-exact SHA-256 Stage-3 == Stage-4 `.ll` & `.o` fixed point.
+- **Multi-Device SPMD Collectives, BF16 Checkpoint Parity & Qualification Harness (PR #85)**:
+  - Added executable Ring-AllReduceSum / AllGather, Data-Parallel (DP=2/4/8), Megatron Tensor-Parallel (TP=2/4/8), and BF16 dynamic loss-scaling checkpoint/resume bit-exact parity verification in `crates/taut-gpu/src/tile_ir/ad_spmd.rs` + `tests/gpu/qualify_hetero.py`.
 
 ---
 
