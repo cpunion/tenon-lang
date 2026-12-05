@@ -3131,6 +3131,400 @@ pub extern "C" fn taut_simd_u8x16_reduce_sum(v: i64) -> i64 {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_bytes_cmpeq_mask16(buf: i64, off: i64, target: i64) -> i64 {
+    if buf == 0 || off < 0 {
+        return 0;
+    }
+    unsafe {
+        let hdr = buf as *mut ObjHeader;
+        let len = (*hdr).len;
+        let o = off as usize;
+        if o.saturating_add(16) > len {
+            return 0;
+        }
+        let p = (fields_ptr(hdr) as *const u8).add(o);
+        let t = (target & 0xFF) as u8;
+        let mut mask = 0i64;
+        for i in 0..16 {
+            if *p.add(i) == t {
+                mask |= 1i64 << i;
+            }
+        }
+        mask
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_bytes_cmplt_mask16(buf: i64, off: i64, bound: i64) -> i64 {
+    if buf == 0 || off < 0 {
+        return 0;
+    }
+    unsafe {
+        let hdr = buf as *mut ObjHeader;
+        let len = (*hdr).len;
+        let o = off as usize;
+        if o.saturating_add(16) > len {
+            return 0;
+        }
+        let p = (fields_ptr(hdr) as *const u8).add(o);
+        let b = (bound & 0xFF) as u8;
+        let mut mask = 0i64;
+        for i in 0..16 {
+            if *p.add(i) < b {
+                mask |= 1i64 << i;
+            }
+        }
+        mask
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_bytes_cmpgt_mask16(buf: i64, off: i64, bound: i64) -> i64 {
+    if buf == 0 || off < 0 {
+        return 0;
+    }
+    unsafe {
+        let hdr = buf as *mut ObjHeader;
+        let len = (*hdr).len;
+        let o = off as usize;
+        if o.saturating_add(16) > len {
+            return 0;
+        }
+        let p = (fields_ptr(hdr) as *const u8).add(o);
+        let b = (bound & 0xFF) as u8;
+        let mut mask = 0i64;
+        for i in 0..16 {
+            if *p.add(i) > b {
+                mask |= 1i64 << i;
+            }
+        }
+        mask
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_u8x16_load_bytes(buf: i64, off: i64) -> i64 {
+    let out = simd_alloc(16);
+    unsafe {
+        let po = fields_ptr(out) as *mut u8;
+        std::ptr::write_bytes(po, 0, 16);
+        if buf != 0 && off >= 0 {
+            let hdr = buf as *mut ObjHeader;
+            let len = (*hdr).len;
+            let o = off as usize;
+            if o < len {
+                let avail = (len - o).min(16);
+                let src = (fields_ptr(hdr) as *const u8).add(o);
+                std::ptr::copy_nonoverlapping(src, po, avail);
+            }
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_u8x16_cmpeq_mask(v: i64, target: i64) -> i64 {
+    if v == 0 {
+        return 0;
+    }
+    unsafe {
+        let p = fields_ptr(v as *mut ObjHeader) as *const u8;
+        let t = (target & 0xFF) as u8;
+        let mut mask = 0i64;
+        for i in 0..16 {
+            if *p.add(i) == t {
+                mask |= 1i64 << i;
+            }
+        }
+        mask
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_u8x16_cmpeq_vec_mask(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    unsafe {
+        let pa = fields_ptr(a as *mut ObjHeader) as *const u8;
+        let pb = fields_ptr(b as *mut ObjHeader) as *const u8;
+        let mut mask = 0i64;
+        for i in 0..16 {
+            if *pa.add(i) == *pb.add(i) {
+                mask |= 1i64 << i;
+            }
+        }
+        mask
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_u8x16_cmplt_mask(v: i64, bound: i64) -> i64 {
+    if v == 0 {
+        return 0;
+    }
+    unsafe {
+        let p = fields_ptr(v as *mut ObjHeader) as *const u8;
+        let b = (bound & 0xFF) as u8;
+        let mut mask = 0i64;
+        for i in 0..16 {
+            if *p.add(i) < b {
+                mask |= 1i64 << i;
+            }
+        }
+        mask
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_u8x16_shuffle(table: i64, indices: i64) -> i64 {
+    let out = simd_alloc(16);
+    unsafe {
+        let po = fields_ptr(out) as *mut u8;
+        std::ptr::write_bytes(po, 0, 16);
+        if table != 0 && indices != 0 {
+            let pt = fields_ptr(table as *mut ObjHeader) as *const u8;
+            let pi = fields_ptr(indices as *mut ObjHeader) as *const u8;
+            for i in 0..16 {
+                let idx = *pi.add(i);
+                *po.add(i) = if idx < 16 { *pt.add(idx as usize) } else { 0 };
+            }
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x4_load(xs: i64, off: i64) -> i64 {
+    let out = simd_alloc(16);
+    unsafe {
+        let po = fields_ptr(out) as *mut f32;
+        for i in 0..4 {
+            *po.add(i) = 0.0f32;
+        }
+        if xs != 0 && off >= 0 {
+            let hdr = xs as *mut ObjHeader;
+            let len = (*hdr).len;
+            let o = off as usize;
+            if o < len {
+                let avail = (len - o).min(4);
+                if (*hdr).tag == 19 {
+                    let src = (fields_ptr(hdr) as *const f32).add(o);
+                    for i in 0..avail {
+                        *po.add(i) = *src.add(i);
+                    }
+                } else {
+                    let src = fields_ptr(hdr).add(o);
+                    for i in 0..avail {
+                        *po.add(i) = f32::from_bits(*src.add(i) as u32);
+                    }
+                }
+            }
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f64x4_load(xs: i64, off: i64) -> i64 {
+    let out = simd_alloc(32);
+    unsafe {
+        let po = fields_ptr(out) as *mut f64;
+        for i in 0..4 {
+            *po.add(i) = 0.0f64;
+        }
+        if xs != 0 && off >= 0 {
+            let hdr = xs as *mut ObjHeader;
+            let len = (*hdr).len;
+            let o = off as usize;
+            if o < len {
+                let avail = (len - o).min(4);
+                let src = (fields_ptr(hdr) as *const f64).add(o);
+                for i in 0..avail {
+                    *po.add(i) = *src.add(i);
+                }
+            }
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x4_select(mask: i64, a: i64, b: i64) -> i64 {
+    let out = simd_alloc(16);
+    unsafe {
+        let pa = fields_ptr(a as *mut ObjHeader) as *const f32;
+        let pb = fields_ptr(b as *mut ObjHeader) as *const f32;
+        let po = fields_ptr(out) as *mut f32;
+        for i in 0..4 {
+            *po.add(i) = if ((mask >> i) & 1) != 0 { *pa.add(i) } else { *pb.add(i) };
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f64x4_select(mask: i64, a: i64, b: i64) -> i64 {
+    let out = simd_alloc(32);
+    unsafe {
+        let pa = fields_ptr(a as *mut ObjHeader) as *const f64;
+        let pb = fields_ptr(b as *mut ObjHeader) as *const f64;
+        let po = fields_ptr(out) as *mut f64;
+        for i in 0..4 {
+            *po.add(i) = if ((mask >> i) & 1) != 0 { *pa.add(i) } else { *pb.add(i) };
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x8_splat(v: i64) -> i64 {
+    let out = simd_alloc(32);
+    unsafe {
+        let f = f32::from_bits(v as u32);
+        let po = fields_ptr(out) as *mut f32;
+        for i in 0..8 {
+            *po.add(i) = f;
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x8_from_halves(lo: i64, hi: i64) -> i64 {
+    let out = simd_alloc(32);
+    unsafe {
+        let plo = fields_ptr(lo as *mut ObjHeader) as *const f32;
+        let phi = fields_ptr(hi as *mut ObjHeader) as *const f32;
+        let po = fields_ptr(out) as *mut f32;
+        for i in 0..4 {
+            *po.add(i) = *plo.add(i);
+            *po.add(i + 4) = *phi.add(i);
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x8_load(xs: i64, off: i64) -> i64 {
+    let out = simd_alloc(32);
+    unsafe {
+        let po = fields_ptr(out) as *mut f32;
+        for i in 0..8 {
+            *po.add(i) = 0.0f32;
+        }
+        if xs != 0 && off >= 0 {
+            let hdr = xs as *mut ObjHeader;
+            let len = (*hdr).len;
+            let o = off as usize;
+            if o < len {
+                let avail = (len - o).min(8);
+                if (*hdr).tag == 19 {
+                    let src = (fields_ptr(hdr) as *const f32).add(o);
+                    for i in 0..avail {
+                        *po.add(i) = *src.add(i);
+                    }
+                } else {
+                    let src = fields_ptr(hdr).add(o);
+                    for i in 0..avail {
+                        *po.add(i) = f32::from_bits(*src.add(i) as u32);
+                    }
+                }
+            }
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x8_lane(vec: i64, idx: i64) -> i64 {
+    if vec == 0 || !(0..8).contains(&idx) {
+        return 0;
+    }
+    unsafe { (*(fields_ptr(vec as *mut ObjHeader) as *const u32).add(idx as usize)) as i64 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x8_binop(a: i64, b: i64, op: i64) -> i64 {
+    let out = simd_alloc(32);
+    unsafe {
+        let pa = fields_ptr(a as *mut ObjHeader) as *const f32;
+        let pb = fields_ptr(b as *mut ObjHeader) as *const f32;
+        let po = fields_ptr(out) as *mut f32;
+        for i in 0..8 {
+            let x = *pa.add(i);
+            let y = *pb.add(i);
+            *po.add(i) = match op {
+                0 => x + y,
+                1 => x - y,
+                2 => x * y,
+                3 => x / y,
+                4 => x.min(y),
+                _ => x.max(y),
+            };
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x8_fma(a: i64, b: i64, c: i64) -> i64 {
+    let out = simd_alloc(32);
+    unsafe {
+        let pa = fields_ptr(a as *mut ObjHeader) as *const f32;
+        let pb = fields_ptr(b as *mut ObjHeader) as *const f32;
+        let pc = fields_ptr(c as *mut ObjHeader) as *const f32;
+        let po = fields_ptr(out) as *mut f32;
+        for i in 0..8 {
+            *po.add(i) = (*pa.add(i)).mul_add(*pb.add(i), *pc.add(i));
+        }
+    }
+    out as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x8_reduce_sum(v: i64) -> i64 {
+    if v == 0 {
+        return 0;
+    }
+    unsafe {
+        let p = fields_ptr(v as *mut ObjHeader) as *const f32;
+        let mut s = 0.0f32;
+        for i in 0..8 {
+            s += *p.add(i);
+        }
+        s.to_bits() as i64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x8_dot(a: i64, b: i64) -> i64 {
+    unsafe {
+        let pa = fields_ptr(a as *mut ObjHeader) as *const f32;
+        let pb = fields_ptr(b as *mut ObjHeader) as *const f32;
+        let mut s = 0.0f32;
+        for i in 0..8 {
+            s += *pa.add(i) * *pb.add(i);
+        }
+        s.to_bits() as i64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_simd_f32x8_select(mask: i64, a: i64, b: i64) -> i64 {
+    let out = simd_alloc(32);
+    unsafe {
+        let pa = fields_ptr(a as *mut ObjHeader) as *const f32;
+        let pb = fields_ptr(b as *mut ObjHeader) as *const f32;
+        let po = fields_ptr(out) as *mut f32;
+        for i in 0..8 {
+            *po.add(i) = if ((mask >> i) & 1) != 0 { *pa.add(i) } else { *pb.add(i) };
+        }
+    }
+    out as i64
+}
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod reactor_tests {
     use super::*;

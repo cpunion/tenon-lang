@@ -341,6 +341,12 @@ impl CheckerCtx {
                 | BinOp::Shl
                 | BinOp::Shr => {
                     let lt = self.infer_expr_type_expected(left, expected, var_types);
+                    let lbase = self.resolve_base_type(&lt);
+                    if let Some(sk) = SimdKind::from_type_expr(&lbase) {
+                        if sk.binop_builtin(*op).is_some() {
+                            return named_ty(sk.canonical_name());
+                        }
+                    }
                     let op_method = match op {
                         BinOp::Add => Some("add"),
                         BinOp::Sub => Some("sub"),

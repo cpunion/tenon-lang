@@ -159,6 +159,7 @@ impl ScalarKind {
 pub enum SimdKind {
     F16x8,
     F32x4,
+    F32x8,
     F64x4,
     I32x4,
     I64x4,
@@ -170,6 +171,7 @@ impl SimdKind {
         match name {
             "Float16x8" | "F16x8" => Some(Self::F16x8),
             "Float32x4" | "F32x4" => Some(Self::F32x4),
+            "Float32x8" | "F32x8" => Some(Self::F32x8),
             "Float64x4" | "F64x4" => Some(Self::F64x4),
             "Int32x4" | "I32x4" => Some(Self::I32x4),
             "Int64x4" | "I64x4" => Some(Self::I64x4),
@@ -189,6 +191,7 @@ impl SimdKind {
                 return match (ScalarKind::from_name(&elem)?, lanes) {
                     (ScalarKind::F16, 8) => Some(Self::F16x8),
                     (ScalarKind::F32, 4) => Some(Self::F32x4),
+                    (ScalarKind::F32, 8) => Some(Self::F32x8),
                     (ScalarKind::F64, 4) => Some(Self::F64x4),
                     (ScalarKind::I32, 4) => Some(Self::I32x4),
                     (ScalarKind::I64, 4) => Some(Self::I64x4),
@@ -203,7 +206,7 @@ impl SimdKind {
     pub fn lane_kind(self) -> ScalarKind {
         match self {
             Self::F16x8 => ScalarKind::F16,
-            Self::F32x4 => ScalarKind::F32,
+            Self::F32x4 | Self::F32x8 => ScalarKind::F32,
             Self::F64x4 => ScalarKind::F64,
             Self::I32x4 => ScalarKind::I32,
             Self::I64x4 => ScalarKind::I64,
@@ -213,7 +216,7 @@ impl SimdKind {
 
     pub fn lanes(self) -> usize {
         match self {
-            Self::F16x8 => 8,
+            Self::F16x8 | Self::F32x8 => 8,
             Self::U8x16 => 16,
             _ => 4,
         }
@@ -231,6 +234,7 @@ impl SimdKind {
         match self {
             Self::F16x8 => "<8 x half>",
             Self::F32x4 => "<4 x float>",
+            Self::F32x8 => "<8 x float>",
             Self::F64x4 => "<4 x double>",
             Self::I32x4 => "<4 x i32>",
             Self::I64x4 => "<4 x i64>",
@@ -242,10 +246,59 @@ impl SimdKind {
         match self {
             Self::F16x8 => "Float16x8",
             Self::F32x4 => "Float32x4",
+            Self::F32x8 => "Float32x8",
             Self::F64x4 => "Float64x4",
             Self::I32x4 => "Int32x4",
             Self::I64x4 => "Int64x4",
             Self::U8x16 => "UInt8x16",
+        }
+    }
+
+    /// Maps first-class arithmetic/bitwise SIMD operators (`+`, `-`, `*`, `/`, `^`)
+    /// to `(builtin_name, op_code)`.
+    pub fn binop_builtin(self, op: crate::ast::BinOp) -> Option<(&'static str, i64)> {
+        use crate::ast::BinOp;
+        match self {
+            Self::F32x4 => match op {
+                BinOp::Add => Some(("simd_f32x4_binop", 0)),
+                BinOp::Sub => Some(("simd_f32x4_binop", 1)),
+                BinOp::Mul => Some(("simd_f32x4_binop", 2)),
+                BinOp::Div => Some(("simd_f32x4_binop", 3)),
+                _ => None,
+            },
+            Self::F32x8 => match op {
+                BinOp::Add => Some(("simd_f32x8_binop", 0)),
+                BinOp::Sub => Some(("simd_f32x8_binop", 1)),
+                BinOp::Mul => Some(("simd_f32x8_binop", 2)),
+                BinOp::Div => Some(("simd_f32x8_binop", 3)),
+                _ => None,
+            },
+            Self::F64x4 => match op {
+                BinOp::Add => Some(("simd_f64x4_binop", 0)),
+                BinOp::Sub => Some(("simd_f64x4_binop", 1)),
+                BinOp::Mul => Some(("simd_f64x4_binop", 2)),
+                BinOp::Div => Some(("simd_f64x4_binop", 3)),
+                _ => None,
+            },
+            Self::I32x4 => match op {
+                BinOp::Add => Some(("simd_i32x4_binop", 0)),
+                BinOp::Sub => Some(("simd_i32x4_binop", 1)),
+                BinOp::Mul => Some(("simd_i32x4_binop", 2)),
+                _ => None,
+            },
+            Self::I64x4 => match op {
+                BinOp::Add => Some(("simd_i64x4_binop", 0)),
+                BinOp::Sub => Some(("simd_i64x4_binop", 1)),
+                BinOp::Mul => Some(("simd_i64x4_binop", 2)),
+                _ => None,
+            },
+            Self::U8x16 => match op {
+                BinOp::Add => Some(("simd_u8x16_binop", 0)),
+                BinOp::Sub => Some(("simd_u8x16_binop", 1)),
+                BinOp::BitXor => Some(("simd_u8x16_binop", 2)),
+                _ => None,
+            },
+            Self::F16x8 => None,
         }
     }
 }

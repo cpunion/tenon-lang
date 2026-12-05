@@ -363,6 +363,80 @@ fn llvm_aot_systems_suite_simd_threads_tcp_zero_leaks() {
 }
 
 #[test]
+fn llvm_aot_and_jit_simd_f32x8_masks_operators_parity_zero_leaks() {
+    let src = r#"
+fn main() Int {
+    let a = simd_f32x4_new(1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32)
+    let b = simd_f32x4_new(5.0 as Float32, 6.0 as Float32, 7.0 as Float32, 8.0 as Float32)
+    let c = (a + b) * simd_f32x4_splat(2.0 as Float32) - a
+    let s4 = simd_f32x4_reduce_sum(c) as Int
+
+    let xs = [
+        1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32,
+        5.0 as Float32, 6.0 as Float32, 7.0 as Float32, 8.0 as Float32
+    ]
+    let v8 = simd_f32x8_load(xs, 0)
+    let w8 = simd_f32x8_from_halves(simd_f32x4_splat(1.0 as Float32), simd_f32x4_splat(2.0 as Float32))
+    let f8 = simd_f32x8_fma(v8, w8, simd_f32x8_splat(1.0 as Float32))
+    let sel8 = simd_f32x8_select(85, v8 + w8, f8)
+    let d8 = simd_f32x8_dot(v8, w8) as Int
+    let r8 = simd_f32x8_reduce_sum(sel8) as Int
+
+    let txt = "012345\"789\\bcdef"
+    let mq = simd_bytes_cmpeq_mask16(txt, 0, 34)
+    let mb = simd_bytes_cmpeq_mask16(txt, 0, 92)
+    let u = simd_u8x16_load_bytes(txt, 0)
+    let mu = simd_u8x16_cmpeq_mask(u, 34)
+    let ux = u ^ simd_u8x16_splat(0 as UInt8)
+    let mv = simd_u8x16_cmpeq_vec_mask(u, ux)
+
+    let tbl = simd_u8x16_load_bytes("ABCDEFGHIJKLMNOP", 0)
+    var ib = bytes_filled(16, 255)
+    ib = bytes_set(ib, 0, 15)
+    ib = bytes_set(ib, 1, 0)
+    let shuf = simd_u8x16_shuffle(tbl, simd_u8x16_load_bytes(ib, 0))
+    let sh0 = simd_u8x16_lane(shuf, 0) as Int
+
+    s4 + d8 + r8 + ctz(mq) + ctz(mb) + (if mu == mq { 1 } else { 0 }) + (if mv == 65535 { 1 } else { 0 }) + sh0
+}
+"#;
+    let prog = parse(src).expect("parse failed");
+    let rep = taut_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+    let jit_val = {
+        let _guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = taut_rt::perceus::snapshot_stats().live_objects;
+        let engine = taut_codegen::jit::JitProgram::compile(&prog).expect("JIT compile failed");
+        let v = engine.call_0("main").expect("JIT call_0 failed");
+        let after = taut_rt::perceus::snapshot_stats().live_objects;
+        assert_eq!(after - before, 0, "JIT leaked objects: {}", after - before);
+        v
+    };
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("taut_llvm_simd_f32x8_{}", pid));
+    let ir_path = std::env::temp_dir().join(format!("taut_llvm_simd_f32x8_{}.ll", pid));
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        emit_ll_path: Some(ir_path.clone()),
+        ..Default::default()
+    };
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).unwrap();
+    let ir = fs::read_to_string(&ir_path).unwrap();
+    let _ = fs::remove_file(&ir_path);
+    assert!(ir.contains("<8 x float>"), "LLVM AOT must emit <8 x float> IR");
+    assert!(ir.contains("@llvm.fma.v8f32"), "LLVM AOT must emit @llvm.fma.v8f32");
+    assert!(ir.contains("bitcast <16 x i1>"), "LLVM AOT must emit zero-alloc <16 x i1> -> i16 bitmask");
+    assert!(ir.contains("select <8 x i1>"), "LLVM AOT must emit native vector select <8 x i1>");
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "AOT failed: {}", String::from_utf8_lossy(&run.stderr));
+    let expected = format!("main() => {}", jit_val);
+    assert!(stdout.contains(&expected), "AOT/JIT mismatch: expected {}, got {}", expected, stdout);
+    assert!(stdout.contains("live_objects=0"), "AOT leaked objects: {}", stdout);
+}
+
+#[test]
 fn llvm_aot_bidirectional_c_ffi_and_header_gen() {
     let pid = std::process::id();
     let tmp = std::env::temp_dir();
