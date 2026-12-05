@@ -74,7 +74,16 @@ def main() -> int:
             print(r.stderr, file=sys.stderr)
             return r.returncode
 
-    report: dict = {"device": "unknown", "gemm_f16": [], "flash_attn_f16": [], "rmsnorm_f32": None, "q4_0_gemv": None}
+    report: dict = {
+        "device": "unknown",
+        "gemm_f16": [],
+        "flash_attn_f16": [],
+        "flash_attn_bwd_f16": None,
+        "gqa_decode_f16": None,
+        "moe_swiglu_f16": None,
+        "rmsnorm_f32": None,
+        "q4_0_gemv": None,
+    }
     for ln in r.stdout.strip().splitlines():
         parts = ln.split("|")
         tag = parts[0]
@@ -101,6 +110,27 @@ def main() -> int:
                     "max_err": float(parts[4]),
                 }
             )
+        elif tag == "FLASH_ATTN_BWD_F16":
+            report["flash_attn_bwd_f16"] = {
+                "shape": parts[1],
+                "ms": float(parts[2]),
+                "tflops": float(parts[3]),
+                "max_err": float(parts[4]),
+            }
+        elif tag == "GQA_DECODE_F16":
+            report["gqa_decode_f16"] = {
+                "shape": parts[1],
+                "ms": float(parts[2]),
+                "gbps": float(parts[3]),
+                "max_err": float(parts[4]),
+            }
+        elif tag == "MOE_SWIGLU_F16":
+            report["moe_swiglu_f16"] = {
+                "shape": parts[1],
+                "ms": float(parts[2]),
+                "gbps": float(parts[3]),
+                "max_err": float(parts[4]),
+            }
         elif tag == "RMSNORM_F32":
             report["rmsnorm_f32"] = {
                 "shape": parts[1],
@@ -129,6 +159,27 @@ def main() -> int:
             f"| FP16 Causal FlashAttention-2 (`tile_flash_attn_generated.h`) | `{fa['shape']}` | "
             f"`{fa['ms']:.4f} ms` | FP64 CPU ref | "
             f"**`{fa['tflops']:.2f} TFLOPS`** | exact err `{fa['max_err']:.5f}` |"
+        )
+    if report["flash_attn_bwd_f16"]:
+        fb = report["flash_attn_bwd_f16"]
+        print(
+            f"| FP16 Causal FlashAttention-2 Backward `dQ/dK/dV` (`tile_flash_attn_bwd_generated.h`) | `{fb['shape']}` | "
+            f"`{fb['ms']:.4f} ms` | FP64 CPU exact grad | "
+            f"**`{fb['tflops']:.2f} TFLOPS`** | zero-atomic err `{fb['max_err']:.5f}` |"
+        )
+    if report["gqa_decode_f16"]:
+        gq = report["gqa_decode_f16"]
+        print(
+            f"| FP16 GQA KV-Cache FlashDecoding (`tile_gqa_decode_generated.h`) | `{gq['shape']}` | "
+            f"`{gq['ms']:.4f} ms` | FP64 CPU ref | "
+            f"**`{gq['gbps']:.1f} GB/s`** | err `{gq['max_err']:.5f}` |"
+        )
+    if report["moe_swiglu_f16"]:
+        mo = report["moe_swiglu_f16"]
+        print(
+            f"| FP16 Fused SwiGLU + Sparse MoE Top-K (`tile_moe_swiglu_generated.h`) | `{mo['shape']}` | "
+            f"`{mo['ms']:.4f} ms` | FP64 CPU ref | "
+            f"**`{mo['gbps']:.1f} GB/s`** | err `{mo['max_err']:.5f}` |"
         )
     if report["rmsnorm_f32"]:
         rm = report["rmsnorm_f32"]

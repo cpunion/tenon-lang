@@ -1347,3 +1347,439 @@ pub fn emit_tile_cuda_gemm_header(
         k8,
     )
 }
+
+// =================================================================================================
+// Phase C2: Standalone LLM Inference & Training Tile-IR CUDA Emitters
+//   1. Grouped-Query Attention (GQA) KV-Cache FlashDecoding (`tile_gqa_decode_generated.cuh`)
+//   2. Fused SwiGLU + Sparse MoE Top-K Expert MLP (`tile_moe_swiglu_generated.cuh`)
+//   3. FlashAttention-2 Backward (`dQ`, `dK`, `dV`) (`tile_flash_attn_bwd_generated.cuh`)
+// =================================================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCudaGqaDecodeConfig {
+    pub head_dim: u32,
+    pub num_warps: u32,
+}
+
+impl TileCudaGqaDecodeConfig {
+    pub fn hopper_default(head_dim: u32) -> Self {
+        Self {
+            head_dim: if head_dim <= 64 { 64 } else { 128 },
+            num_warps: 4,
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        Self {
+            head_dim: if self.head_dim <= 64 { 64 } else { 128 },
+            num_warps: self.num_warps.clamp(2, 8),
+        }
+    }
+
+    pub fn threads_per_block(self) -> u32 {
+        self.normalized().num_warps * 32
+    }
+
+    pub fn smem_bytes(self) -> u32 {
+        let n = self.normalized();
+        (n.num_warps * 2 + n.num_warps * n.head_dim) * 4
+    }
+}
+
+pub fn emit_tile_cuda_gqa_decode_header(
+    cfg_d64: TileCudaGqaDecodeConfig,
+    cfg_d128: TileCudaGqaDecodeConfig,
+) -> String {
+    let c64 = cfg_d64.normalized();
+    let c128 = cfg_d128.normalized();
+    let emit_fn = |kname: &str, c: TileCudaGqaDecodeConfig| -> String {
+        let d = c.head_dim;
+        let nw = c.num_warps;
+        let tpb = c.threads_per_block();
+        let elems_per_lane = d / 32;
+        format!(
+            "extern \"C\" __global__ __launch_bounds__({tpb}u, 2)\n\
+             void {kname}(\n\
+             \tconst __half* __restrict__ Q,\n\
+             \tconst __half* __restrict__ K,\n\
+             \tconst __half* __restrict__ V,\n\
+             \t__half* __restrict__ Out,\n\
+             \tuint32_t num_q_heads, uint32_t num_kv_heads, uint32_t kv_len, float scale\n\
+             ) {{\n\
+             \tconst uint32_t q_head = blockIdx.x;\n\
+             \tif (q_head >= num_q_heads) return;\n\
+             \tconstexpr uint32_t NW = {nw}u;\n\
+             \tconstexpr uint32_t D = {d}u;\n\
+             \tconstexpr uint32_t EPL = {elems_per_lane}u;\n\
+             \tconst uint32_t warp = threadIdx.x >> 5;\n\
+             \tconst uint32_t lane = threadIdx.x & 31u;\n\
+             \tconst uint32_t gqa_ratio = (num_kv_heads > 0u && num_q_heads >= num_kv_heads) ? (num_q_heads / num_kv_heads) : 1u;\n\
+             \tconst uint32_t kv_head = q_head / gqa_ratio;\n\
+             \tfloat q_reg[EPL];\n\
+             \tfloat acc[EPL];\n\
+             \t#pragma unroll\n\
+             \tfor (uint32_t e = 0u; e < EPL; ++e) {{\n\
+             \t\tq_reg[e] = __half2float(Q[(size_t)q_head * D + lane * EPL + e]);\n\
+             \t\tacc[e] = 0.0f;\n\
+             \t}}\n\
+             \tfloat m_i = -1e38f;\n\
+             \tfloat l_i = 0.0f;\n\
+             \tconst size_t kv_base = (size_t)kv_head * (size_t)kv_len * D;\n\
+             \tfor (uint32_t t = warp; t < kv_len; t += NW) {{\n\
+             \t\tsize_t off = kv_base + (size_t)t * D + lane * EPL;\n\
+             \t\tfloat pd = 0.0f;\n\
+             \t\t#pragma unroll\n\
+             \t\tfor (uint32_t e = 0u; e < EPL; ++e) pd = fmaf(q_reg[e], __half2float(K[off + e]), pd);\n\
+             \t\t#pragma unroll\n\
+             \t\tfor (uint32_t sh = 16u; sh > 0u; sh >>= 1) pd += __shfl_xor_sync(0xffffffffu, pd, sh);\n\
+             \t\tfloat score = pd * scale;\n\
+             \t\tfloat new_m = fmaxf(m_i, score);\n\
+             \t\tfloat alpha = (l_i == 0.0f) ? 0.0f : exp2f((m_i - new_m) * 1.4426950408889634f);\n\
+             \t\tfloat p = exp2f((score - new_m) * 1.4426950408889634f);\n\
+             \t\t#pragma unroll\n\
+             \t\tfor (uint32_t e = 0u; e < EPL; ++e) acc[e] = fmaf(__half2float(V[off + e]), p, acc[e] * alpha);\n\
+             \t\tl_i = fmaf(l_i, alpha, p);\n\
+             \t\tm_i = new_m;\n\
+             \t}}\n\
+             \t__shared__ float s_m[NW];\n\
+             \t__shared__ float s_l[NW];\n\
+             \t__shared__ float s_acc[NW * D];\n\
+             \tif (lane == 0u) {{ s_m[warp] = m_i; s_l[warp] = l_i; }}\n\
+             \t#pragma unroll\n\
+             \tfor (uint32_t e = 0u; e < EPL; ++e) s_acc[warp * D + lane * EPL + e] = acc[e];\n\
+             \t__syncthreads();\n\
+             \tif (warp == 0u) {{\n\
+             \t\tfloat m_glob = -1e38f;\n\
+             \t\tfor (uint32_t w = 0u; w < NW; ++w) if (s_l[w] > 0.0f) m_glob = fmaxf(m_glob, s_m[w]);\n\
+             \t\tfloat l_glob = 0.0f;\n\
+             \t\tfloat out_v[EPL];\n\
+             \t\t#pragma unroll\n\
+             \t\tfor (uint32_t e = 0u; e < EPL; ++e) out_v[e] = 0.0f;\n\
+             \t\tfor (uint32_t w = 0u; w < NW; ++w) {{\n\
+             \t\t\tif (s_l[w] > 0.0f) {{\n\
+             \t\t\t\tfloat wt = exp2f((s_m[w] - m_glob) * 1.4426950408889634f);\n\
+             \t\t\t\tl_glob += s_l[w] * wt;\n\
+             \t\t\t\t#pragma unroll\n\
+             \t\t\t\tfor (uint32_t e = 0u; e < EPL; ++e) out_v[e] = fmaf(s_acc[w * D + lane * EPL + e], wt, out_v[e]);\n\
+             \t\t\t}}\n\
+             \t\t}}\n\
+             \t\tfloat inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;\n\
+             \t\t#pragma unroll\n\
+             \t\tfor (uint32_t e = 0u; e < EPL; ++e) Out[(size_t)q_head * D + lane * EPL + e] = __float2half(out_v[e] * inv_l);\n\
+             \t}}\n\
+             }}\n"
+        )
+    };
+    format!(
+        "// DO NOT EDIT — Auto-generated verbatim by `taut_gpu::tile_ir::emit_cuda_tpu::emit_tile_cuda_gqa_decode_header`.\n\
+         // Checked byte-for-byte by `cargo test -p taut-gpu tile_ir_generated_cuda_gqa_decode_header_is_byte_exact`.\n\
+         #ifndef TAUT_TILE_CUDA_GQA_DECODE_GENERATED_CUH\n\
+         #define TAUT_TILE_CUDA_GQA_DECODE_GENERATED_CUH\n\
+         #include <stdint.h>\n\n\
+         static constexpr uint32_t kTautCudaGqaDecodeD64Threads = {}u;\n\
+         static constexpr uint32_t kTautCudaGqaDecodeD64SmemBytes = {}u;\n\
+         static constexpr uint32_t kTautCudaGqaDecodeD128Threads = {}u;\n\
+         static constexpr uint32_t kTautCudaGqaDecodeD128SmemBytes = {}u;\n\n\
+         #ifdef __CUDACC__\n\
+         #include <cuda_fp16.h>\n\
+         {}\n\
+         {}\
+         #endif /* __CUDACC__ */\n\
+         #endif /* TAUT_TILE_CUDA_GQA_DECODE_GENERATED_CUH */\n",
+        c64.threads_per_block(),
+        c64.smem_bytes(),
+        c128.threads_per_block(),
+        c128.smem_bytes(),
+        emit_fn("taut_tile_cuda_gqa_decode_f16_d64", c64),
+        emit_fn("taut_tile_cuda_gqa_decode_f16_d128", c128),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCudaMoeSwigluConfig {
+    pub rows_per_block: u32,
+}
+
+impl TileCudaMoeSwigluConfig {
+    pub fn hopper_default() -> Self {
+        Self { rows_per_block: 4 }
+    }
+
+    pub fn normalized(self) -> Self {
+        Self {
+            rows_per_block: self.rows_per_block.clamp(1, 8),
+        }
+    }
+
+    pub fn threads_per_block(self) -> u32 {
+        self.normalized().rows_per_block * 32
+    }
+}
+
+pub fn emit_tile_cuda_moe_swiglu_header(cfg: TileCudaMoeSwigluConfig) -> String {
+    let n = cfg.normalized();
+    let rpb = n.rows_per_block;
+    let tpb = n.threads_per_block();
+    format!(
+        "// DO NOT EDIT — Auto-generated verbatim by `taut_gpu::tile_ir::emit_cuda_tpu::emit_tile_cuda_moe_swiglu_header`.\n\
+         // Checked byte-for-byte by `cargo test -p taut-gpu tile_ir_generated_cuda_moe_swiglu_header_is_byte_exact`.\n\
+         #ifndef TAUT_TILE_CUDA_MOE_SWIGLU_GENERATED_CUH\n\
+         #define TAUT_TILE_CUDA_MOE_SWIGLU_GENERATED_CUH\n\
+         #include <stdint.h>\n\n\
+         static constexpr uint32_t kTautCudaMoeSwigluRowsPerBlock = {rpb}u;\n\
+         static constexpr uint32_t kTautCudaMoeSwigluThreads = {tpb}u;\n\n\
+         #ifdef __CUDACC__\n\
+         #include <cuda_fp16.h>\n\
+         extern \"C\" __global__ __launch_bounds__({tpb}u, 2)\n\
+         void taut_tile_cuda_moe_swiglu_f16(\n\
+         \tconst __half2* __restrict__ x,\n\
+         \tconst __half2* __restrict__ w_gate,\n\
+         \tconst __half2* __restrict__ w_up,\n\
+         \tconst uint32_t* __restrict__ expert_ids,\n\
+         \tconst float* __restrict__ expert_weights,\n\
+         \t__half* __restrict__ out,\n\
+         \tuint32_t hidden_dim, uint32_t inter_dim, uint32_t top_k, uint32_t num_experts\n\
+         ) {{\n\
+         \tconst uint32_t warp = threadIdx.x >> 5;\n\
+         \tconst uint32_t lane = threadIdx.x & 31u;\n\
+         \tconst uint32_t row = blockIdx.x * {rpb}u + warp;\n\
+         \tconst uint32_t slot = blockIdx.y;\n\
+         \tif (row >= inter_dim || slot >= top_k) return;\n\
+         \tconst uint32_t eid = expert_ids[slot];\n\
+         \tif (eid >= num_experts) return;\n\
+         \tconst float route_w = expert_weights[slot];\n\
+         \tconst uint32_t k2_len = hidden_dim >> 1;\n\
+         \tconst size_t row_base = ((size_t)eid * (size_t)inter_dim + (size_t)row) * (size_t)k2_len;\n\
+         \tfloat acc_g = 0.0f, acc_u = 0.0f;\n\
+         \tfor (uint32_t k2 = lane; k2 < k2_len; k2 += 32u) {{\n\
+         \t\tfloat2 xv = __half22float2(x[k2]);\n\
+         \t\tfloat2 gv = __half22float2(w_gate[row_base + k2]);\n\
+         \t\tfloat2 uv = __half22float2(w_up[row_base + k2]);\n\
+         \t\tacc_g = fmaf(xv.x, gv.x, fmaf(xv.y, gv.y, acc_g));\n\
+         \t\tacc_u = fmaf(xv.x, uv.x, fmaf(xv.y, uv.y, acc_u));\n\
+         \t}}\n\
+         \t#pragma unroll\n\
+         \tfor (uint32_t sh = 16u; sh > 0u; sh >>= 1) {{\n\
+         \t\tacc_g += __shfl_xor_sync(0xffffffffu, acc_g, sh);\n\
+         \t\tacc_u += __shfl_xor_sync(0xffffffffu, acc_u, sh);\n\
+         \t}}\n\
+         \tif (lane == 0u) {{\n\
+         \t\tfloat silu_g = acc_g / (1.0f + __expf(-acc_g));\n\
+         \t\tout[(size_t)slot * (size_t)inter_dim + (size_t)row] = __float2half(silu_g * acc_u * route_w);\n\
+         \t}}\n\
+         }}\n\
+         #endif /* __CUDACC__ */\n\
+         #endif /* TAUT_TILE_CUDA_MOE_SWIGLU_GENERATED_CUH */\n"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCudaFlashAttnBwdConfig {
+    pub head_dim: u32,
+    pub rows_per_block: u32,
+    pub block_tile: u32,
+}
+
+impl TileCudaFlashAttnBwdConfig {
+    pub fn hopper_default(head_dim: u32) -> Self {
+        Self {
+            head_dim: if head_dim <= 64 { 64 } else { 128 },
+            rows_per_block: 4,
+            block_tile: 16,
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        Self {
+            head_dim: if self.head_dim <= 64 { 64 } else { 128 },
+            rows_per_block: self.rows_per_block.clamp(2, 8),
+            block_tile: self.block_tile.clamp(8, 32),
+        }
+    }
+
+    pub fn threads_per_block(self) -> u32 {
+        self.normalized().rows_per_block * 32
+    }
+
+    pub fn smem_bytes(self) -> u32 {
+        let n = self.normalized();
+        n.block_tile * n.head_dim * 2 * 2 + n.block_tile * 8
+    }
+}
+
+pub fn emit_tile_cuda_flash_attn_bwd_header(
+    cfg_d64: TileCudaFlashAttnBwdConfig,
+    cfg_d128: TileCudaFlashAttnBwdConfig,
+) -> String {
+    let c64 = cfg_d64.normalized();
+    let c128 = cfg_d128.normalized();
+    let emit_pair = |c: TileCudaFlashAttnBwdConfig| -> String {
+        let d = c.head_dim;
+        let rpb = c.rows_per_block;
+        let bt = c.block_tile;
+        let tpb = c.threads_per_block();
+        let epl = d / 32;
+        let suffix = if d == 128 { "d128" } else { "d64" };
+        format!(
+            "extern \"C\" __global__ __launch_bounds__({tpb}u, 2)\n\
+             void taut_tile_cuda_flash_attn_bwd_dq_f16_{suffix}(\n\
+             \tconst __half* __restrict__ Q, const __half* __restrict__ K, const __half* __restrict__ V,\n\
+             \tconst __half* __restrict__ dO, const float* __restrict__ L, const float* __restrict__ D_buf,\n\
+             \t__half* __restrict__ dQ, uint32_t num_heads, uint32_t seq_len, float scale, uint32_t causal\n\
+             ) {{\n\
+             \tconstexpr uint32_t RPB = {rpb}u, BT = {bt}u, D = {d}u, EPL = {epl}u;\n\
+             \tconst uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;\n\
+             \tconst uint32_t head = blockIdx.y, qi = blockIdx.x * RPB + warp;\n\
+             \tif (head >= num_heads) return;\n\
+             \tconst bool active = qi < seq_len;\n\
+             \tconst size_t hbase = (size_t)head * (size_t)seq_len;\n\
+             \tfloat q_reg[EPL], do_reg[EPL], dq_acc[EPL];\n\
+             \t#pragma unroll\n\
+             \tfor (uint32_t e = 0u; e < EPL; ++e) {{\n\
+             \t\tq_reg[e] = active ? __half2float(Q[(hbase + qi) * D + lane * EPL + e]) : 0.0f;\n\
+             \t\tdo_reg[e] = active ? __half2float(dO[(hbase + qi) * D + lane * EPL + e]) : 0.0f;\n\
+             \t\tdq_acc[e] = 0.0f;\n\
+             \t}}\n\
+             \tconst float l_i = active ? L[hbase + qi] : 0.0f;\n\
+             \tconst float d_i = active ? D_buf[hbase + qi] : 0.0f;\n\
+             \t__shared__ __half sK[BT * D];\n\
+             \t__shared__ __half sV[BT * D];\n\
+             \tconst uint32_t j_lim = causal ? min(seq_len, blockIdx.x * RPB + RPB) : seq_len;\n\
+             \tfor (uint32_t j0 = 0u; j0 < j_lim; j0 += BT) {{\n\
+             \t\tfor (uint32_t r = warp; r < BT; r += RPB) {{\n\
+             \t\t\tuint32_t kj = j0 + r;\n\
+             \t\t\t#pragma unroll\n\
+             \t\t\tfor (uint32_t e = 0u; e < EPL; ++e) {{\n\
+             \t\t\t\tsK[r * D + lane * EPL + e] = (kj < seq_len) ? K[(hbase + kj) * D + lane * EPL + e] : __float2half(0.0f);\n\
+             \t\t\t\tsV[r * D + lane * EPL + e] = (kj < seq_len) ? V[(hbase + kj) * D + lane * EPL + e] : __float2half(0.0f);\n\
+             \t\t\t}}\n\
+             \t\t}}\n\
+             \t\t__syncthreads();\n\
+             \t\tif (active) {{\n\
+             \t\t\tuint32_t j_end = min(BT, seq_len - j0);\n\
+             \t\t\tfor (uint32_t jj = 0u; jj < j_end; ++jj) {{\n\
+             \t\t\t\tif (causal && (j0 + jj) > qi) break;\n\
+             \t\t\t\tfloat s = 0.0f, dp = 0.0f;\n\
+             \t\t\t\t#pragma unroll\n\
+             \t\t\t\tfor (uint32_t e = 0u; e < EPL; ++e) {{\n\
+             \t\t\t\t\ts = fmaf(q_reg[e], __half2float(sK[jj * D + lane * EPL + e]), s);\n\
+             \t\t\t\t\tdp = fmaf(do_reg[e], __half2float(sV[jj * D + lane * EPL + e]), dp);\n\
+             \t\t\t\t}}\n\
+             \t\t\t\t#pragma unroll\n\
+             \t\t\t\tfor (uint32_t sh = 16u; sh > 0u; sh >>= 1) {{\n\
+             \t\t\t\t\ts += __shfl_xor_sync(0xffffffffu, s, sh);\n\
+             \t\t\t\t\tdp += __shfl_xor_sync(0xffffffffu, dp, sh);\n\
+             \t\t\t\t}}\n\
+             \t\t\t\tfloat p = exp2f((s * scale - l_i) * 1.4426950408889634f);\n\
+             \t\t\t\tfloat ds = p * (dp - d_i) * scale;\n\
+             \t\t\t\t#pragma unroll\n\
+             \t\t\t\tfor (uint32_t e = 0u; e < EPL; ++e) dq_acc[e] = fmaf(__half2float(sK[jj * D + lane * EPL + e]), ds, dq_acc[e]);\n\
+             \t\t\t}}\n\
+             \t\t}}\n\
+             \t\t__syncthreads();\n\
+             \t}}\n\
+             \tif (active) {{\n\
+             \t\t#pragma unroll\n\
+             \t\tfor (uint32_t e = 0u; e < EPL; ++e) dQ[(hbase + qi) * D + lane * EPL + e] = __float2half(dq_acc[e]);\n\
+             \t}}\n\
+             }}\n\
+             extern \"C\" __global__ __launch_bounds__({tpb}u, 2)\n\
+             void taut_tile_cuda_flash_attn_bwd_dkv_f16_{suffix}(\n\
+             \tconst __half* __restrict__ Q, const __half* __restrict__ K, const __half* __restrict__ V,\n\
+             \tconst __half* __restrict__ dO, const float* __restrict__ L, const float* __restrict__ D_buf,\n\
+             \t__half* __restrict__ dK, __half* __restrict__ dV, uint32_t num_heads, uint32_t seq_len, float scale, uint32_t causal\n\
+             ) {{\n\
+             \tconstexpr uint32_t RPB = {rpb}u, BT = {bt}u, D = {d}u, EPL = {epl}u;\n\
+             \tconst uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;\n\
+             \tconst uint32_t head = blockIdx.y, kj = blockIdx.x * RPB + warp;\n\
+             \tif (head >= num_heads) return;\n\
+             \tconst bool active = kj < seq_len;\n\
+             \tconst size_t hbase = (size_t)head * (size_t)seq_len;\n\
+             \tfloat k_reg[EPL], v_reg[EPL], dk_acc[EPL], dv_acc[EPL];\n\
+             \t#pragma unroll\n\
+             \tfor (uint32_t e = 0u; e < EPL; ++e) {{\n\
+             \t\tk_reg[e] = active ? __half2float(K[(hbase + kj) * D + lane * EPL + e]) : 0.0f;\n\
+             \t\tv_reg[e] = active ? __half2float(V[(hbase + kj) * D + lane * EPL + e]) : 0.0f;\n\
+             \t\tdk_acc[e] = 0.0f; dv_acc[e] = 0.0f;\n\
+             \t}}\n\
+             \t__shared__ __half sQ[BT * D];\n\
+             \t__shared__ __half sdO[BT * D];\n\
+             \t__shared__ float sL[BT];\n\
+             \t__shared__ float sD[BT];\n\
+             \tconst uint32_t i_start = causal ? ((blockIdx.x * RPB) / BT) * BT : 0u;\n\
+             \tfor (uint32_t i0 = i_start; i0 < seq_len; i0 += BT) {{\n\
+             \t\tfor (uint32_t r = warp; r < BT; r += RPB) {{\n\
+             \t\t\tuint32_t qi = i0 + r;\n\
+             \t\t\t#pragma unroll\n\
+             \t\t\tfor (uint32_t e = 0u; e < EPL; ++e) {{\n\
+             \t\t\t\tsQ[r * D + lane * EPL + e] = (qi < seq_len) ? Q[(hbase + qi) * D + lane * EPL + e] : __float2half(0.0f);\n\
+             \t\t\t\tsdO[r * D + lane * EPL + e] = (qi < seq_len) ? dO[(hbase + qi) * D + lane * EPL + e] : __float2half(0.0f);\n\
+             \t\t\t}}\n\
+             \t\t\tif (lane == 0u) {{ sL[r] = (qi < seq_len) ? L[hbase + qi] : 0.0f; sD[r] = (qi < seq_len) ? D_buf[hbase + qi] : 0.0f; }}\n\
+             \t\t}}\n\
+             \t\t__syncthreads();\n\
+             \t\tif (active) {{\n\
+             \t\t\tuint32_t i_end = min(BT, seq_len - i0);\n\
+             \t\t\tfor (uint32_t ii = 0u; ii < i_end; ++ii) {{\n\
+             \t\t\t\tif (causal && (i0 + ii) < kj) continue;\n\
+             \t\t\t\tfloat s = 0.0f, dp = 0.0f;\n\
+             \t\t\t\t#pragma unroll\n\
+             \t\t\t\tfor (uint32_t e = 0u; e < EPL; ++e) {{\n\
+             \t\t\t\t\ts = fmaf(__half2float(sQ[ii * D + lane * EPL + e]), k_reg[e], s);\n\
+             \t\t\t\t\tdp = fmaf(__half2float(sdO[ii * D + lane * EPL + e]), v_reg[e], dp);\n\
+             \t\t\t\t}}\n\
+             \t\t\t\t#pragma unroll\n\
+             \t\t\t\tfor (uint32_t sh = 16u; sh > 0u; sh >>= 1) {{\n\
+             \t\t\t\t\ts += __shfl_xor_sync(0xffffffffu, s, sh);\n\
+             \t\t\t\t\tdp += __shfl_xor_sync(0xffffffffu, dp, sh);\n\
+             \t\t\t\t}}\n\
+             \t\t\t\tfloat p = exp2f((s * scale - sL[ii]) * 1.4426950408889634f);\n\
+             \t\t\t\tfloat ds = p * (dp - sD[ii]) * scale;\n\
+             \t\t\t\t#pragma unroll\n\
+             \t\t\t\tfor (uint32_t e = 0u; e < EPL; ++e) {{\n\
+             \t\t\t\t\tdv_acc[e] = fmaf(__half2float(sdO[ii * D + lane * EPL + e]), p, dv_acc[e]);\n\
+             \t\t\t\t\tdk_acc[e] = fmaf(__half2float(sQ[ii * D + lane * EPL + e]), ds, dk_acc[e]);\n\
+             \t\t\t\t}}\n\
+             \t\t\t}}\n\
+             \t\t}}\n\
+             \t\t__syncthreads();\n\
+             \t}}\n\
+             \tif (active) {{\n\
+             \t\t#pragma unroll\n\
+             \t\tfor (uint32_t e = 0u; e < EPL; ++e) {{\n\
+             \t\t\tdK[(hbase + kj) * D + lane * EPL + e] = __float2half(dk_acc[e]);\n\
+             \t\t\tdV[(hbase + kj) * D + lane * EPL + e] = __float2half(dv_acc[e]);\n\
+             \t\t}}\n\
+             \t}}\n\
+             }}\n"
+        )
+    };
+    format!(
+        "// DO NOT EDIT — Auto-generated verbatim by `taut_gpu::tile_ir::emit_cuda_tpu::emit_tile_cuda_flash_attn_bwd_header`.\n\
+         // Checked byte-for-byte by `cargo test -p taut-gpu tile_ir_generated_cuda_flash_attn_bwd_header_is_byte_exact`.\n\
+         #ifndef TAUT_TILE_CUDA_FLASH_ATTN_BWD_GENERATED_CUH\n\
+         #define TAUT_TILE_CUDA_FLASH_ATTN_BWD_GENERATED_CUH\n\
+         #include <stdint.h>\n\n\
+         static constexpr uint32_t kTautCudaFlashAttnBwdD64RowsPerBlock = {}u;\n\
+         static constexpr uint32_t kTautCudaFlashAttnBwdD64Threads = {}u;\n\
+         static constexpr uint32_t kTautCudaFlashAttnBwdD64SmemBytes = {}u;\n\
+         static constexpr uint32_t kTautCudaFlashAttnBwdD128RowsPerBlock = {}u;\n\
+         static constexpr uint32_t kTautCudaFlashAttnBwdD128Threads = {}u;\n\
+         static constexpr uint32_t kTautCudaFlashAttnBwdD128SmemBytes = {}u;\n\n\
+         #ifdef __CUDACC__\n\
+         #include <cuda_fp16.h>\n\
+         {}\n\
+         {}\
+         #endif /* __CUDACC__ */\n\
+         #endif /* TAUT_TILE_CUDA_FLASH_ATTN_BWD_GENERATED_CUH */\n",
+        c64.rows_per_block,
+        c64.threads_per_block(),
+        c64.smem_bytes(),
+        c128.rows_per_block,
+        c128.threads_per_block(),
+        c128.smem_bytes(),
+        emit_pair(c64),
+        emit_pair(c128),
+    )
+}
+

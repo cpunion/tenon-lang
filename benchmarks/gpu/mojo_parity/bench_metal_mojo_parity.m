@@ -22,6 +22,9 @@
 #include "../../../std/gpu/metal/tile_flash_attn_generated.h"
 #include "../../../std/gpu/metal/tile_rmsnorm_generated.h"
 #include "../../../std/gpu/metal/tile_q4_0_gemv_generated.h"
+#include "../../../std/gpu/metal/tile_gqa_decode_generated.h"
+#include "../../../std/gpu/metal/tile_moe_swiglu_generated.h"
+#include "../../../std/gpu/metal/tile_flash_attn_bwd_generated.h"
 
 static int cmp_double(const void* a, const void* b) {
     double da = *(const double*)a, db = *(const double*)b;
@@ -37,6 +40,9 @@ typedef struct { uint32_t M, N, K; } GemmArgs;
 typedef struct { uint32_t num_heads, seq_len, head_dim; float scale; uint32_t causal; } FlashAttnArgs;
 typedef struct { uint32_t dim, n_groups; float eps; uint32_t shared_w; } TautTileNormArgs;
 typedef struct { uint32_t out_dim, in_dim, add_res; } TautTileQ4GemvArgs;
+typedef struct { uint32_t num_q_heads, num_kv_heads, kv_len, head_dim, num_splits; float scale; } GqaDecodeArgs;
+typedef struct { uint32_t hidden_dim, inter_dim, top_k, num_experts; } MoeSwigluArgs;
+typedef struct { uint32_t num_heads, seq_len, head_dim; float scale; uint32_t causal; } FlashAttnBwdArgs;
 
 static void bench_gemm(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> pso, uint32_t N) {
     size_t elems = (size_t)N * (size_t)N;
@@ -354,6 +360,397 @@ static void bench_flash_attn(
     printf("FLASH_ATTN_F16|%ux%ux%u|%.4f|%.2f|%.5f\n", H, N, D, med, tflops, max_err);
 }
 
+static void bench_gqa_decode(
+    id<MTLDevice> dev,
+    id<MTLCommandQueue> q,
+    id<MTLComputePipelineState> psoSplit,
+    id<MTLComputePipelineState> psoReduce,
+    uint32_t Hq,
+    uint32_t Hkv,
+    uint32_t kv_len,
+    uint32_t D,
+    uint32_t num_splits,
+    uint32_t tptg
+) {
+    size_t q_elems = (size_t)Hq * D;
+    size_t kv_elems = (size_t)Hkv * kv_len * D;
+    size_t part_slots = (size_t)Hq * num_splits;
+    id<MTLBuffer> bQ = [dev newBufferWithLength:q_elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bK = [dev newBufferWithLength:kv_elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bV = [dev newBufferWithLength:kv_elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bPm = [dev newBufferWithLength:part_slots * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bPl = [dev newBufferWithLength:part_slots * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bPa = [dev newBufferWithLength:part_slots * D * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bO = [dev newBufferWithLength:q_elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    _Float16* pQ = (_Float16*)bQ.contents;
+    _Float16* pK = (_Float16*)bK.contents;
+    _Float16* pV = (_Float16*)bV.contents;
+    for (size_t i = 0; i < q_elems; ++i) pQ[i] = (_Float16)(((int)(i % 23) - 11) * 0.04f);
+    for (size_t i = 0; i < kv_elems; ++i) {
+        pK[i] = (_Float16)(((int)((i * 5) % 29) - 14) * 0.04f);
+        pV[i] = (_Float16)(((int)((i * 7) % 19) - 9) * 0.05f);
+    }
+    GqaDecodeArgs args = { Hq, Hkv, kv_len, D, num_splits, 1.0f / sqrtf((float)D) };
+    MTLSize gridSplit = MTLSizeMake(num_splits, Hkv, 1);
+    MTLSize tgSplit = MTLSizeMake(tptg, 1, 1);
+    MTLSize gridRed = MTLSizeMake(Hq, 1, 1);
+    MTLSize tgRed = MTLSizeMake(32, 1, 1);
+
+    const int warmup = 4, reps = 15;
+    double ms[reps];
+    for (int r = -warmup; r < reps; ++r) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        {
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:psoSplit];
+            [e setBuffer:bQ offset:0 atIndex:0];
+            [e setBuffer:bK offset:0 atIndex:1];
+            [e setBuffer:bV offset:0 atIndex:2];
+            [e setBuffer:bPm offset:0 atIndex:3];
+            [e setBuffer:bPl offset:0 atIndex:4];
+            [e setBuffer:bPa offset:0 atIndex:5];
+            [e setBytes:&args length:sizeof(args) atIndex:6];
+            [e dispatchThreadgroups:gridSplit threadsPerThreadgroup:tgSplit];
+            [e endEncoding];
+        }
+        {
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:psoReduce];
+            [e setBuffer:bPm offset:0 atIndex:0];
+            [e setBuffer:bPl offset:0 atIndex:1];
+            [e setBuffer:bPa offset:0 atIndex:2];
+            [e setBuffer:bO offset:0 atIndex:3];
+            [e setBytes:&args length:sizeof(args) atIndex:4];
+            [e dispatchThreadgroups:gridRed threadsPerThreadgroup:tgRed];
+            [e endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            fprintf(stderr, "Metal GQA decode failed\n");
+            exit(1);
+        }
+        if (r >= 0) ms[r] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+
+    // Exact FP64 CPU reference check across sampled query heads
+    const _Float16* pO = (const _Float16*)bO.contents;
+    double scale = 1.0 / sqrt((double)D);
+    double max_err = 0.0;
+    double* scores = (double*)malloc((size_t)kv_len * sizeof(double));
+    uint32_t ratio = Hq / Hkv;
+    uint32_t check_h[3] = { 0, Hq / 2, Hq - 1 };
+    for (int ci = 0; ci < 3; ++ci) {
+        uint32_t h = check_h[ci];
+        uint32_t kvh = h / ratio;
+        const _Float16* Qh = pQ + (size_t)h * D;
+        const _Float16* Kh = pK + (size_t)kvh * kv_len * D;
+        const _Float16* Vh = pV + (size_t)kvh * kv_len * D;
+        const _Float16* Oh = pO + (size_t)h * D;
+        double mx = -1e30;
+        for (uint32_t t = 0; t < kv_len; ++t) {
+            double dot = 0.0;
+            for (uint32_t d = 0; d < D; ++d) dot += (double)Qh[d] * (double)Kh[(size_t)t * D + d];
+            scores[t] = dot * scale;
+            if (scores[t] > mx) mx = scores[t];
+        }
+        double denom = 0.0;
+        for (uint32_t t = 0; t < kv_len; ++t) { scores[t] = exp(scores[t] - mx); denom += scores[t]; }
+        for (uint32_t d = 0; d < D; ++d) {
+            double ref = 0.0;
+            for (uint32_t t = 0; t < kv_len; ++t) ref += (scores[t] / denom) * (double)Vh[(size_t)t * D + d];
+            double got = (double)Oh[d];
+            if (!isfinite(got)) { fprintf(stderr, "Non-finite GQA decode output\n"); exit(1); }
+            double e = fabs(got - ref);
+            if (e > max_err) max_err = e;
+        }
+    }
+    free(scores);
+    if (max_err > 0.01) {
+        fprintf(stderr, "GQA decode parity failed: max_err=%f\n", max_err);
+        exit(1);
+    }
+    double med = median_of(ms, reps);
+    // Unique KV cache bytes read (K+V) + Q + Out
+    double bytes = ((double)kv_elems * 2.0 + (double)q_elems * 2.0) * (double)sizeof(_Float16);
+    double gbps = bytes / (med * 1e-3) / 1e9;
+    printf("GQA_DECODE_F16|%uq_%ukv_x%ux%u|%.4f|%.1f|%.5f\n", Hq, Hkv, kv_len, D, med, gbps, max_err);
+}
+
+static void bench_moe_swiglu(
+    id<MTLDevice> dev,
+    id<MTLCommandQueue> q,
+    id<MTLComputePipelineState> pso
+) {
+    const uint32_t hidden = 4096, inter = 2048, top_k = 2, num_experts = 8;
+    size_t w_elems = (size_t)num_experts * inter * hidden;
+    id<MTLBuffer> bx = [dev newBufferWithLength:(size_t)hidden * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bwg = [dev newBufferWithLength:w_elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bwu = [dev newBufferWithLength:w_elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> beids = [dev newBufferWithLength:top_k * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bews = [dev newBufferWithLength:top_k * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bout = [dev newBufferWithLength:(size_t)top_k * inter * sizeof(_Float16) options:MTLResourceStorageModeShared];
+
+    _Float16* px = (_Float16*)bx.contents;
+    _Float16* pwg = (_Float16*)bwg.contents;
+    _Float16* pwu = (_Float16*)bwu.contents;
+    uint32_t* peids = (uint32_t*)beids.contents;
+    float* pews = (float*)bews.contents;
+    for (uint32_t i = 0; i < hidden; ++i) px[i] = (_Float16)(((int)(i % 19) - 9) * 0.03f);
+    peids[0] = 2u; peids[1] = 6u;
+    pews[0] = 0.65f; pews[1] = 0.35f;
+    // Populate routed experts + spot entries so init stays fast
+    for (uint32_t slot = 0; slot < top_k; ++slot) {
+        size_t base = (size_t)peids[slot] * inter * hidden;
+        for (size_t i = 0; i < (size_t)inter * hidden; ++i) {
+            pwg[base + i] = (_Float16)(((int)((i * 3 + slot) % 23) - 11) * 0.01f);
+            pwu[base + i] = (_Float16)(((int)((i * 5 + slot) % 29) - 14) * 0.01f);
+        }
+    }
+
+    MoeSwigluArgs args = { hidden, inter, top_k, num_experts };
+    MTLSize grid = MTLSizeMake((inter + kTautTileMoeSwigluRowsPerTg - 1u) / kTautTileMoeSwigluRowsPerTg, top_k, 1);
+    MTLSize tg = MTLSizeMake(kTautTileMoeSwigluThreadsPerTg, 1, 1);
+
+    const int warmup = 4, reps = 15;
+    double ms[reps];
+    for (int r = -warmup; r < reps; ++r) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:pso];
+        [e setBuffer:bx offset:0 atIndex:0];
+        [e setBuffer:bwg offset:0 atIndex:1];
+        [e setBuffer:bwu offset:0 atIndex:2];
+        [e setBuffer:beids offset:0 atIndex:3];
+        [e setBuffer:bews offset:0 atIndex:4];
+        [e setBuffer:bout offset:0 atIndex:5];
+        [e setBytes:&args length:sizeof(args) atIndex:6];
+        [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            fprintf(stderr, "Metal MoE SwiGLU failed\n");
+            exit(1);
+        }
+        if (r >= 0) ms[r] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+
+    const _Float16* pout = (const _Float16*)bout.contents;
+    double max_err = 0.0;
+    uint32_t check_rows[4] = { 0, 17, 513, inter - 1 };
+    for (uint32_t slot = 0; slot < top_k; ++slot) {
+        size_t ebase = (size_t)peids[slot] * inter * hidden;
+        for (int ci = 0; ci < 4; ++ci) {
+            uint32_t row = check_rows[ci];
+            double g = 0.0, u = 0.0;
+            for (uint32_t k = 0; k < hidden; ++k) {
+                double xv = (double)px[k];
+                g += xv * (double)pwg[ebase + (size_t)row * hidden + k];
+                u += xv * (double)pwu[ebase + (size_t)row * hidden + k];
+            }
+            double ref = (g / (1.0 + exp(-g))) * u * (double)pews[slot];
+            double got = (double)pout[(size_t)slot * inter + row];
+            if (!isfinite(got)) { fprintf(stderr, "Non-finite MoE SwiGLU output\n"); exit(1); }
+            double e = fabs(got - ref);
+            if (e > max_err) max_err = e;
+        }
+    }
+    if (max_err > 0.02) {
+        fprintf(stderr, "MoE SwiGLU parity failed: max_err=%f\n", max_err);
+        exit(1);
+    }
+    double med = median_of(ms, reps);
+    // Active routed weights streamed: top_k * 2 (gate + up) * inter * hidden * 2B + x + out
+    double bytes = (double)top_k * 2.0 * (double)inter * (double)hidden * 2.0
+                 + ((double)hidden + (double)top_k * (double)inter) * 2.0;
+    double gbps = bytes / (med * 1e-3) / 1e9;
+    printf("MOE_SWIGLU_F16|E%u_top%u_%ux%u|%.4f|%.1f|%.5f\n", num_experts, top_k, hidden, inter, med, gbps, max_err);
+}
+
+static void bench_flash_attn_bwd(
+    id<MTLDevice> dev,
+    id<MTLCommandQueue> q,
+    id<MTLComputePipelineState> psoPrep,
+    id<MTLComputePipelineState> psoDq,
+    id<MTLComputePipelineState> psoDkv,
+    uint32_t H,
+    uint32_t N,
+    uint32_t D,
+    uint32_t rptg,
+    uint32_t tptg
+) {
+    size_t elems = (size_t)H * N * D;
+    size_t hn = (size_t)H * N;
+    id<MTLBuffer> bQ = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bK = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bV = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bO = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bdO = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bL = [dev newBufferWithLength:hn * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bD = [dev newBufferWithLength:hn * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bdQ = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bdK = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bdV = [dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+
+    _Float16* pQ = (_Float16*)bQ.contents;
+    _Float16* pK = (_Float16*)bK.contents;
+    _Float16* pV = (_Float16*)bV.contents;
+    _Float16* pO = (_Float16*)bO.contents;
+    _Float16* pdO = (_Float16*)bdO.contents;
+    float* pL = (float*)bL.contents;
+    for (size_t i = 0; i < elems; ++i) {
+        pQ[i] = (_Float16)(((int)(i % 17) - 8) * 0.04f);
+        pK[i] = (_Float16)(((int)((i * 3) % 19) - 9) * 0.04f);
+        pV[i] = (_Float16)(((int)((i * 5) % 13) - 6) * 0.05f);
+        pdO[i] = (_Float16)(((int)((i * 7) % 15) - 7) * 0.04f);
+    }
+
+    // Compute exact forward O and logsumexp L (and FP64 reference dQ, dK, dV for head 0)
+    double scale = 1.0 / sqrt((double)D);
+    double* scores = (double*)malloc((size_t)N * sizeof(double));
+    double* probs0 = (double*)calloc((size_t)N * N, sizeof(double));
+    double* Dref0 = (double*)calloc((size_t)N, sizeof(double));
+    for (uint32_t h = 0; h < H; ++h) {
+        const _Float16* Qh = pQ + (size_t)h * N * D;
+        const _Float16* Kh = pK + (size_t)h * N * D;
+        const _Float16* Vh = pV + (size_t)h * N * D;
+        _Float16* Oh = pO + (size_t)h * N * D;
+        float* Lh = pL + (size_t)h * N;
+        for (uint32_t i = 0; i < N; ++i) {
+            double mx = -1e30;
+            for (uint32_t j = 0; j <= i; ++j) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d) dot += (double)Qh[(size_t)i * D + d] * (double)Kh[(size_t)j * D + d];
+                scores[j] = dot * scale;
+                if (scores[j] > mx) mx = scores[j];
+            }
+            double sum_e = 0.0;
+            for (uint32_t j = 0; j <= i; ++j) { scores[j] = exp(scores[j] - mx); sum_e += scores[j]; }
+            Lh[i] = (float)(mx + log(sum_e));
+            for (uint32_t d = 0; d < D; ++d) {
+                double ov = 0.0;
+                for (uint32_t j = 0; j <= i; ++j) ov += (scores[j] / sum_e) * (double)Vh[(size_t)j * D + d];
+                Oh[(size_t)i * D + d] = (_Float16)ov;
+            }
+            if (h == 0u) {
+                for (uint32_t j = 0; j <= i; ++j) probs0[(size_t)i * N + j] = scores[j] / sum_e;
+                double dv = 0.0;
+                for (uint32_t d = 0; d < D; ++d) dv += (double)pdO[(size_t)i * D + d] * (double)Oh[(size_t)i * D + d];
+                Dref0[i] = dv;
+            }
+        }
+    }
+
+    FlashAttnBwdArgs args = { H, N, D, (float)scale, 1u };
+    MTLSize grid = MTLSizeMake((N + rptg - 1u) / rptg, H, 1);
+    MTLSize tg = MTLSizeMake(tptg, 1, 1);
+
+    const int warmup = 3, reps = 11;
+    double ms[reps];
+    for (int r = -warmup; r < reps; ++r) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        {
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:psoPrep];
+            [e setBuffer:bO offset:0 atIndex:0];
+            [e setBuffer:bdO offset:0 atIndex:1];
+            [e setBuffer:bD offset:0 atIndex:2];
+            [e setBytes:&args length:sizeof(args) atIndex:3];
+            [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            [e endEncoding];
+        }
+        {
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:psoDq];
+            [e setBuffer:bQ offset:0 atIndex:0];
+            [e setBuffer:bK offset:0 atIndex:1];
+            [e setBuffer:bV offset:0 atIndex:2];
+            [e setBuffer:bdO offset:0 atIndex:3];
+            [e setBuffer:bL offset:0 atIndex:4];
+            [e setBuffer:bD offset:0 atIndex:5];
+            [e setBuffer:bdQ offset:0 atIndex:6];
+            [e setBytes:&args length:sizeof(args) atIndex:7];
+            [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            [e endEncoding];
+        }
+        {
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:psoDkv];
+            [e setBuffer:bQ offset:0 atIndex:0];
+            [e setBuffer:bK offset:0 atIndex:1];
+            [e setBuffer:bV offset:0 atIndex:2];
+            [e setBuffer:bdO offset:0 atIndex:3];
+            [e setBuffer:bL offset:0 atIndex:4];
+            [e setBuffer:bD offset:0 atIndex:5];
+            [e setBuffer:bdK offset:0 atIndex:6];
+            [e setBuffer:bdV offset:0 atIndex:7];
+            [e setBytes:&args length:sizeof(args) atIndex:8];
+            [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            [e endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            fprintf(stderr, "Metal FlashAttn backward failed\n");
+            exit(1);
+        }
+        if (r >= 0) ms[r] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+
+    // Verify exact FP64 analytical dQ, dK, dV on sampled rows of head 0
+    const _Float16* pdQ = (const _Float16*)bdQ.contents;
+    const _Float16* pdK = (const _Float16*)bdK.contents;
+    const _Float16* pdV = (const _Float16*)bdV.contents;
+    double max_err = 0.0;
+    uint32_t check_rows[4] = { 0, 17, N / 2, N - 1 };
+    for (int ci = 0; ci < 4; ++ci) {
+        uint32_t i = check_rows[ci];
+        for (uint32_t d = 0; d < D; ++d) {
+            double dq_ref = 0.0;
+            for (uint32_t j = 0; j <= i; ++j) {
+                double dp = 0.0;
+                for (uint32_t k = 0; k < D; ++k) dp += (double)pdO[(size_t)i * D + k] * (double)pV[(size_t)j * D + k];
+                double ds = probs0[(size_t)i * N + j] * (dp - Dref0[i]) * scale;
+                dq_ref += ds * (double)pK[(size_t)j * D + d];
+            }
+            double got_q = (double)pdQ[(size_t)i * D + d];
+            if (!isfinite(got_q)) { fprintf(stderr, "Non-finite dQ\n"); exit(1); }
+            double eq = fabs(got_q - dq_ref);
+            if (eq > max_err) max_err = eq;
+
+            double dk_ref = 0.0, dv_ref = 0.0;
+            for (uint32_t r_i = i; r_i < N; ++r_i) {
+                double p = probs0[(size_t)r_i * N + i];
+                double dp = 0.0;
+                for (uint32_t k = 0; k < D; ++k) dp += (double)pdO[(size_t)r_i * D + k] * (double)pV[(size_t)i * D + k];
+                double ds = p * (dp - Dref0[r_i]) * scale;
+                dv_ref += p * (double)pdO[(size_t)r_i * D + d];
+                dk_ref += ds * (double)pQ[(size_t)r_i * D + d];
+            }
+            double got_k = (double)pdK[(size_t)i * D + d];
+            double got_v = (double)pdV[(size_t)i * D + d];
+            if (!isfinite(got_k) || !isfinite(got_v)) { fprintf(stderr, "Non-finite dK/dV\n"); exit(1); }
+            double ek = fabs(got_k - dk_ref);
+            double ev = fabs(got_v - dv_ref);
+            if (ek > max_err) max_err = ek;
+            if (ev > max_err) max_err = ev;
+        }
+    }
+    free(scores);
+    free(probs0);
+    free(Dref0);
+    if (max_err > 0.02) {
+        fprintf(stderr, "FlashAttn backward parity failed: max_err=%f\n", max_err);
+        exit(1);
+    }
+    double med = median_of(ms, reps);
+    // Causal FlashAttention-2 backward FLOPs = 5 * H * N^2 * D (2.5x forward)
+    double flops = 5.0 * (double)H * (double)N * (double)N * (double)D;
+    double tflops = flops / (med * 1e-3) / 1e12;
+    printf("FLASH_ATTN_BWD_F16|%ux%ux%u|%.4f|%.2f|%.5f\n", H, N, D, med, tflops, max_err);
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -383,10 +780,36 @@ int main(void) {
         (void)kTautTileFlashAttnD128Bc;
         (void)kTautTileFlashAttnD128SmemBytes;
 
+        id<MTLLibrary> libGqa = [dev newLibraryWithSource:kTautTileGqaDecodeMsl options:nil error:&err];
+        if (!libGqa) { fprintf(stderr, "GQA decode MSL compile error: %s\n", err.localizedDescription.UTF8String); return 1; }
+        id<MTLComputePipelineState> psoGqaSplit128 = [dev newComputePipelineStateWithFunction:[libGqa newFunctionWithName:@"taut_tile_gqa_decode_split_f16_d128"] error:&err];
+        id<MTLComputePipelineState> psoGqaRed128 = [dev newComputePipelineStateWithFunction:[libGqa newFunctionWithName:@"taut_tile_gqa_decode_reduce_f16_d128"] error:&err];
+        (void)kTautTileGqaDecodeD64ThreadsPerTg;
+        (void)kTautTileGqaDecodeD64NumSplits;
+        (void)kTautTileGqaDecodeD64SmemBytes;
+        (void)kTautTileGqaDecodeD128SmemBytes;
+
+        id<MTLLibrary> libMoe = [dev newLibraryWithSource:kTautTileMoeSwigluMsl options:nil error:&err];
+        if (!libMoe) { fprintf(stderr, "MoE SwiGLU MSL compile error: %s\n", err.localizedDescription.UTF8String); return 1; }
+        id<MTLComputePipelineState> psoMoe = [dev newComputePipelineStateWithFunction:[libMoe newFunctionWithName:@"taut_tile_moe_swiglu_f16"] error:&err];
+
+        id<MTLLibrary> libFaBwd = [dev newLibraryWithSource:kTautTileFlashAttnBwdMsl options:nil error:&err];
+        if (!libFaBwd) { fprintf(stderr, "FlashAttn Bwd MSL compile error: %s\n", err.localizedDescription.UTF8String); return 1; }
+        id<MTLComputePipelineState> psoBwdPrep128 = [dev newComputePipelineStateWithFunction:[libFaBwd newFunctionWithName:@"taut_tile_flash_attn_bwd_prep_f16_d128"] error:&err];
+        id<MTLComputePipelineState> psoBwdDq128 = [dev newComputePipelineStateWithFunction:[libFaBwd newFunctionWithName:@"taut_tile_flash_attn_bwd_dq_f16_d128"] error:&err];
+        id<MTLComputePipelineState> psoBwdDkv128 = [dev newComputePipelineStateWithFunction:[libFaBwd newFunctionWithName:@"taut_tile_flash_attn_bwd_dkv_f16_d128"] error:&err];
+        (void)kTautTileFlashAttnBwdD64RowsPerTg;
+        (void)kTautTileFlashAttnBwdD64ThreadsPerTg;
+        (void)kTautTileFlashAttnBwdD64SmemBytes;
+        (void)kTautTileFlashAttnBwdD128SmemBytes;
+
         bench_gemm(dev, q, psoGemm, 1024);
         bench_gemm(dev, q, psoGemm, 2048);
         bench_flash_attn(dev, q, psoFa64, 16, 2048, 64, kTautTileFlashAttnD64Br, kTautTileFlashAttnD64ThreadsPerTg);
         bench_flash_attn(dev, q, psoFa128, 16, 2048, 128, kTautTileFlashAttnD128Br, kTautTileFlashAttnD128ThreadsPerTg);
+        bench_flash_attn_bwd(dev, q, psoBwdPrep128, psoBwdDq128, psoBwdDkv128, 8, 512, 128, kTautTileFlashAttnBwdD128RowsPerTg, kTautTileFlashAttnBwdD128ThreadsPerTg);
+        bench_gqa_decode(dev, q, psoGqaSplit128, psoGqaRed128, 32, 8, 4096, 128, kTautTileGqaDecodeD128NumSplits, kTautTileGqaDecodeD128ThreadsPerTg);
+        bench_moe_swiglu(dev, q, psoMoe);
         bench_rmsnorm(dev, q, psoRms);
         bench_q4_gemv(dev, q, psoQ4);
     }

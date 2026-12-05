@@ -825,6 +825,29 @@ def render_markdown(
                 f"`{fa['ms']:.4f} ms` | FP64 CPU exact ref | "
                 f"**`{fa['tflops']:.2f} TFLOPS`** | **`{pct_dense:.1f}%` of dense MPS GEMM peak** (err `{fa['max_err']:.5f}`) |"
             )
+        if gm.get("flash_attn_bwd_f16"):
+            fb = gm["flash_attn_bwd_f16"]
+            lines.append(
+                f"| FP16 FlashAttention-2 Backward `dQ/dK/dV` (`tile_flash_attn_bwd_generated.h`) | `{fb['shape']}` | "
+                f"`{fb['ms']:.4f} ms` | FP64 CPU analytical grad | "
+                f"**`{fb['tflops']:.2f} TFLOPS`** | zero-atomic exact grad (err `{fb['max_err']:.5f}`) |"
+            )
+        if gm.get("gqa_decode_f16"):
+            gq = gm["gqa_decode_f16"]
+            bw_pct = gq["gbps"] / 546.0 * 100.0
+            lines.append(
+                f"| FP16 GQA KV-Cache FlashDecoding (`tile_gqa_decode_generated.h`) | `{gq['shape']}` | "
+                f"`{gq['ms']:.4f} ms` | FP64 CPU exact ref | "
+                f"**`{gq['gbps']:.1f} GB/s`** | **`{bw_pct:.1f}%` of 546 GB/s M4 Max BW** (err `{gq['max_err']:.5f}`) |"
+            )
+        if gm.get("moe_swiglu_f16"):
+            mo = gm["moe_swiglu_f16"]
+            bw_pct = mo["gbps"] / 546.0 * 100.0
+            lines.append(
+                f"| FP16 Fused SwiGLU + Sparse MoE Top-K (`tile_moe_swiglu_generated.h`) | `{mo['shape']}` | "
+                f"`{mo['ms']:.4f} ms` | FP64 CPU exact ref | "
+                f"**`{mo['gbps']:.1f} GB/s`** | **`{bw_pct:.1f}%` of 546 GB/s M4 Max BW** (err `{mo['max_err']:.5f}`) |"
+            )
         if gm.get("rmsnorm_f32"):
             rm = gm["rmsnorm_f32"]
             bw_pct = rm["gbps"] / 546.0 * 100.0
@@ -855,7 +878,7 @@ def render_markdown(
     lines.append("| NVIDIA Tesla T4 (SM 7.5, 2-layer FP32 MLP) | CUDA PTX | `42.220 ms` | **`1.200 ms`** | **`35.2×` vs CPU** (`live_objects == 0`) | `benchmarks/gpu/hosted_mlp/results_colab_t4.json` |")
     lines.append("| NVIDIA L4 (Ada SM 8.9, 2-layer FP32 MLP + QKV) | CUDA PTX | `44.693 ms` | **`1.118 ms`** | **`40.0×` vs CPU** + 12/12 QKV readback | `benchmarks/gpu/hosted_mlp/results_gce_l4.json` |")
     lines.append("| NVIDIA RTX PRO 6000 Blackwell (SM 12.0, MLP) | CUDA PTX | `27.412 ms` | **`0.369 ms`** | **`74.3×` vs CPU** (`live_objects == 0`) | `benchmarks/gpu/hosted_mlp/results_colab_blackwell.json` |")
-    lines.append("| CUDA Tile-IR Dense GEMM (SM89 Ada / SM90 Hopper / SM120 Blackwell) | CUDA (`tile_gemm_generated.cuh`) | `nvcc`/cuBLASLt | Codegen + CI syntax verified | Hardware-gated (pending SM90/SM120 runner) | `std/gpu/cuda/tile_gemm_generated.cuh` |")
+    lines.append("| CUDA Tile-IR LLM Suite (GEMM SM90/120, GQA Decode, MoE SwiGLU, FlashAttn-2 Bwd) | CUDA (`tile_*_generated.cuh`) | `nvcc`/cuBLASLt | 4 headers byte-exact + CI verified | Hardware-gated (pending SM90/SM120 runner) | `std/gpu/cuda/tile_*_generated.cuh` |")
     lines.append("| AMD ROCm / Google TPU StableHLO & MLIR | HIPRTC / StableHLO / MLIR | IREE CPU / 4-arch HIPRTC | CI compile & IREE numeric PASS | Hardware-gated (pending physical ROCm/TPU) | `benchmarks/gpu/compare_tpu.py` + CI HIPRTC job |")
     lines.append("")
 
