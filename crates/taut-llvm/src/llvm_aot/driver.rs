@@ -342,6 +342,9 @@ pub fn compile_with_options(
         OutputKind::Object => {
             let mut c1 = Command::new("clang");
             c1.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+            if !windows_target && !is_freestanding {
+                c1.arg("-fPIC");
+            }
             for ta in &target_clang_args {
                 c1.arg(ta);
             }
@@ -369,6 +372,9 @@ pub fn compile_with_options(
 
             let mut c1 = Command::new("clang");
             c1.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+            if !windows_target && !is_freestanding {
+                c1.arg("-fPIC");
+            }
             for ta in &target_clang_args {
                 c1.arg(ta);
             }
@@ -393,6 +399,9 @@ pub fn compile_with_options(
             if compile_rt {
                 let mut c2 = Command::new("clang");
                 c2.arg(opt_flag).arg("-c");
+                if !windows_target && !is_freestanding {
+                    c2.arg("-fPIC");
+                }
                 for ta in &target_clang_args {
                     c2.arg(ta);
                 }
@@ -419,6 +428,9 @@ pub fn compile_with_options(
                 let eo = std::env::temp_dir().join(format!("taut_ex_{}_{}_{}.o", pid, seq, idx));
                 let mut ce = Command::new("clang");
                 ce.arg(opt_flag).arg("-c");
+                if !windows_target && !is_freestanding {
+                    ce.arg("-fPIC");
+                }
                 for ta in &target_clang_args {
                     ce.arg(ta);
                 }
