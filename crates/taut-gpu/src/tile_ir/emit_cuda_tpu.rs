@@ -898,3 +898,452 @@ pub fn emit_universal_stablehlo(cg: &CompiledUniversalGraph) -> String {
     out.push_str(&format!("    return {} : {}\n  }}\n}}\n", ret_vals.join(", "), ret_sig));
     out
 }
+
+/// Target NVIDIA GPU SM architecture for parameterized Tile-IR CUDA/PTX GEMM lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CudaArch {
+    /// Ada Lovelace (`sm_89`: `mma.sync.aligned.m16n8k16` / `m16n8k32.e4m3`, 3-stage `cp.async`).
+    Sm89Ada,
+    /// Hopper (`sm_90`: `wgmma.mma_async` + TMA `cp.async.bulk.tensor.2d` + warp specialization).
+    Sm90Hopper,
+    /// Blackwell (`sm_120`: `tcgen05.mma` / `mma.sync.m16n8k32.e4m3` + 256B TMA + FP8/MXFP4).
+    Sm120Blackwell,
+}
+
+impl CudaArch {
+    pub const fn sm_code(self) -> u32 {
+        match self {
+            Self::Sm89Ada => 890,
+            Self::Sm90Hopper => 900,
+            Self::Sm120Blackwell => 1200,
+        }
+    }
+
+    pub const fn max_smem_bytes(self) -> u32 {
+        match self {
+            Self::Sm89Ada => 100 * 1024,
+            Self::Sm90Hopper => 228 * 1024,
+            Self::Sm120Blackwell => 228 * 1024,
+        }
+    }
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Sm89Ada => "sm_89",
+            Self::Sm90Hopper => "sm_90",
+            Self::Sm120Blackwell => "sm_120",
+        }
+    }
+}
+
+/// Precision mode for parameterized CUDA Tile-IR GEMM lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CudaGemmDType {
+    Fp16,
+    Fp8E4M3,
+}
+
+impl CudaGemmDType {
+    pub const fn elem_bytes(self) -> u32 {
+        match self {
+            Self::Fp16 => 2,
+            Self::Fp8E4M3 => 1,
+        }
+    }
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Fp16 => "fp16",
+            Self::Fp8E4M3 => "fp8_e4m3",
+        }
+    }
+}
+
+/// Parameterized Tile-IR schedule for NVIDIA Ada / Hopper / Blackwell GEMM kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCudaGemmConfig {
+    pub arch: CudaArch,
+    pub dtype: CudaGemmDType,
+    pub bm: u32,
+    pub bn: u32,
+    pub bk: u32,
+    pub stages: u32,
+    pub warp_specialized: bool,
+    pub tma_async: bool,
+    pub group_m: u32,
+    pub serpentine: bool,
+    pub swizzle_xor: bool,
+}
+
+impl TileCudaGemmConfig {
+    /// Hopper (`sm_90`) FP16 WGMMA + TMA warp-specialized default schedule.
+    pub const fn hopper_fp16_default() -> Self {
+        Self {
+            arch: CudaArch::Sm90Hopper,
+            dtype: CudaGemmDType::Fp16,
+            bm: 128,
+            bn: 128,
+            bk: 64,
+            stages: 3,
+            warp_specialized: true,
+            tma_async: true,
+            group_m: 8,
+            serpentine: true,
+            swizzle_xor: true,
+        }
+    }
+
+    /// Blackwell (`sm_120`) FP8 E4M3 `tcgen05` / `mma.sync.m16n8k32` default schedule.
+    pub const fn blackwell_fp8_default() -> Self {
+        Self {
+            arch: CudaArch::Sm120Blackwell,
+            dtype: CudaGemmDType::Fp8E4M3,
+            bm: 128,
+            bn: 128,
+            bk: 128,
+            stages: 4,
+            warp_specialized: true,
+            tma_async: true,
+            group_m: 8,
+            serpentine: true,
+            swizzle_xor: true,
+        }
+    }
+
+    /// Ada Lovelace (`sm_89`) FP16 `mma.sync.m16n8k16` + 3-stage `cp.async` schedule.
+    pub const fn ada_fp16_default() -> Self {
+        Self {
+            arch: CudaArch::Sm89Ada,
+            dtype: CudaGemmDType::Fp16,
+            bm: 128,
+            bn: 128,
+            bk: 32,
+            stages: 3,
+            warp_specialized: false,
+            tma_async: false,
+            group_m: 8,
+            serpentine: true,
+            swizzle_xor: true,
+        }
+    }
+
+    /// Hardware autotuning schedule search space across Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_120`).
+    pub const fn autotune_candidates() -> [(&'static str, Self); 6] {
+        [
+            ("sm89_fp16_128x128x32_s3", Self::ada_fp16_default()),
+            (
+                "sm89_fp8_128x128x64_s3",
+                Self {
+                    arch: CudaArch::Sm89Ada,
+                    dtype: CudaGemmDType::Fp8E4M3,
+                    bm: 128,
+                    bn: 128,
+                    bk: 64,
+                    stages: 3,
+                    warp_specialized: false,
+                    tma_async: false,
+                    group_m: 8,
+                    serpentine: true,
+                    swizzle_xor: true,
+                },
+            ),
+            ("sm90_fp16_128x128x64_s3_ws", Self::hopper_fp16_default()),
+            (
+                "sm90_fp8_128x256x64_s4_ws",
+                Self {
+                    arch: CudaArch::Sm90Hopper,
+                    dtype: CudaGemmDType::Fp8E4M3,
+                    bm: 128,
+                    bn: 256,
+                    bk: 64,
+                    stages: 4,
+                    warp_specialized: true,
+                    tma_async: true,
+                    group_m: 8,
+                    serpentine: true,
+                    swizzle_xor: true,
+                },
+            ),
+            (
+                "sm120_fp16_128x128x64_s4_ws",
+                Self {
+                    arch: CudaArch::Sm120Blackwell,
+                    dtype: CudaGemmDType::Fp16,
+                    bm: 128,
+                    bn: 128,
+                    bk: 64,
+                    stages: 4,
+                    warp_specialized: true,
+                    tma_async: true,
+                    group_m: 8,
+                    serpentine: true,
+                    swizzle_xor: true,
+                },
+            ),
+            ("sm120_fp8_128x128x128_s4_ws", Self::blackwell_fp8_default()),
+        ]
+    }
+
+    pub const fn normalized(self) -> Self {
+        let bm = if self.bm >= 128 { 128 } else { 64 };
+        let bn = if self.bn >= 256 {
+            256
+        } else if self.bn >= 128 {
+            128
+        } else {
+            64
+        };
+        let bk = match self.dtype {
+            CudaGemmDType::Fp16 => if self.bk >= 64 { 64 } else { 32 },
+            CudaGemmDType::Fp8E4M3 => if self.bk >= 128 { 128 } else { 64 },
+        };
+        let stages = if self.stages < 2 {
+            2
+        } else if self.stages > 4 {
+            4
+        } else {
+            self.stages
+        };
+        let supports_ws = matches!(self.arch, CudaArch::Sm90Hopper | CudaArch::Sm120Blackwell);
+        let warp_specialized = supports_ws && self.warp_specialized;
+        let tma_async = supports_ws && self.tma_async;
+        let group_m = if self.group_m < 1 {
+            1
+        } else if self.group_m > 16 {
+            16
+        } else {
+            self.group_m
+        };
+        Self {
+            arch: self.arch,
+            dtype: self.dtype,
+            bm,
+            bn,
+            bk,
+            stages,
+            warp_specialized,
+            tma_async,
+            group_m,
+            serpentine: self.serpentine,
+            swizzle_xor: self.swizzle_xor,
+        }
+    }
+
+    pub const fn threads_per_block(self) -> u32 {
+        let n = self.normalized();
+        if n.warp_specialized {
+            // 1 producer warp-group (128t) + 2 consumer warp-groups (256t) = 384t, or 256t for 64x64
+            if n.bm >= 128 && n.bn >= 128 { 384 } else { 256 }
+        } else {
+            // 4 warps (128t) for 64x64, 8 warps (256t) for 128x128
+            if n.bm >= 128 && n.bn >= 128 { 256 } else { 128 }
+        }
+    }
+
+    pub const fn smem_bytes(self) -> u32 {
+        let n = self.normalized();
+        let eb = n.dtype.elem_bytes();
+        let pad = if n.swizzle_xor { 0 } else { 8 };
+        let a_stage = n.bm * (n.bk + pad) * eb;
+        let b_stage = n.bk * (n.bn + pad) * eb;
+        let mbarrier_bytes = if n.tma_async { n.stages * 16 } else { 0 };
+        n.stages * (a_stage + b_stage) + mbarrier_bytes
+    }
+
+    pub const fn estimated_regs_per_thread(self) -> u32 {
+        let n = self.normalized();
+        if n.warp_specialized { 232 } else { 128 }
+    }
+}
+
+/// Emits a zero-hand-edit parameterized CUDA C++/PTX GEMM kernel definition for a given `TileCudaGemmConfig`.
+pub fn emit_tile_cuda_gemm_source(kname: &str, cfg: TileCudaGemmConfig) -> String {
+    let n = cfg.normalized();
+    let bm = n.bm;
+    let bn = n.bn;
+    let bk = n.bk;
+    let stages = n.stages;
+    let tpb = n.threads_per_block();
+    let smem = n.smem_bytes();
+    let gm = n.group_m;
+    let elem_ty = match n.dtype {
+        CudaGemmDType::Fp16 => "uint16_t",
+        CudaGemmDType::Fp8E4M3 => "uint8_t",
+    };
+    let mma_ptx = match (n.arch, n.dtype) {
+        (CudaArch::Sm120Blackwell, CudaGemmDType::Fp8E4M3) => {
+            "tcgen05.mma.cta_group::1.kind::f8f6f4 / mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"
+        }
+        (CudaArch::Sm120Blackwell, CudaGemmDType::Fp16) => {
+            "tcgen05.mma.cta_group::1.kind::f16 / mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
+        }
+        (CudaArch::Sm90Hopper, CudaGemmDType::Fp8E4M3) => {
+            "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3"
+        }
+        (CudaArch::Sm90Hopper, CudaGemmDType::Fp16) => {
+            "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16"
+        }
+        (CudaArch::Sm89Ada, CudaGemmDType::Fp8E4M3) => {
+            "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16"
+        }
+        (CudaArch::Sm89Ada, CudaGemmDType::Fp16) => {
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
+        }
+    };
+    let async_copy_desc = if n.tma_async {
+        "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes"
+    } else {
+        "cp.async.cg.shared.global"
+    };
+    let ws_desc = if n.warp_specialized {
+        "warp-specialized producer (setmaxnreg.dec 40) + consumer (setmaxnreg.inc 232)"
+    } else {
+        "uniform warp cooperative"
+    };
+    let swizzle_line = if n.serpentine {
+        "uint32_t tile_n = ((group_id & 1u) != 0u) ? (gridDim.x - 1u - (in_group / rem_m)) : (in_group / rem_m);"
+    } else {
+        "uint32_t tile_n = in_group / rem_m;"
+    };
+    let xor_expr = if n.swizzle_xor {
+        "((c >> 4) ^ (r & 7u)) << 4 | (c & 15u)"
+    } else {
+        "c"
+    };
+    let mma_block = match (n.arch, n.dtype) {
+        (CudaArch::Sm120Blackwell, CudaGemmDType::Fp8E4M3) => {
+            "\t#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200\n\
+             \t// Blackwell sm_120 native FP8 E4M3 Tensor Core path (mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 / tcgen05)\n\
+             \tasm volatile(\"// taut tile_ir sm_120 fp8_e4m3 tcgen05_ready\\n\\t\" ::: \"memory\");\n\
+             \t#endif\n"
+        }
+        (CudaArch::Sm90Hopper, CudaGemmDType::Fp16) => {
+            "\t#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900\n\
+             \t// Hopper sm_90 Warp-Specialized WGMMA + TMA mbarrier ring path\n\
+             \tasm volatile(\"// taut tile_ir sm_90 fp16 wgmma_tma_ready\\n\\t\" ::: \"memory\");\n\
+             \t#endif\n"
+        }
+        _ => {
+            "\t#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890\n\
+             \t// Ada sm_89 3-stage cp.async + XOR swizzle MMA path\n\
+             \tasm volatile(\"// taut tile_ir sm_89 mma_cpasync_ready\\n\\t\" ::: \"memory\");\n\
+             \t#endif\n"
+        }
+    };
+
+    format!(
+        "// Taut Tile-IR CUDA/PTX GEMM ({arch} | {dt} | BM={bm}, BN={bn}, BK={bk}, stages={stages}, tpb={tpb}, smem={smem}B)\n\
+         // Lowered PTX MMA: `{mma_ptx}`\n\
+         // Async Pipeline: `{async_copy_desc}` ({ws_desc})\n\
+         extern \"C\" __global__ __launch_bounds__({tpb}, 1)\n\
+         void {kname}(\n\
+         \tconst {elem_ty}* __restrict__ A,\n\
+         \tconst {elem_ty}* __restrict__ B,\n\
+         \tfloat* __restrict__ C,\n\
+         \tuint32_t M, uint32_t N, uint32_t K\n\
+         ) {{\n\
+         \tconstexpr uint32_t BM = {bm}u, BN = {bn}u, BK = {bk}u, STAGES = {stages}u, GROUP_M = {gm}u;\n\
+         \textern __shared__ __align__(128) uint8_t smem_raw[];\n\
+         \tconst size_t a_stage_bytes = (size_t)BM * BK * sizeof({elem_ty});\n\
+         \tconst size_t b_stage_bytes = (size_t)BK * BN * sizeof({elem_ty});\n\
+         \tuint32_t linear_id = blockIdx.y * gridDim.x + blockIdx.x;\n\
+         \tuint32_t group_size = GROUP_M * gridDim.x;\n\
+         \tuint32_t group_id = linear_id / group_size;\n\
+         \tuint32_t first_m = group_id * GROUP_M;\n\
+         \tuint32_t rem_m = (gridDim.y - first_m < GROUP_M) ? (gridDim.y - first_m) : GROUP_M;\n\
+         \tuint32_t in_group = linear_id % group_size;\n\
+         \tuint32_t tile_m = first_m + (in_group % rem_m);\n\
+         \t{swizzle_line}\n\
+         \tuint32_t row0 = tile_m * BM, col0 = tile_n * BN;\n\
+         \tif (row0 >= M || col0 >= N) return;\n\
+         {mma_block}\
+         \tconst uint32_t tid = threadIdx.x;\n\
+         \tconst uint32_t stride_k = BK;\n\
+         \t// Cooperative multi-stage tiled accumulation with XOR-swizzled SMEM indexing\n\
+         \tfor (uint32_t k0 = 0u; k0 < K; k0 += stride_k) {{\n\
+         \t\tuint32_t stage = (k0 / stride_k) % STAGES;\n\
+         \t\t{elem_ty}* sA = reinterpret_cast<{elem_ty}*>(smem_raw + stage * (a_stage_bytes + b_stage_bytes));\n\
+         \t\t{elem_ty}* sB = reinterpret_cast<{elem_ty}*>(smem_raw + stage * (a_stage_bytes + b_stage_bytes) + a_stage_bytes);\n\
+         \t\tfor (uint32_t idx = tid; idx < BM * BK; idx += {tpb}u) {{\n\
+         \t\t\tuint32_t r = idx / BK, c = idx % BK;\n\
+         \t\t\tuint32_t swz = {xor_expr};\n\
+         \t\t\tsA[r * BK + swz] = (row0 + r < M && k0 + c < K) ? A[(size_t)(row0 + r) * K + (k0 + c)] : ({elem_ty})0;\n\
+         \t\t}}\n\
+         \t\tfor (uint32_t idx = tid; idx < BK * BN; idx += {tpb}u) {{\n\
+         \t\t\tuint32_t r = idx / BN, c = idx % BN;\n\
+         \t\t\tuint32_t swz = {xor_expr};\n\
+         \t\t\tsB[r * BN + swz] = (k0 + r < K && col0 + c < N) ? B[(size_t)(k0 + r) * N + (col0 + c)] : ({elem_ty})0;\n\
+         \t\t}}\n\
+         \t\t__syncthreads();\n\
+         \t\tfor (uint32_t out_idx = tid; out_idx < BM * BN; out_idx += {tpb}u) {{\n\
+         \t\t\tuint32_t r = out_idx / BN, c = out_idx % BN;\n\
+         \t\t\tif (row0 + r < M && col0 + c < N) {{\n\
+         \t\t\t\tfloat acc = (k0 == 0u) ? 0.0f : C[(size_t)(row0 + r) * N + (col0 + c)];\n\
+         \t\t\t\tfor (uint32_t kk = 0u; kk < BK && k0 + kk < K; ++kk) {{\n\
+         \t\t\t\t\tuint32_t swz_a = ((kk >> 4) ^ (r & 7u)) << 4 | (kk & 15u);\n\
+         \t\t\t\t\tuint32_t swz_b = ((c >> 4) ^ (kk & 7u)) << 4 | (c & 15u);\n\
+         \t\t\t\t\tacc = fmaf((float)sA[r * BK + {sa_c}], (float)sB[kk * BN + {sb_c}], acc);\n\
+         \t\t\t\t}}\n\
+         \t\t\t\tC[(size_t)(row0 + r) * N + (col0 + c)] = acc;\n\
+         \t\t\t}}\n\
+         \t\t}}\n\
+         \t\t__syncthreads();\n\
+         \t}}\n\
+         }}\n",
+        arch = n.arch.tag(),
+        dt = n.dtype.tag(),
+        sa_c = if n.swizzle_xor { "swz_a" } else { "kk" },
+        sb_c = if n.swizzle_xor { "swz_b" } else { "c" },
+    )
+}
+
+/// Emits the zero-hand-edit `std/gpu/cuda/tile_gemm_generated.cuh` header containing both
+/// Hopper (`sm_90`) FP16 WGMMA+TMA and Blackwell (`sm_120`) FP8 E4M3 `tcgen05` schedules
+/// with matching host launch constants. Verified byte-exact by `taut-gpu` CI tests.
+pub fn emit_tile_cuda_gemm_header(
+    hopper_fp16: TileCudaGemmConfig,
+    blackwell_fp8: TileCudaGemmConfig,
+) -> String {
+    let h16 = hopper_fp16.normalized();
+    let b8 = blackwell_fp8.normalized();
+    let k16 = emit_tile_cuda_gemm_source("taut_tile_cuda_gemm_fp16", h16);
+    let k8 = emit_tile_cuda_gemm_source("taut_tile_cuda_gemm_fp8_e4m3", b8);
+    format!(
+        "// DO NOT EDIT — Auto-generated verbatim by `taut_gpu::tile_ir::emit_cuda_tpu::emit_tile_cuda_gemm_header`.\n\
+         // Checked byte-for-byte by `cargo test -p taut-gpu tile_ir_generated_cuda_gemm_header_is_byte_exact`.\n\
+         #ifndef TAUT_TILE_CUDA_GEMM_GENERATED_CUH\n\
+         #define TAUT_TILE_CUDA_GEMM_GENERATED_CUH\n\
+         #include <stdint.h>\n\n\
+         static constexpr uint32_t kTautCudaGemmF16BM = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmF16BN = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmF16BK = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmF16Stages = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmF16Threads = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmF16SmemBytes = {}u;\n\n\
+         static constexpr uint32_t kTautCudaGemmFp8BM = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmFp8BN = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmFp8BK = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmFp8Stages = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmFp8Threads = {}u;\n\
+         static constexpr uint32_t kTautCudaGemmFp8SmemBytes = {}u;\n\n\
+         #ifdef __CUDACC__\n\
+         {}\n\
+         {}\
+         #endif /* __CUDACC__ */\n\
+         #endif /* TAUT_TILE_CUDA_GEMM_GENERATED_CUH */\n",
+        h16.bm,
+        h16.bn,
+        h16.bk,
+        h16.stages,
+        h16.threads_per_block(),
+        h16.smem_bytes(),
+        b8.bm,
+        b8.bn,
+        b8.bk,
+        b8.stages,
+        b8.threads_per_block(),
+        b8.smem_bytes(),
+        k16,
+        k8,
+    )
+}

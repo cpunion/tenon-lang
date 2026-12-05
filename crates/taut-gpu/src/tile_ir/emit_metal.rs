@@ -2826,6 +2826,380 @@ pub fn emit_tile_gemm_f16_objc_header(kname: &str, cfg: TileGemmF16Config) -> St
     )
 }
 
+/// Hardware-tunable schedule parameters for Apple Silicon Metal FP16 `simdgroup_float8x8`
+/// Causal/Full FlashAttention-2 (`O = softmax(Q @ K^T / sqrt(D)) @ V`, exact FP32 online softmax).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileFlashAttnConfig {
+    /// Query tile rows per threadgroup (`16`, `32`, or `64`).
+    pub br: u32,
+    /// Key/Value tile columns per inner step (`16`, `32`, or `64`).
+    pub bc: u32,
+    /// Attention head dimension (`64` or `128`).
+    pub head_dim: u32,
+    /// Simdgroups per threadgroup (`2` or `4`, 32 threads per simdgroup).
+    pub num_sgs: u32,
+    /// Bank-conflict padding on `sKV` row stride in `half` elements (`0` or `8`).
+    pub pad_kv: u32,
+}
+
+impl TileFlashAttnConfig {
+    /// Autotuned Apple Silicon winner from `benchmarks/gpu/mojo_parity/autotune_metal_flash_attn.py`:
+    /// - `D=64`: `Br=32, Bc=32, 4 SGs (128t), pad_kv=0` -> `11,264 B` SMEM (`9.94 TFLOPS` on M4 Max, `err=0.00010`).
+    /// - `D=128`: `Br=32, Bc=32, 4 SGs (128t), pad_kv=8` -> `15,872 B` SMEM (`10.04 TFLOPS` on M4 Max, `err=0.00009`).
+    pub const fn apple_silicon_default(head_dim: u32) -> Self {
+        let d = if head_dim >= 128 { 128 } else { 64 };
+        Self {
+            br: 32,
+            bc: 32,
+            head_dim: d,
+            num_sgs: 4,
+            pad_kv: if d >= 128 { 8 } else { 0 },
+        }
+    }
+
+    /// Physical hardware autotuning search space mirrored in `autotune_metal_flash_attn.py`.
+    pub const fn autotune_candidates(head_dim: u32) -> [(&'static str, Self); 6] {
+        let d = if head_dim >= 128 { 128 } else { 64 };
+        [
+            ("br32_bc32_4sg_p8", Self { br: 32, bc: 32, head_dim: d, num_sgs: 4, pad_kv: 8 }),
+            ("br32_bc32_4sg_p0", Self { br: 32, bc: 32, head_dim: d, num_sgs: 4, pad_kv: 0 }),
+            ("br64_bc32_4sg_p8", Self { br: 64, bc: 32, head_dim: d, num_sgs: 4, pad_kv: 8 }),
+            ("br32_bc64_4sg_p8", Self { br: 32, bc: 64, head_dim: d, num_sgs: 4, pad_kv: 8 }),
+            ("br32_bc32_2sg_p8", Self { br: 32, bc: 32, head_dim: d, num_sgs: 2, pad_kv: 8 }),
+            ("br16_bc32_2sg_p8", Self { br: 16, bc: 32, head_dim: d, num_sgs: 2, pad_kv: 8 }),
+        ]
+    }
+
+    pub const fn normalized(self) -> Self {
+        let head_dim = if self.head_dim >= 128 { 128 } else { 64 };
+        let num_sgs = if self.num_sgs <= 2 { 2 } else { 4 };
+        let min_br = num_sgs * 8;
+        let max_br = num_sgs * 16;
+        let br = if self.br >= max_br { max_br } else { min_br };
+        let bc = if self.bc >= 64 {
+            64
+        } else if self.bc >= 32 {
+            32
+        } else {
+            16
+        };
+        let pad_kv = if self.pad_kv > 0 { 8 } else { 0 };
+        Self { br, bc, head_dim, num_sgs, pad_kv }
+    }
+
+    pub const fn threads_per_tg(self) -> u32 {
+        self.normalized().num_sgs * 32
+    }
+
+    pub const fn smem_bytes(self) -> u32 {
+        let n = self.normalized();
+        let kv_stride = n.head_dim + n.pad_kv;
+        let s_stride = n.bc + 8;
+        let skv = n.bc * kv_stride * 2;
+        let ss = n.br * s_stride * 4;
+        let so = n.num_sgs * 128 * 4;
+        skv + ss + so
+    }
+}
+
+/// Emits a zero-hand-edit, hardware-autotuned Apple Silicon Metal FP16 `simdgroup_float8x8`
+/// FlashAttention-2 kernel body (fast `exp2`, in-place per-SG `sS->sP` overlay, lazy batched `O` rescale).
+pub fn emit_tile_flash_attn_kernel_body(kname: &str, cfg: TileFlashAttnConfig) -> String {
+    let cfg = cfg.normalized();
+    let br = cfg.br;
+    let bc = cfg.bc;
+    let head_dim = cfg.head_dim;
+    let num_sgs = cfg.num_sgs;
+    let threads = cfg.threads_per_tg();
+    let tm = (br / num_sgs) / 8;
+    let td = head_dim / 8;
+    let tc = bc / 8;
+    let kv_stride = head_dim + cfg.pad_kv;
+    let s_stride = bc + 8;
+    let smem_bytes = cfg.smem_bytes();
+    let pad_kv = cfg.pad_kv;
+
+    format!(
+        "// Schedule: Br={br}, Bc={bc}, D={head_dim}, num_sgs={num_sgs} ({threads}t), tm={tm}, pad_kv={pad_kv}, smem={smem_bytes}B\n\
+         kernel void {kname}(\n\
+         \tdevice const half* Q [[buffer(0)]],\n\
+         \tdevice const half* K [[buffer(1)]],\n\
+         \tdevice const half* V [[buffer(2)]],\n\
+         \tdevice half* O [[buffer(3)]],\n\
+         \tconstant FlashAttnArgs& p [[buffer(4)]],\n\
+         \tuint2 tgid [[threadgroup_position_in_grid]],\n\
+         \tuint lid [[thread_index_in_threadgroup]],\n\
+         \tuint sg [[simdgroup_index_in_threadgroup]],\n\
+         \tuint lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \tconstexpr uint BR = {br}u, BC = {bc}u, D = {head_dim}u;\n\
+         \tconstexpr uint TM = {tm}u, TD = {td}u, TC = {tc}u;\n\
+         \tconstexpr uint KV_S = {kv_stride}u, S_S = {s_stride}u, THREADS = {threads}u;\n\
+         \tconstexpr float LOG2E = 1.4426950408889634f;\n\
+         \tuint head = tgid.y, q_block = tgid.x * BR;\n\
+         \tif (head >= p.num_heads || q_block >= p.seq_len) return;\n\
+         \tulong head_off = (ulong)head * (ulong)p.seq_len * (ulong)D;\n\
+         \tdevice const half* Qh = Q + head_off;\n\
+         \tdevice const half* Kh = K + head_off;\n\
+         \tdevice const half* Vh = V + head_off;\n\
+         \tdevice half* Oh = O + head_off;\n\
+         \tthreadgroup half  sKV[BC * KV_S];\n\
+         \tthreadgroup float sS[BR * S_S];\n\
+         \tthreadgroup float sO[{num_sgs}u][128];\n\
+         \tthreadgroup half* sg_sP = (threadgroup half*)(&sS[(sg * TM * 8u) * S_S]);\n\
+         \tuint sg_q0 = q_block + sg * (TM * 8u);\n\
+         \tfloat scale_log2 = p.scale * LOG2E;\n\
+         \tsimdgroup_half8x8 q_reg[TM][TD];\n\
+         \tsimdgroup_float8x8 o_acc[TM][TD];\n\
+         \t#pragma unroll\n\
+         \tfor (uint ti = 0u; ti < TM; ++ti)\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint d = 0u; d < TD; ++d)\n\
+         \t\t\to_acc[ti][d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+         \tif (sg_q0 + TM * 8u <= p.seq_len) {{\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint ti = 0u; ti < TM; ++ti)\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint d = 0u; d < TD; ++d)\n\
+         \t\t\t\tsimdgroup_load(q_reg[ti][d], Qh + (ulong)(sg_q0 + ti * 8u) * D + d * 8u, D);\n\
+         \t}} else {{\n\
+         \t\tfor (uint idx = lid; idx < BR * D; idx += THREADS) {{\n\
+         \t\t\tuint r = idx / D, c = idx % D, gr = q_block + r;\n\
+         \t\t\tsKV[r * KV_S + c] = (gr < p.seq_len) ? Qh[(ulong)gr * D + c] : half(0.0h);\n\
+         \t\t}}\n\
+         \t\tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint ti = 0u; ti < TM; ++ti)\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint d = 0u; d < TD; ++d)\n\
+         \t\t\t\tsimdgroup_load(q_reg[ti][d], &sKV[(sg * TM * 8u + ti * 8u) * KV_S + d * 8u], KV_S);\n\
+         \t\tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t}}\n\
+         \tuint row_in_tile = lane >> 2, sub_lane = lane & 3u;\n\
+         \tfloat m_i[TM], l_i[TM];\n\
+         \t#pragma unroll\n\
+         \tfor (uint ti = 0u; ti < TM; ++ti) {{ m_i[ti] = -INFINITY; l_i[ti] = 0.0f; }}\n\
+         \tuint kv_end = p.causal ? min(p.seq_len, q_block + BR) : p.seq_len;\n\
+         \tconstexpr uint KV_U4_PER_ROW = D / 8u, KV_TOTAL_U4 = BC * KV_U4_PER_ROW, COLS_PER_LANE = BC / 4u;\n\
+         \tfor (uint kv0 = 0u; kv0 < kv_end; kv0 += BC) {{\n\
+         \t\tif (kv0 + BC <= p.seq_len) {{\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint idx = lid; idx < KV_TOTAL_U4; idx += THREADS) {{\n\
+         \t\t\t\tuint r = idx / KV_U4_PER_ROW, c8 = (idx % KV_U4_PER_ROW) * 8u;\n\
+         \t\t\t\t*(threadgroup uint4*)(&sKV[r * KV_S + c8]) = *(device const uint4*)(Kh + (ulong)(kv0 + r) * D + c8);\n\
+         \t\t\t}}\n\
+         \t\t}} else {{\n\
+         \t\t\tfor (uint idx = lid; idx < BC * D; idx += THREADS) {{\n\
+         \t\t\t\tuint r = idx / D, c = idx % D, gk = kv0 + r;\n\
+         \t\t\t\tsKV[r * KV_S + c] = (gk < p.seq_len) ? Kh[(ulong)gk * D + c] : half(0.0h);\n\
+         \t\t\t}}\n\
+         \t\t}}\n\
+         \t\tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\tsimdgroup_float8x8 s_acc[TM][TC];\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint ti = 0u; ti < TM; ++ti)\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint c = 0u; c < TC; ++c)\n\
+         \t\t\t\ts_acc[ti][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint d = 0u; d < TD; ++d) {{\n\
+         \t\t\tsimdgroup_half8x8 k_tile;\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint c = 0u; c < TC; ++c) {{\n\
+         \t\t\t\tsimdgroup_load(k_tile, &sKV[(c * 8u) * KV_S + d * 8u], KV_S, ulong2(0, 0), true);\n\
+         \t\t\t\t#pragma unroll\n\
+         \t\t\t\tfor (uint ti = 0u; ti < TM; ++ti)\n\
+         \t\t\t\t\tsimdgroup_multiply_accumulate(s_acc[ti][c], q_reg[ti][d], k_tile, s_acc[ti][c]);\n\
+         \t\t\t}}\n\
+         \t\t}}\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint ti = 0u; ti < TM; ++ti) {{\n\
+         \t\t\tuint ss_row_base = (sg * TM * 8u + ti * 8u) * S_S;\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint c = 0u; c < TC; ++c)\n\
+         \t\t\t\tsimdgroup_store(s_acc[ti][c], &sS[ss_row_base + c * 8u], S_S);\n\
+         \t\t}}\n\
+         \t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\tfloat alpha_arr[TM];\n\
+         \t\tfloat vals[TM][COLS_PER_LANE];\n\
+         \t\tbool mask_block = (kv0 + BC > p.seq_len) || (p.causal && (kv0 + BC > sg_q0));\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint ti = 0u; ti < TM; ++ti) {{\n\
+         \t\t\tuint ss_row_base = (sg * TM * 8u + ti * 8u) * S_S;\n\
+         \t\t\tthreadgroup float* row_s = &sS[ss_row_base + row_in_tile * S_S];\n\
+         \t\t\tuint g_row = sg_q0 + ti * 8u + row_in_tile;\n\
+         \t\t\tfloat local_max = -INFINITY;\n\
+         \t\t\tif (mask_block) {{\n\
+         \t\t\t\t#pragma unroll\n\
+         \t\t\t\tfor (uint j = 0u; j < COLS_PER_LANE; ++j) {{\n\
+         \t\t\t\t\tuint col = sub_lane + j * 4u, gk = kv0 + col;\n\
+         \t\t\t\t\tfloat v = (gk >= p.seq_len || (p.causal && gk > g_row)) ? -INFINITY : (row_s[col] * scale_log2);\n\
+         \t\t\t\t\tvals[ti][j] = v; local_max = max(local_max, v);\n\
+         \t\t\t\t}}\n\
+         \t\t\t}} else {{\n\
+         \t\t\t\t#pragma unroll\n\
+         \t\t\t\tfor (uint j = 0u; j < COLS_PER_LANE; ++j) {{\n\
+         \t\t\t\t\tuint col = sub_lane + j * 4u;\n\
+         \t\t\t\t\tfloat v = row_s[col] * scale_log2;\n\
+         \t\t\t\t\tvals[ti][j] = v; local_max = max(local_max, v);\n\
+         \t\t\t\t}}\n\
+         \t\t\t}}\n\
+         \t\t\tlocal_max = max(local_max, simd_shuffle_xor(local_max, 1u));\n\
+         \t\t\tlocal_max = max(local_max, simd_shuffle_xor(local_max, 2u));\n\
+         \t\t\tfloat m_new = max(m_i[ti], local_max);\n\
+         \t\t\talpha_arr[ti] = (m_i[ti] == -INFINITY) ? 0.0f : fast::exp2(m_i[ti] - m_new);\n\
+         \t\t\tm_i[ti] = m_new;\n\
+         \t\t}}\n\
+         \t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint ti = 0u; ti < TM; ++ti) {{\n\
+         \t\t\tthreadgroup half* row_p = &sg_sP[(ti * 8u + row_in_tile) * S_S];\n\
+         \t\t\tfloat m_new = m_i[ti], local_sum = 0.0f;\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint j = 0u; j < COLS_PER_LANE; ++j) {{\n\
+         \t\t\t\tuint col = sub_lane + j * 4u;\n\
+         \t\t\t\tfloat v = vals[ti][j];\n\
+         \t\t\t\tfloat w = (v == -INFINITY || m_new == -INFINITY) ? 0.0f : fast::exp2(v - m_new);\n\
+         \t\t\t\trow_p[col] = half(w); local_sum += w;\n\
+         \t\t\t}}\n\
+         \t\t\tlocal_sum += simd_shuffle_xor(local_sum, 1u);\n\
+         \t\t\tlocal_sum += simd_shuffle_xor(local_sum, 2u);\n\
+         \t\t\tl_i[ti] = l_i[ti] * alpha_arr[ti] + local_sum;\n\
+         \t\t}}\n\
+         \t\tif (kv0 > 0u) {{\n\
+         \t\t\tuint o_r = lane >> 2, o_c4 = (lane & 3u) * 4u;\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint ti = 0u; ti < TM; ++ti) {{\n\
+         \t\t\t\tfloat alpha = alpha_arr[ti];\n\
+         \t\t\t\tif (simd_any(alpha < 1.0f)) {{\n\
+         \t\t\t\t\t#pragma unroll\n\
+         \t\t\t\t\tfor (uint d = 0u; d < TD; d += 2u) {{\n\
+         \t\t\t\t\t\tsimdgroup_store(o_acc[ti][d], &sO[sg][0], 16ul);\n\
+         \t\t\t\t\t\tsimdgroup_store(o_acc[ti][d + 1u], &sO[sg][8], 16ul);\n\
+         \t\t\t\t\t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t\t\t\t\tfloat4 ov = *(threadgroup float4*)(&sO[sg][o_r * 16u + o_c4]);\n\
+         \t\t\t\t\t\t*(threadgroup float4*)(&sO[sg][o_r * 16u + o_c4]) = ov * alpha;\n\
+         \t\t\t\t\t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t\t\t\t\tsimdgroup_load(o_acc[ti][d], &sO[sg][0], 16ul);\n\
+         \t\t\t\t\t\tsimdgroup_load(o_acc[ti][d + 1u], &sO[sg][8], 16ul);\n\
+         \t\t\t\t\t}}\n\
+         \t\t\t\t}}\n\
+         \t\t\t}}\n\
+         \t\t}}\n\
+         \t\tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\tif (kv0 + BC <= p.seq_len) {{\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint idx = lid; idx < KV_TOTAL_U4; idx += THREADS) {{\n\
+         \t\t\t\tuint r = idx / KV_U4_PER_ROW, c8 = (idx % KV_U4_PER_ROW) * 8u;\n\
+         \t\t\t\t*(threadgroup uint4*)(&sKV[r * KV_S + c8]) = *(device const uint4*)(Vh + (ulong)(kv0 + r) * D + c8);\n\
+         \t\t\t}}\n\
+         \t\t}} else {{\n\
+         \t\t\tfor (uint idx = lid; idx < BC * D; idx += THREADS) {{\n\
+         \t\t\t\tuint r = idx / D, c = idx % D, gk = kv0 + r;\n\
+         \t\t\t\tsKV[r * KV_S + c] = (gk < p.seq_len) ? Vh[(ulong)gk * D + c] : half(0.0h);\n\
+         \t\t\t}}\n\
+         \t\t}}\n\
+         \t\tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint c = 0u; c < TC; ++c) {{\n\
+         \t\t\tsimdgroup_half8x8 p_tile[TM];\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint ti = 0u; ti < TM; ++ti)\n\
+         \t\t\t\tsimdgroup_load(p_tile[ti], &sg_sP[(ti * 8u) * S_S + c * 8u], S_S);\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint d = 0u; d < TD; ++d) {{\n\
+         \t\t\t\tsimdgroup_half8x8 v_tile;\n\
+         \t\t\t\tsimdgroup_load(v_tile, &sKV[(c * 8u) * KV_S + d * 8u], KV_S);\n\
+         \t\t\t\t#pragma unroll\n\
+         \t\t\t\tfor (uint ti = 0u; ti < TM; ++ti)\n\
+         \t\t\t\t\tsimdgroup_multiply_accumulate(o_acc[ti][d], p_tile[ti], v_tile, o_acc[ti][d]);\n\
+         \t\t\t}}\n\
+         \t\t}}\n\
+         \t\tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t}}\n\
+         \tuint o_r = lane >> 2, o_c4 = (lane & 3u) * 4u;\n\
+         \t#pragma unroll\n\
+         \tfor (uint ti = 0u; ti < TM; ++ti) {{\n\
+         \t\tfloat inv_l = (l_i[ti] > 0.0f) ? (1.0f / l_i[ti]) : 0.0f;\n\
+         \t\tuint out_row = sg_q0 + ti * 8u + o_r;\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint d = 0u; d < TD; d += 2u) {{\n\
+         \t\t\tsimdgroup_store(o_acc[ti][d], &sO[sg][0], 16ul);\n\
+         \t\t\tsimdgroup_store(o_acc[ti][d + 1u], &sO[sg][8], 16ul);\n\
+         \t\t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t\tif (out_row < p.seq_len) {{\n\
+         \t\t\t\tfloat4 ov = *(threadgroup float4*)(&sO[sg][o_r * 16u + o_c4]) * inv_l;\n\
+         \t\t\t\t*(device half4*)(&Oh[(ulong)out_row * D + d * 8u + o_c4]) = half4(ov);\n\
+         \t\t\t}}\n\
+         \t\t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t}}\n\
+         \t}}\n\
+         }}\n"
+    )
+}
+
+/// Emits a standalone MSL translation unit for a single `TileFlashAttnConfig`.
+pub fn emit_tile_flash_attn_msl(kname: &str, cfg: TileFlashAttnConfig) -> String {
+    format!(
+        "// Auto-generated by Taut Tile-IR (`taut_gpu::tile_ir::emit_metal::emit_tile_flash_attn_msl`)\n\
+         #include <metal_stdlib>\n\
+         using namespace metal;\n\
+         struct FlashAttnArgs {{ uint num_heads; uint seq_len; uint head_dim; float scale; uint causal; }};\n\
+         {}",
+        emit_tile_flash_attn_kernel_body(kname, cfg)
+    )
+}
+
+/// Wraps both autotuned Apple Silicon FlashAttention-2 kernels (`D=64` and `D=128`) verbatim in
+/// `std/gpu/metal/tile_flash_attn_generated.h`. Verified byte-exact in `taut_gpu::tile_ir::tests`.
+pub fn emit_tile_flash_attn_objc_header(cfg_d64: TileFlashAttnConfig, cfg_d128: TileFlashAttnConfig) -> String {
+    let c64 = cfg_d64.normalized();
+    let c128 = cfg_d128.normalized();
+    let msl = format!(
+        "// Auto-generated by Taut Tile-IR (`taut_gpu::tile_ir::emit_metal::emit_tile_flash_attn_objc_header`)\n\
+         #include <metal_stdlib>\n\
+         using namespace metal;\n\
+         struct FlashAttnArgs {{ uint num_heads; uint seq_len; uint head_dim; float scale; uint causal; }};\n\
+         {}\n\
+         {}",
+        emit_tile_flash_attn_kernel_body("taut_tile_flash_attn_f16_d64", c64),
+        emit_tile_flash_attn_kernel_body("taut_tile_flash_attn_f16_d128", c128),
+    );
+    let mut escaped = String::new();
+    for line in msl.lines() {
+        let esc = line
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\t', "\\t");
+        escaped.push_str(&format!("    \"{}\\n\"\n", esc));
+    }
+    format!(
+        "// DO NOT EDIT — Auto-generated verbatim by `taut_gpu::tile_ir::emit_metal::emit_tile_flash_attn_objc_header`.\n\
+         // Checked byte-for-byte by `cargo test -p taut-gpu tile_ir_generated_metal_flash_attn_header_is_byte_exact`.\n\
+         #ifndef TAUT_TILE_FLASH_ATTN_GENERATED_H\n\
+         #define TAUT_TILE_FLASH_ATTN_GENERATED_H\n\
+         static const uint32_t kTautTileFlashAttnD64Br = {}u;\n\
+         static const uint32_t kTautTileFlashAttnD64Bc = {}u;\n\
+         static const uint32_t kTautTileFlashAttnD64ThreadsPerTg = {}u;\n\
+         static const uint32_t kTautTileFlashAttnD64SmemBytes = {}u;\n\
+         static const uint32_t kTautTileFlashAttnD128Br = {}u;\n\
+         static const uint32_t kTautTileFlashAttnD128Bc = {}u;\n\
+         static const uint32_t kTautTileFlashAttnD128ThreadsPerTg = {}u;\n\
+         static const uint32_t kTautTileFlashAttnD128SmemBytes = {}u;\n\
+         static NSString* const kTautTileFlashAttnMsl = @(\n\
+         {escaped});\n\
+         #endif\n",
+        c64.br,
+        c64.bc,
+        c64.threads_per_tg(),
+        c64.smem_bytes(),
+        c128.br,
+        c128.bc,
+        c128.threads_per_tg(),
+        c128.smem_bytes(),
+    )
+}
+
 /// 5B. Facility #12 (`streaming_cache`): 64-Byte Full-Cacheline 4x128-Bit Streaming Elementwise Burst!
 /// Reads/writes 4 independent `float4`/`half4` vectors per thread (64B full cacheline on FP32, ILP=4)!
 fn emit_msl_elementwise_streaming(

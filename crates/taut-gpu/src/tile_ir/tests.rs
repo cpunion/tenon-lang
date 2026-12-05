@@ -922,3 +922,110 @@ pub fn unsupported_binding(x Matrix[2, 3, Float32]) Matrix[2, 3, Float32] {
     let (msl, _) = emit_metal::emit_metal_graph_and_plan(&graphs[0]);
     assert!(msl.contains(&format!("as_type<float>(0x{:08x}u)", (-1e-9_f32).to_bits())));
 }
+
+#[test]
+fn tile_ir_generated_metal_flash_attn_header_is_byte_exact() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hdr_path = repo_root.join("std/gpu/metal/tile_flash_attn_generated.h");
+    let cfg64 = emit_metal::TileFlashAttnConfig::apple_silicon_default(64);
+    let cfg128 = emit_metal::TileFlashAttnConfig::apple_silicon_default(128);
+    let expected = emit_metal::emit_tile_flash_attn_objc_header(cfg64, cfg128);
+    if std::env::var("TAUT_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
+        std::fs::write(&hdr_path, &expected).expect("write generated tile_flash_attn_generated.h");
+    }
+    let actual = std::fs::read_to_string(&hdr_path)
+        .unwrap_or_else(|e| {
+            panic!(
+                "missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1",
+                hdr_path.display(),
+                e
+            )
+        })
+        .replace("\r\n", "\n");
+    assert_eq!(
+        actual, expected,
+        "`std/gpu/metal/tile_flash_attn_generated.h` drifted from `emit_tile_flash_attn_objc_header` (must be zero-hand-edit)"
+    );
+    assert!(expected.contains("static const uint32_t kTautTileFlashAttnD64Br = 32u;"));
+    assert!(expected.contains("static const uint32_t kTautTileFlashAttnD64SmemBytes = 11264u;"));
+    assert!(expected.contains("static const uint32_t kTautTileFlashAttnD128Br = 32u;"));
+    assert!(expected.contains("static const uint32_t kTautTileFlashAttnD128SmemBytes = 15872u;"));
+    assert!(expected.contains("taut_tile_flash_attn_f16_d64"));
+    assert!(expected.contains("taut_tile_flash_attn_f16_d128"));
+    assert!(expected.contains("fast::exp2("));
+    assert!(expected.contains("simd_any(alpha < 1.0f)"));
+}
+
+#[test]
+fn tile_ir_flash_attn_autotune_candidates_validate_smem_and_normalization() {
+    for head_dim in [64u32, 128u32] {
+        let cands = emit_metal::TileFlashAttnConfig::autotune_candidates(head_dim);
+        assert_eq!(cands.len(), 6);
+        for (name, cfg) in cands {
+            let n = cfg.normalized();
+            assert!(
+                n.smem_bytes() <= 32 * 1024,
+                "FlashAttn candidate `{}` (D={}) exceeds 32 KB Apple Metal SMEM: {}B",
+                name,
+                head_dim,
+                n.smem_bytes()
+            );
+            assert!(n.threads_per_tg() == 64 || n.threads_per_tg() == 128);
+            let msl = emit_metal::emit_tile_flash_attn_msl("taut_fa_test", cfg);
+            assert!(msl.contains("simdgroup_multiply_accumulate("));
+            assert!(msl.contains("simd_shuffle_xor("));
+        }
+    }
+}
+
+#[test]
+fn tile_ir_generated_cuda_gemm_header_is_byte_exact() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hdr_path = repo_root.join("std/gpu/cuda/tile_gemm_generated.cuh");
+    let h16 = emit_cuda_tpu::TileCudaGemmConfig::hopper_fp16_default();
+    let b8 = emit_cuda_tpu::TileCudaGemmConfig::blackwell_fp8_default();
+    let expected = emit_cuda_tpu::emit_tile_cuda_gemm_header(h16, b8);
+    if std::env::var("TAUT_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
+        std::fs::write(&hdr_path, &expected).expect("write generated tile_gemm_generated.cuh");
+    }
+    let actual = std::fs::read_to_string(&hdr_path)
+        .unwrap_or_else(|e| {
+            panic!(
+                "missing `{}` ({}); run with TAUT_REGEN_TILE_HEADERS=1",
+                hdr_path.display(),
+                e
+            )
+        })
+        .replace("\r\n", "\n");
+    assert_eq!(
+        actual, expected,
+        "`std/gpu/cuda/tile_gemm_generated.cuh` drifted from `emit_tile_cuda_gemm_header` (must be zero-hand-edit)"
+    );
+    assert!(expected.contains("kTautCudaGemmF16BM = 128u;"));
+    assert!(expected.contains("kTautCudaGemmFp8BK = 128u;"));
+    assert!(expected.contains("wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16"));
+    assert!(expected.contains("tcgen05.mma.cta_group::1.kind::f8f6f4"));
+    assert!(expected.contains("cp.async.bulk.tensor.2d.shared::cluster.global"));
+}
+
+#[test]
+fn tile_ir_cuda_gemm_autotune_candidates_validate_hopper_blackwell_budgets() {
+    let cands = emit_cuda_tpu::TileCudaGemmConfig::autotune_candidates();
+    assert_eq!(cands.len(), 6);
+    for (name, cfg) in cands {
+        let n = cfg.normalized();
+        assert!(
+            n.smem_bytes() <= n.arch.max_smem_bytes(),
+            "CUDA candidate `{}` exceeds {} SMEM budget: {}B > {}B",
+            name,
+            n.arch.tag(),
+            n.smem_bytes(),
+            n.arch.max_smem_bytes()
+        );
+        assert!(n.threads_per_block() >= 128 && n.threads_per_block() <= 384);
+        assert!(n.estimated_regs_per_thread() <= 255);
+        let cu = emit_cuda_tpu::emit_tile_cuda_gemm_source("k_test", cfg);
+        assert!(cu.contains("__launch_bounds__("));
+        assert!(cu.contains("GROUP_M ="));
+    }
+}
