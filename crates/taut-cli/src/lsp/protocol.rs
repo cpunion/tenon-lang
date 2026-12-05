@@ -213,6 +213,9 @@ pub(super) fn line_prefix_before_cursor(text: &str, line: usize, ch: usize) -> S
 pub(super) struct CursorToken {
     pub(super) word: String,
     pub(super) qual_prefix: Option<String>,
+    /// Exact byte offset of the `.` immediately preceding `word`, if any (supports chained
+    /// expressions like `wrap(21).describe` where `qual_prefix` is `None`).
+    pub(super) dot_offset: Option<usize>,
     pub(super) is_attr: bool,
     pub(super) is_string_lit: bool,
 }
@@ -290,9 +293,17 @@ pub(super) fn word_at_position(text: &str, line: usize, ch: usize) -> Option<Cur
         };
         (word, qual_prefix)
     };
+    let dot_offset = if !is_attr && !in_str && start >= 1 && chars[start - 1] == '.' {
+        let lstart = line_start_offset(text, line);
+        let dot_byte_in_line: usize = chars[..start - 1].iter().map(|c| c.len_utf8()).sum();
+        Some(lstart + dot_byte_in_line)
+    } else {
+        None
+    };
     Some(CursorToken {
         word,
         qual_prefix,
+        dot_offset,
         is_attr,
         is_string_lit: in_str,
     })

@@ -31,6 +31,15 @@ pub struct ScopedVarTypes {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScopedBindingDef {
+    pub file_id: u32,
+    pub scope_start: usize,
+    pub scope_end: usize,
+    pub name: String,
+    pub def_span: Span,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SemanticIndex {
     /// Keyed by `((file_id as u64) << 32) | (span.start as u32 as u64)` -> authoritative
     /// compiler-inferred display type for `let`/`var` bindings.
@@ -41,6 +50,15 @@ pub struct SemanticIndex {
     /// go-to-definition, and `.` member completion.
     #[serde(default)]
     pub scopes: Vec<ScopedVarTypes>,
+    /// Keyed by `((file_id as u64) << 32) | (expr.span.end as u32 as u64)` -> authoritative
+    /// compiler-inferred display type for receiver expressions preceding `.` (enabling chained
+    /// hover, go-to-definition, and `.` completion like `wrap(21).describe()` or `a.b().`).
+    #[serde(default)]
+    pub expr_end_types: BTreeMap<u64, String>,
+    /// Lexically scoped local/parameter binding definition spans for scoped LSP go-to-definition,
+    /// references, and rename.
+    #[serde(default)]
+    pub binding_defs: Vec<ScopedBindingDef>,
 }
 
 impl SemanticIndex {
@@ -73,6 +91,32 @@ impl SemanticIndex {
             })
             .min_by_key(|s| s.end.saturating_sub(s.start))
             .and_then(|s| s.vars.get(name).map(|ty| ty.as_str()))
+    }
+
+    /// Look up the authoritative compiler-inferred type of a receiver expression ending at
+    /// `(file_id, byte_end)` (typically immediately before a `.` token).
+    pub fn lookup_expr_type_ending_at(&self, file_id: u32, byte_end: usize) -> Option<&str> {
+        self.expr_end_types
+            .get(&Self::span_key(file_id, byte_end))
+            .map(|s| s.as_str())
+    }
+
+    /// Look up the tightest enclosing lexical binding definition for `name` at `(file_id, byte_offset)`.
+    pub fn lookup_binding_def(
+        &self,
+        file_id: u32,
+        byte_offset: usize,
+        name: &str,
+    ) -> Option<&ScopedBindingDef> {
+        self.binding_defs
+            .iter()
+            .filter(|d| {
+                d.file_id == file_id
+                    && d.scope_start <= byte_offset
+                    && byte_offset <= d.scope_end
+                    && d.name == name
+            })
+            .min_by_key(|d| d.scope_end.saturating_sub(d.scope_start))
     }
 }
 
@@ -342,6 +386,8 @@ pub(crate) fn check_program_with_options(
         semantic: SemanticIndex {
             local_types: ctx.semantic_local_types,
             scopes: ctx.semantic_scopes,
+            expr_end_types: ctx.semantic_expr_end_types,
+            binding_defs: ctx.semantic_binding_defs,
         },
     }
 }
@@ -930,6 +976,10 @@ pub(crate) struct ItemCheckDelta {
     pub semantic_local_types: BTreeMap<u64, String>,
     #[serde(default)]
     pub semantic_scopes: Vec<ScopedVarTypes>,
+    #[serde(default)]
+    pub semantic_expr_end_types: BTreeMap<u64, String>,
+    #[serde(default)]
+    pub semantic_binding_defs: Vec<ScopedBindingDef>,
     pub non_escaping_vars: BTreeMap<String, BTreeSet<String>>,
     pub stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
     pub gpu_graphs: Vec<crate::gpu_graph::GpuGraphPlan>,
@@ -996,6 +1046,8 @@ struct CheckerCtx {
     refine_cast_types: BTreeMap<usize, TypeExpr>,
     semantic_local_types: BTreeMap<u64, String>,
     semantic_scopes: Vec<ScopedVarTypes>,
+    semantic_expr_end_types: BTreeMap<u64, String>,
+    semantic_binding_defs: Vec<ScopedBindingDef>,
     non_escaping_vars: BTreeMap<String, BTreeSet<String>>,
     stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
     gpu_graphs: Vec<crate::gpu_graph::GpuGraphPlan>,
@@ -1675,6 +1727,8 @@ impl CheckerCtx {
             refine_cast_types: BTreeMap::new(),
             semantic_local_types: BTreeMap::new(),
             semantic_scopes: Vec::new(),
+            semantic_expr_end_types: BTreeMap::new(),
+            semantic_binding_defs: Vec::new(),
             non_escaping_vars: BTreeMap::new(),
             stack_promotable_vars: BTreeMap::new(),
             gpu_graphs: Vec::new(),
@@ -1743,6 +1797,8 @@ impl CheckerCtx {
             refine_cast_types: BTreeMap::new(),
             semantic_local_types: BTreeMap::new(),
             semantic_scopes: Vec::new(),
+            semantic_expr_end_types: BTreeMap::new(),
+            semantic_binding_defs: Vec::new(),
             non_escaping_vars: BTreeMap::new(),
             stack_promotable_vars: BTreeMap::new(),
             gpu_graphs: Vec::new(),
@@ -1765,6 +1821,8 @@ impl CheckerCtx {
             refine_cast_types: std::mem::take(&mut self.refine_cast_types),
             semantic_local_types: std::mem::take(&mut self.semantic_local_types),
             semantic_scopes: std::mem::take(&mut self.semantic_scopes),
+            semantic_expr_end_types: std::mem::take(&mut self.semantic_expr_end_types),
+            semantic_binding_defs: std::mem::take(&mut self.semantic_binding_defs),
             non_escaping_vars: std::mem::take(&mut self.non_escaping_vars),
             stack_promotable_vars: std::mem::take(&mut self.stack_promotable_vars),
             gpu_graphs: std::mem::take(&mut self.gpu_graphs),
@@ -1786,6 +1844,8 @@ impl CheckerCtx {
         self.refine_cast_types.extend(d.refine_cast_types);
         self.semantic_local_types.extend(d.semantic_local_types);
         self.semantic_scopes.extend(d.semantic_scopes);
+        self.semantic_expr_end_types.extend(d.semantic_expr_end_types);
+        self.semantic_binding_defs.extend(d.semantic_binding_defs);
         self.non_escaping_vars.extend(d.non_escaping_vars);
         self.stack_promotable_vars.extend(d.stack_promotable_vars);
         self.gpu_graphs.extend(d.gpu_graphs);
@@ -1803,6 +1863,27 @@ impl CheckerCtx {
                 end: span.end,
                 vars,
             });
+        }
+    }
+
+    pub(super) fn push_semantic_binding_def(&mut self, scope_span: Span, name: String, def_span: Span) {
+        if scope_span.end > scope_span.start && def_span.line > 0 {
+            self.semantic_binding_defs.push(ScopedBindingDef {
+                file_id: scope_span.file_id,
+                scope_start: scope_span.start,
+                scope_end: scope_span.end,
+                name,
+                def_span,
+            });
+        }
+    }
+
+    pub(super) fn record_semantic_expr_end_type(&mut self, span: Span, ty: &TypeExpr) {
+        if span.end > 0 {
+            if let Some(disp) = semantic_display_type(ty) {
+                self.semantic_expr_end_types
+                    .insert(SemanticIndex::span_key(span.file_id, span.end), disp);
+            }
         }
     }
 

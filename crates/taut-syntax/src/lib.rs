@@ -21,7 +21,7 @@ pub use literate::{
     extract_markdown_blocks, has_literate_directive, has_no_run_directive, is_html_path,
     is_literate_module_path, is_markdown_path,
 };
-pub use parser::{parse, parse_expr_str, parse_with_file_id};
+pub use parser::{parse, parse_expr_str, parse_with_file_id, parse_with_recovery};
 pub use project::{
     DepSpec, LoadMode, LockedPackage, PackageAuditReport, RegistryConfig, TautManifest,
     audit_package, build_git_auth_args, compare_semver, credentials_file_path,

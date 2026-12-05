@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
-use taut_syntax::{LoadMode, load_package_with_overlays, parse_with_file_id};
+use taut_syntax::{LoadMode, load_package_with_overlays, parse_with_recovery};
 
 impl LspServer {
     pub(super) fn overlays(&self) -> BTreeMap<PathBuf, String> {
@@ -31,17 +31,23 @@ impl LspServer {
             parse_error: None,
         };
 
-        // 1. Always parse raw active buffer first for immediate syntax diagnostics & outline.
-        match parse_with_file_id(&doc.text, 0) {
-            Ok(raw) => {
-                analyzed.raw_program = Some(raw);
-            }
-            Err(pe) => {
-                analyzed.parse_error = Some((pe.span.line, pe.span.col, pe.message));
-            }
+        // 1. Always parse raw active buffer with error recovery for immediate syntax diagnostics,
+        // outline, and live SemanticIndex even during incomplete typing (e.g. `wrap(21).`).
+        let (raw, parse_errs) = parse_with_recovery(&doc.text, 0);
+        if !raw.items.is_empty() || parse_errs.is_empty() {
+            analyzed.raw_program = Some(raw);
+        }
+        if let Some(first_err) = parse_errs.first() {
+            analyzed.parse_error = Some((
+                first_err.span.line,
+                first_err.span.col,
+                first_err.message.clone(),
+            ));
         }
 
-        // 2. If raw parse succeeded, attempt full package load (with unsaved overlays) + verification.
+        // 2. If raw parse succeeded cleanly, run full package load (with unsaved overlays) + verification.
+        //    If parse had recoverable errors (e.g. incomplete `expr.`), still run single-file
+        //    verification on the recovered AST so `SemanticIndex` stays fresh at current offsets!
         if analyzed.parse_error.is_none() {
             let overlays = self.overlays();
             let loaded = if let Some(path) = &doc.path {
@@ -101,11 +107,36 @@ impl LspServer {
                     }
                 }
             }
+        } else if let Some(mut recovered) = analyzed.raw_program.clone() {
+            let _ = taut_syntax::virtual_std::resolve_virtual_std_imports(&mut recovered);
+            taut_syntax::eval_cfg_attrs(&mut recovered);
+            if taut_syntax::expand_comptime_and_macros(&mut recovered).is_ok() {
+                taut_syntax::expand_derives(&mut recovered);
+                let rep = self.db.check_program_incremental(uri, &recovered);
+                analyzed.active_file_id = 0;
+                analyzed.full_program = Some(recovered);
+                analyzed.report = Some(rep);
+            }
         }
 
         // 3. Build LSP Diagnostic[] payload for this document
         let mut lsp_diags: Vec<Value> = Vec::new();
-        if let Some((line, col, msg)) = &analyzed.parse_error {
+        if !parse_errs.is_empty() {
+            for pe in &parse_errs {
+                let l0 = pe.span.line.saturating_sub(1);
+                let c0 = pe.span.col.saturating_sub(1);
+                lsp_diags.push(json!({
+                    "range": {
+                        "start": { "line": l0, "character": c0 },
+                        "end": { "line": l0, "character": c0 + 1 }
+                    },
+                    "severity": 1,
+                    "code": "E0001",
+                    "source": "taut",
+                    "message": pe.message
+                }));
+            }
+        } else if let Some((line, col, msg)) = &analyzed.parse_error {
             let l0 = line.saturating_sub(1);
             let c0 = col.saturating_sub(1);
             lsp_diags.push(json!({

@@ -50,6 +50,92 @@ impl LspServer {
         None
     }
 
+    fn semantic_receiver_type_before_dot(
+        analyzed: Option<&AnalyzedDoc>,
+        text: &str,
+        dot_byte_off: usize,
+    ) -> Option<String> {
+        let an = analyzed?;
+        let rep = an.report.as_ref()?;
+        let clamped = dot_byte_off.min(text.len());
+        let trimmed_end = text[..clamped].trim_end().len();
+        if trimmed_end == 0 {
+            return None;
+        }
+        rep.semantic
+            .lookup_expr_type_ending_at(an.active_file_id, trimmed_end)
+            .or_else(|| {
+                if an.active_file_id != 0 {
+                    rep.semantic.lookup_expr_type_ending_at(0, trimmed_end)
+                } else {
+                    None
+                }
+            })
+            .map(|s| s.to_string())
+    }
+
+    fn semantic_binding_def<'a>(
+        analyzed: Option<&'a AnalyzedDoc>,
+        text: &str,
+        line: usize,
+        ch: usize,
+        name: &str,
+    ) -> Option<&'a taut_verify::ScopedBindingDef> {
+        let an = analyzed?;
+        let rep = an.report.as_ref()?;
+        let cursor_off = line_col_to_offset(text, line, ch);
+        rep.semantic
+            .lookup_binding_def(an.active_file_id, cursor_off, name)
+            .or_else(|| {
+                if an.active_file_id != 0 {
+                    rep.semantic.lookup_binding_def(0, cursor_off, name)
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn scoped_local_occurrences(
+        analyzed: Option<&AnalyzedDoc>,
+        text: &str,
+        line: usize,
+        ch: usize,
+        word: &str,
+    ) -> Option<Vec<(u32, u32, u32)>> {
+        let an = analyzed?;
+        let rep = an.report.as_ref()?;
+        let def = Self::semantic_binding_def(Some(an), text, line, ch, word)?;
+        let mut out = Vec::new();
+        for (l, sc, ec) in find_word_occurrences(text, word) {
+            let off = line_col_to_offset(text, l as usize, sc as usize);
+            if off < def.scope_start || off > def.scope_end {
+                continue;
+            }
+            if off > 0 && text.as_bytes()[off - 1] == b'.' {
+                continue;
+            }
+            let occ_def = rep
+                .semantic
+                .lookup_binding_def(an.active_file_id, off, word)
+                .or_else(|| {
+                    if an.active_file_id != 0 {
+                        rep.semantic.lookup_binding_def(0, off, word)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(od) = occ_def {
+                if od.scope_start == def.scope_start
+                    && od.scope_end == def.scope_end
+                    && od.def_span.start == def.def_span.start
+                {
+                    out.push((l, sc, ec));
+                }
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
     pub(super) fn handle_hover(&self, params: &Value) -> Value {
         let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
             return Value::Null;
@@ -99,15 +185,24 @@ impl LspServer {
 
         if let Some(prog) = prog {
             let layout = LayoutEngine::from_program(prog);
-            if let Some(pref) = &tok.qual_prefix {
+            if tok.dot_offset.is_some() || tok.qual_prefix.is_some() {
                 // 1. Qualified package symbol (`math.add` -> `math__add`)
-                let mangled = format!("{}__{}", pref, tok.word);
-                if let Some(md) = format_item_hover(prog, &layout, report, &mangled) {
-                    return json!({ "contents": { "kind": "markdown", "value": md } });
+                if let Some(pref) = &tok.qual_prefix {
+                    let mangled = format!("{}__{}", pref, tok.word);
+                    if let Some(md) = format_item_hover(prog, &layout, report, &mangled) {
+                        return json!({ "contents": { "kind": "markdown", "value": md } });
+                    }
                 }
-                // 2. Receiver type member (`ctx.json_raw`, `conn.get`, `b.doubled`, `HttpResponse.text`)
-                let recv_ty = Self::semantic_var_type(analyzed, &doc.text, line, ch, pref)
-                    .or_else(|| infer_receiver_type(&doc.text, pref, prog));
+                // 2. Receiver type member (`ctx.json_raw`, `b.doubled`, `wrap(21).describe`, `HttpResponse.text`)
+                let recv_ty = tok
+                    .dot_offset
+                    .and_then(|doff| Self::semantic_receiver_type_before_dot(analyzed, &doc.text, doff))
+                    .or_else(|| {
+                        tok.qual_prefix.as_deref().and_then(|pref| {
+                            Self::semantic_var_type(analyzed, &doc.text, line, ch, pref)
+                                .or_else(|| infer_receiver_type(&doc.text, pref, prog))
+                        })
+                    });
                 if let Some(rty) = &recv_ty {
                     if let Some(md) = format_member_hover(prog, rty, &tok.word, report) {
                         return json!({ "contents": { "kind": "markdown", "value": md } });
@@ -168,7 +263,7 @@ impl LspServer {
         }
 
         // Compiler-resolved local binding / parameter hover via SemanticIndex
-        if tok.qual_prefix.is_none() {
+        if tok.qual_prefix.is_none() && tok.dot_offset.is_none() {
             if let Some(vty) = Self::semantic_var_type(analyzed, &doc.text, line, ch, &tok.word) {
                 return json!({
                     "contents": {
@@ -242,11 +337,19 @@ impl LspServer {
             return Value::Null;
         }
 
-        let found_span = if let Some(pref) = &tok.qual_prefix {
-            let mangled = format!("{}__{}", pref, tok.word);
-            let recv_ty = Self::semantic_var_type(Some(analyzed), &doc.text, line, ch, pref)
-                .or_else(|| infer_receiver_type(&doc.text, pref, prog));
-            find_top_level_item_span(prog, &mangled)
+        let found_span = if tok.dot_offset.is_some() || tok.qual_prefix.is_some() {
+            let recv_ty = tok
+                .dot_offset
+                .and_then(|doff| Self::semantic_receiver_type_before_dot(Some(analyzed), &doc.text, doff))
+                .or_else(|| {
+                    tok.qual_prefix.as_deref().and_then(|pref| {
+                        Self::semantic_var_type(Some(analyzed), &doc.text, line, ch, pref)
+                            .or_else(|| infer_receiver_type(&doc.text, pref, prog))
+                    })
+                });
+            tok.qual_prefix
+                .as_deref()
+                .and_then(|pref| find_top_level_item_span(prog, &format!("{}__{}", pref, tok.word)))
                 .or_else(|| {
                     recv_ty
                         .as_deref()
@@ -255,8 +358,10 @@ impl LspServer {
                 .or_else(|| find_any_impl_method_span(prog, &tok.word))
                 .or_else(|| find_top_level_item_span(prog, &tok.word))
         } else {
-            // Unqualified symbol: only jump to top-level declarations (never unrelated impl methods)
-            find_top_level_item_span(prog, &tok.word)
+            // Unqualified symbol: prefer enclosing local/parameter binding definition, then top-level items
+            Self::semantic_binding_def(Some(analyzed), &doc.text, line, ch, &tok.word)
+                .map(|d| d.def_span)
+                .or_else(|| find_top_level_item_span(prog, &tok.word))
         };
 
         if let Some(span) = found_span {
@@ -491,158 +596,171 @@ impl LspServer {
             }
         }
 
-        // 2. Member / package completion after `.`
+        // 2. Member / package completion after `.` (supports both `ident.` and chained `expr.`)
         if let Some(dot_idx) = line_prefix.rfind('.') {
-            let before_dot = &line_prefix[..dot_idx];
-            let receiver_ident: String = before_dot
-                .chars()
-                .rev()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
+            let after_dot = &line_prefix[dot_idx + 1..];
+            if after_dot.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                let before_dot = &line_prefix[..dot_idx];
+                let receiver_ident: String = before_dot
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let dot_byte_off = line_start_offset(&doc.text, line) + dot_idx;
+                let expr_recv_ty =
+                    Self::semantic_receiver_type_before_dot(analyzed, &doc.text, dot_byte_off);
 
-            if !receiver_ident.is_empty() {
-                if let Some(prog) = prog {
-                    // 2a. Check if `receiver_ident` is a package namespace alias from raw imports
-                    let mut pkg_aliases = BTreeSet::new();
-                    if let Some(rp) = raw_prog {
-                        for it in &rp.items {
-                            if let Item::Import { path, alias, kind, .. } = it {
-                                let ns = alias.clone().unwrap_or_else(|| {
-                                    if let Some(taut_syntax::ImportKind::Package(segs)) = kind {
-                                        segs.last().cloned().unwrap_or_default()
-                                    } else {
-                                        path.rsplit('.').next().unwrap_or("").to_string()
-                                    }
-                                });
-                                if !ns.is_empty() {
-                                    pkg_aliases.insert(ns);
-                                }
-                            }
-                        }
-                    }
-
-                    if pkg_aliases.contains(&receiver_ident) {
-                        let prefix_mangled = format!("{}__", receiver_ident);
-                        for it in &prog.items {
-                            if let Some((name, kind_num, detail)) = item_completion_info(it) {
-                                if let Some(short) = name.strip_prefix(&prefix_mangled) {
-                                    if seen.insert(short.to_string()) {
-                                        items.push(json!({
-                                            "label": short,
-                                            "kind": kind_num,
-                                            "detail": detail
-                                        }));
-                                    }
-                                } else if is_item_pub(it) && seen.insert(name.clone()) {
-                                    items.push(json!({
-                                        "label": name,
-                                        "kind": kind_num,
-                                        "detail": detail
-                                    }));
-                                }
-                            }
-                        }
-                    }
-
-                    // 2b. Check if `receiver_ident` is a type name (enum variants / assoc methods)
-                    for it in &prog.items {
-                        match it {
-                            Item::Enum(e) if e.name == receiver_ident => {
-                                for v in &e.variants {
-                                    if seen.insert(v.name.clone()) {
-                                        items.push(json!({
-                                            "label": v.name,
-                                            "kind": 20,
-                                            "detail": format!("enum variant of {}", e.name)
-                                        }));
+                if expr_recv_ty.is_some() || !receiver_ident.is_empty() {
+                    if let Some(prog) = prog {
+                        if !receiver_ident.is_empty() {
+                            // 2a. Check if `receiver_ident` is a package namespace alias from raw imports
+                            let mut pkg_aliases = BTreeSet::new();
+                            if let Some(rp) = raw_prog {
+                                for it in &rp.items {
+                                    if let Item::Import { path, alias, kind, .. } = it {
+                                        let ns = alias.clone().unwrap_or_else(|| {
+                                            if let Some(taut_syntax::ImportKind::Package(segs)) = kind {
+                                                segs.last().cloned().unwrap_or_default()
+                                            } else {
+                                                path.rsplit('.').next().unwrap_or("").to_string()
+                                            }
+                                        });
+                                        if !ns.is_empty() {
+                                            pkg_aliases.insert(ns);
+                                        }
                                     }
                                 }
                             }
-                            Item::Impl(im) if im.target_ty.display_name() == receiver_ident => {
-                                for m in &im.methods {
-                                    if seen.insert(m.name.clone()) {
-                                        items.push(json!({
-                                            "label": m.name,
-                                            "kind": 2,
-                                            "detail": format_fn_sig(m)
-                                        }));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
 
-                    // 2c. Resolve local variable / parameter receiver type authoritatively via SemanticIndex,
-                    // falling back to text heuristics only if unavailable.
-                    if let Some(var_ty) =
-                        Self::semantic_var_type(analyzed, &doc.text, line, ch, &receiver_ident)
-                            .or_else(|| infer_receiver_type(&doc.text, &receiver_ident, prog))
-                            .or_else(|| guess_var_type_in_source(&doc.text, &receiver_ident))
-                    {
-                        let var_base = type_head_base(&var_ty);
-                        for it in &prog.items {
-                            match it {
-                                Item::Record(r) if r.name == var_base => {
-                                    for f in &r.fields {
-                                        if seen.insert(f.name.clone()) {
+                            if pkg_aliases.contains(&receiver_ident) {
+                                let prefix_mangled = format!("{}__", receiver_ident);
+                                for it in &prog.items {
+                                    if let Some((name, kind_num, detail)) = item_completion_info(it) {
+                                        if let Some(short) = name.strip_prefix(&prefix_mangled) {
+                                            if seen.insert(short.to_string()) {
+                                                items.push(json!({
+                                                    "label": short,
+                                                    "kind": kind_num,
+                                                    "detail": detail
+                                                }));
+                                            }
+                                        } else if is_item_pub(it) && seen.insert(name.clone()) {
                                             items.push(json!({
-                                                "label": f.name,
-                                                "kind": 5,
-                                                "detail": f.ty.display_name()
+                                                "label": name,
+                                                "kind": kind_num,
+                                                "detail": detail
                                             }));
                                         }
                                     }
                                 }
-                                Item::Bitfield(b) if b.name == var_base => {
-                                    for f in &b.fields {
-                                        if seen.insert(f.name.clone()) {
-                                            items.push(json!({
-                                                "label": f.name,
-                                                "kind": 5,
-                                                "detail": format!("{} bit(s)", f.bits)
-                                            }));
+                            }
+
+                            // 2b. Check if `receiver_ident` is a type name (enum variants / assoc methods)
+                            for it in &prog.items {
+                                match it {
+                                    Item::Enum(e) if e.name == receiver_ident => {
+                                        for v in &e.variants {
+                                            if seen.insert(v.name.clone()) {
+                                                items.push(json!({
+                                                    "label": v.name,
+                                                    "kind": 20,
+                                                    "detail": format!("enum variant of {}", e.name)
+                                                }));
+                                            }
                                         }
                                     }
-                                    if seen.insert("raw".into()) {
-                                        items.push(json!({
-                                            "label": "raw",
-                                            "kind": 2,
-                                            "detail": format!("fn raw(self) {}", b.backing_ty.display_name())
-                                        }));
-                                    }
-                                }
-                                Item::Union(u) if u.name == var_base => {
-                                    for f in &u.fields {
-                                        if seen.insert(f.name.clone()) {
-                                            items.push(json!({
-                                                "label": f.name,
-                                                "kind": 5,
-                                                "detail": f.ty.display_name()
-                                            }));
+                                    Item::Impl(im) if im.target_ty.display_name() == receiver_ident => {
+                                        for m in &im.methods {
+                                            if seen.insert(m.name.clone()) {
+                                                items.push(json!({
+                                                    "label": m.name,
+                                                    "kind": 2,
+                                                    "detail": format_fn_sig(m)
+                                                }));
+                                            }
                                         }
                                     }
+                                    _ => {}
                                 }
-                                Item::Impl(im) if impl_matches_receiver_type(im, &var_ty) => {
-                                    for m in &im.methods {
-                                        if seen.insert(m.name.clone()) {
+                            }
+                        }
+
+                        // 2c. Resolve chained expression or local variable/parameter receiver type
+                        // authoritatively via SemanticIndex, falling back to text heuristics only if unavailable.
+                        let resolved_recv_ty = expr_recv_ty.or_else(|| {
+                            if receiver_ident.is_empty() {
+                                None
+                            } else {
+                                Self::semantic_var_type(analyzed, &doc.text, line, ch, &receiver_ident)
+                                    .or_else(|| infer_receiver_type(&doc.text, &receiver_ident, prog))
+                                    .or_else(|| guess_var_type_in_source(&doc.text, &receiver_ident))
+                            }
+                        });
+                        if let Some(var_ty) = resolved_recv_ty {
+                            let var_base = type_head_base(&var_ty);
+                            for it in &prog.items {
+                                match it {
+                                    Item::Record(r) if r.name == var_base => {
+                                        for f in &r.fields {
+                                            if seen.insert(f.name.clone()) {
+                                                items.push(json!({
+                                                    "label": f.name,
+                                                    "kind": 5,
+                                                    "detail": f.ty.display_name()
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    Item::Bitfield(b) if b.name == var_base => {
+                                        for f in &b.fields {
+                                            if seen.insert(f.name.clone()) {
+                                                items.push(json!({
+                                                    "label": f.name,
+                                                    "kind": 5,
+                                                    "detail": format!("{} bit(s)", f.bits)
+                                                }));
+                                            }
+                                        }
+                                        if seen.insert("raw".into()) {
                                             items.push(json!({
-                                                "label": m.name,
+                                                "label": "raw",
                                                 "kind": 2,
-                                                "detail": format_fn_sig(m)
+                                                "detail": format!("fn raw(self) {}", b.backing_ty.display_name())
                                             }));
                                         }
                                     }
+                                    Item::Union(u) if u.name == var_base => {
+                                        for f in &u.fields {
+                                            if seen.insert(f.name.clone()) {
+                                                items.push(json!({
+                                                    "label": f.name,
+                                                    "kind": 5,
+                                                    "detail": f.ty.display_name()
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    Item::Impl(im) if impl_matches_receiver_type(im, &var_ty) => {
+                                        for m in &im.methods {
+                                            if seen.insert(m.name.clone()) {
+                                                items.push(json!({
+                                                    "label": m.name,
+                                                    "kind": 2,
+                                                    "detail": format_fn_sig(m)
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
+                    return json!(items);
                 }
-                return json!(items);
             }
         }
 
@@ -924,6 +1042,29 @@ impl LspServer {
         let Some(tok) = word_at_position(&doc.text, line, ch) else {
             return json!([]);
         };
+        if tok.dot_offset.is_none() && tok.qual_prefix.is_none() {
+            if let Some(scoped) = Self::scoped_local_occurrences(
+                self.analysis.get(&uri),
+                &doc.text,
+                line,
+                ch,
+                &tok.word,
+            ) {
+                let locs: Vec<Value> = scoped
+                    .into_iter()
+                    .map(|(l, start_col, end_col)| {
+                        json!({
+                            "uri": uri,
+                            "range": {
+                                "start": { "line": l, "character": start_col },
+                                "end": { "line": l, "character": end_col }
+                            }
+                        })
+                    })
+                    .collect();
+                return json!(locs);
+            }
+        }
         let mut locs: Vec<Value> = Vec::new();
         for (doc_uri, text) in self.workspace_documents() {
             for (l, start_col, end_col) in find_word_occurrences(&text, &tok.word) {
@@ -952,6 +1093,31 @@ impl LspServer {
         let Some(tok) = word_at_position(&doc.text, line, ch) else {
             return Value::Null;
         };
+        if tok.dot_offset.is_none() && tok.qual_prefix.is_none() {
+            if let Some(scoped) = Self::scoped_local_occurrences(
+                self.analysis.get(&uri),
+                &doc.text,
+                line,
+                ch,
+                &tok.word,
+            ) {
+                let edits: Vec<Value> = scoped
+                    .into_iter()
+                    .map(|(l, start_col, end_col)| {
+                        json!({
+                            "range": {
+                                "start": { "line": l, "character": start_col },
+                                "end": { "line": l, "character": end_col }
+                            },
+                            "newText": new_name
+                        })
+                    })
+                    .collect();
+                let mut changes = serde_json::Map::new();
+                changes.insert(uri, Value::Array(edits));
+                return json!({ "changes": Value::Object(changes) });
+            }
+        }
         let mut changes = serde_json::Map::new();
         for (doc_uri, text) in self.workspace_documents() {
             let edits: Vec<Value> = find_word_occurrences(&text, &tok.word)

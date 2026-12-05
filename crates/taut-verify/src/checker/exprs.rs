@@ -478,7 +478,9 @@ impl CheckerCtx {
                     active_mutate,
                     saw_return,
                 );
-                let tty = self.resolve_base_type(&self.infer_expr_type(target, var_types));
+                let raw_tty = self.infer_expr_type(target, var_types);
+                self.record_semantic_expr_end_type(target.span, &raw_tty);
+                let tty = self.resolve_base_type(&raw_tty);
                 match tty {
                     TypeExpr::Tuple(elems, _) => {
                         if *index >= elems.len() {
@@ -741,7 +743,9 @@ impl CheckerCtx {
                     active_mutate,
                     saw_return,
                 );
-                let tty = self.resolve_base_type(&self.infer_expr_type(target, var_types));
+                let raw_tty = self.infer_expr_type(target, var_types);
+                self.record_semantic_expr_end_type(target.span, &raw_tty);
+                let tty = self.resolve_base_type(&raw_tty);
                 if let TypeExpr::Array { len, .. } = tty {
                     let idx_abs = env.eval_abs_int(index, None);
                     if idx_abs.interval.max < 0 || idx_abs.interval.min >= len as i128 {
@@ -830,7 +834,12 @@ impl CheckerCtx {
                     active_mutate,
                     saw_return,
                 );
-                let tty = self.resolve_base_type(&self.infer_expr_type(target, var_types));
+                let raw_tty = self.infer_expr_type(target, var_types);
+                self.record_semantic_expr_end_type(target.span, &raw_tty);
+                if field.is_empty() {
+                    return;
+                }
+                let tty = self.resolve_base_type(&raw_tty);
                 if let TypeExpr::Named { name: rname, .. } = tty {
                     if let Some(rec) = self.records.get(&rname) {
                         if !rec.fields.iter().any(|f| f.name == *field) {
@@ -1253,13 +1262,19 @@ impl CheckerCtx {
                     for p in &arm.patterns {
                         collect_pattern_bindings(p, &mut bound_names);
                     }
+                    let arm_scope_span = arm
+                        .guard
+                        .as_ref()
+                        .map(|g| g.span.merge(arm.body.span))
+                        .unwrap_or(arm.body.span);
                     let mut arm_scope_vars = BTreeMap::new();
                     for bname in &bound_names {
                         if let Some(bty) = arm_vars.get(bname).cloned() {
-                            if let (Some(clean), Some(disp)) =
-                                (unshadow_semantic_name(bname), semantic_display_type(&bty))
-                            {
-                                arm_scope_vars.insert(clean, disp);
+                            if let Some(clean) = unshadow_semantic_name(bname) {
+                                self.push_semantic_binding_def(arm_scope_span, clean.clone(), arm.span);
+                                if let Some(disp) = semantic_display_type(&bty) {
+                                    arm_scope_vars.insert(clean, disp);
+                                }
                             }
                             self.assume_type_facts(
                                 bname,
@@ -1270,11 +1285,6 @@ impl CheckerCtx {
                             );
                         }
                     }
-                    let arm_scope_span = arm
-                        .guard
-                        .as_ref()
-                        .map(|g| g.span.merge(arm.body.span))
-                        .unwrap_or(arm.body.span);
                     self.push_semantic_scope(arm_scope_span, arm_scope_vars);
                     if let Some(g) = &arm.guard {
                         let mut guard_muts = BTreeSet::new();
@@ -1659,6 +1669,7 @@ impl CheckerCtx {
                             saw_return,
                         );
                         let recv_ty = self.infer_expr_type(target, var_types);
+                        self.record_semantic_expr_end_type(target.span, &recv_ty);
                         if field == "raw"
                             && matches!(self.resolve_base_type(&recv_ty), TypeExpr::Named { ref name, .. } if self.bitfields.contains_key(name))
                         {
@@ -1761,6 +1772,7 @@ impl CheckerCtx {
                         saw_return,
                     );
                     let recv_ty = self.infer_expr_type(target, var_types);
+                    self.record_semantic_expr_end_type(target.span, &recv_ty);
                     if let Some(res) = self.resolve_method_overload(&recv_ty, field, &[], args, var_types, expr.span) {
                         match res {
                             Ok(mdecl) => {
@@ -2053,6 +2065,7 @@ impl CheckerCtx {
                             saw_return,
                         );
                         let recv_ty = self.infer_expr_type(target, var_types);
+                        self.record_semantic_expr_end_type(target.span, &recv_ty);
                         if let Some(res) = self.resolve_method_overload(&recv_ty, field, type_args, args, var_types, expr.span) {
                             match res {
                                 Ok(mdecl) => {
@@ -4459,10 +4472,11 @@ impl CheckerCtx {
                 .or_else(|| exp_params.get(i).cloned())
                 .unwrap_or_else(|| named_ty("Any"));
             if p.name != "_" {
-                if let (Some(clean), Some(disp)) =
-                    (unshadow_semantic_name(&p.name), semantic_display_type(&pty))
-                {
-                    lam_scope_vars.insert(clean, disp);
+                if let Some(clean) = unshadow_semantic_name(&p.name) {
+                    self.push_semantic_binding_def(span, clean.clone(), p.span);
+                    if let Some(disp) = semantic_display_type(&pty) {
+                        lam_scope_vars.insert(clean, disp);
+                    }
                 }
                 if self.consts.contains_key(&p.name) {
                     self.cur_shadowed_consts.insert(p.name.clone());
