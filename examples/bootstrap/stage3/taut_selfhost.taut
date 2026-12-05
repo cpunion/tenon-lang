@@ -734,10 +734,31 @@ fn parse_block(
     if pk(tk, pos) == 22 { pos += 1 }
     var head = -1
     var tail = -1
+    var defer_heads List[Int] = []
     while pk(tk, pos) != 23 && pk(tk, pos) != 0 {
         let k = pk(tk, pos)
         var sid = -1
-        if k == 5 || k == 6 {
+        if k == 1 && pt(tt, pos) == "mutate" && pk(tk, pos + 1) == 1 && pk(tk, pos + 2) == 22 {
+            // `mutate target { ... }` atomic mutation block
+            pos += 2
+            sid = parse_block(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn)
+        } else if k == 1 && pt(tt, pos) == "phase" && pk(tk, pos + 1) == 20 && pk(tk, pos + 2) == 1 && pk(tk, pos + 3) == 21 && pk(tk, pos + 4) == 22 {
+            // `phase(store) { ... }` short access phase
+            pos += 4
+            sid = parse_block(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn)
+        } else if k == 1 && pt(tt, pos) == "phase" && pk(tk, pos + 1) == 1 && pk(tk, pos + 2) == 22 {
+            // `phase store { ... }` short access phase
+            pos += 2
+            sid = parse_block(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn)
+        } else if k == 1 && pt(tt, pos) == "defer" && pk(tk, pos + 1) == 22 {
+            // `defer { ... }` lexical LIFO cleanup block
+            pos += 1
+            let dh = parse_block(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn)
+            if dh != -1 {
+                defer_heads = push(defer_heads, dh)
+            }
+            sid = -1
+        } else if k == 5 || k == 6 {
             pos += 1
             let nm = pt(tt, pos)
             pos += 1
@@ -879,14 +900,52 @@ fn parse_block(
             let skind = if pk(tk, pos) == 23 { 6 } else { 7 }
             sid = add_stmt(sk, ss, sa, sb, sc, sn, skind, "", e, 0, 0)
         }
-        if head == -1 {
-            head = sid
-        } else {
-            sn[tail] = sid
+        if sid != -1 {
+            if sk[sid] == 6 && len(defer_heads) > 0 {
+                // Run deferred cleanup blocks in strict LIFO order before `return`!
+                var di = len(defer_heads) - 1
+                while di >= 0 {
+                    let dh = defer_heads[di]
+                    if head == -1 {
+                        head = dh
+                    } else {
+                        sn[tail] = dh
+                    }
+                    tail = dh
+                    while sn[tail] != -1 {
+                        tail = sn[tail]
+                    }
+                    di -= 1
+                }
+            }
+            if head == -1 {
+                head = sid
+            } else {
+                sn[tail] = sid
+            }
+            tail = sid
+            while sn[tail] != -1 {
+                tail = sn[tail]
+            }
         }
-        tail = sid
-        while sn[tail] != -1 {
-            tail = sn[tail]
+    }
+    if len(defer_heads) > 0 {
+        // Also run deferred cleanup blocks in LIFO order on normal fallthrough block exit.
+        if tail == -1 || sk[tail] != 6 {
+            var di = len(defer_heads) - 1
+            while di >= 0 {
+                let dh = defer_heads[di]
+                if head == -1 {
+                    head = dh
+                } else {
+                    sn[tail] = dh
+                }
+                tail = dh
+                while sn[tail] != -1 {
+                    tail = sn[tail]
+                }
+                di -= 1
+            }
         }
     }
     if pk(tk, pos) == 23 { pos += 1 }

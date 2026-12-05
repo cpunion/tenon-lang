@@ -659,3 +659,34 @@ jobs:
             --env CC=/opt/rocm/llvm/bin/clang \
             rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054 \
             bash tests/gpu/rocm_compile.sh
+
+  windows-native-ci:
+    name: Windows Native Build, Core Tests & CLI Smoke (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: packed
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-native-ci
+      - name: Build Taut CLI natively on Windows
+        run: cargo build --bin taut --locked
+      - name: Run core cross-platform unit tests on Windows
+        run: |
+          cargo test -p taut-syntax --locked
+          cargo test -p taut-mir --locked
+          cargo test -p taut-gpu --locked
+          cargo test -p taut-prove --test proof_kernel_and_quint --locked
+      - name: Smoke-test native Windows taut.exe (targets, modelcheck, doc)
+        shell: pwsh
+        run: |
+          .\target\debug\taut.exe targets
+          .\target\debug\taut.exe modelcheck --export-quint "$env:RUNNER_TEMP\taut_qnt_win"
+          .\target\debug\taut.exe doc std/core/types.taut -o "$env:RUNNER_TEMP\taut_doc_win"
+          if (-not (Test-Path "$env:RUNNER_TEMP\taut_doc_win\index.html")) { throw "missing index.html" }
+          if (-not (Test-Path "$env:RUNNER_TEMP\taut_doc_win\API.md")) { throw "missing API.md" }
+          if (-not (Test-Path "$env:RUNNER_TEMP\taut_qnt_win\FencedExecution.qnt")) { throw "missing FencedExecution.qnt" }
