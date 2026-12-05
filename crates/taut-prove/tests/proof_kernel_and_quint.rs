@@ -1,8 +1,8 @@
 use std::fs;
 use taut_prove::{
-    KERNEL_PROOF_FORMAT, KernelCmp, KernelProofBundle, KernelProofCert, KernelRule,
+    FarkasLinearLe, KERNEL_PROOF_FORMAT, KernelCmp, KernelProofBundle, KernelProofCert, KernelRule,
     export_kernel_proof_bundle, export_program_quint_specs, export_quint_specs,
-    run_mir_hybrid_pass, verify_kernel_cert, verify_proof_certificates_dir,
+    run_mir_hybrid_pass, verify_kernel_cert, verify_kernel_rule, verify_proof_certificates_dir,
 };
 use taut_syntax::parse;
 
@@ -233,4 +233,136 @@ pub pure fn max2(a Int, b Int) Int
     assert_eq!(summary.mir_proved, 2);
     assert_eq!(summary.total_checked(), 2);
     assert!((summary.mir_coverage_pct() - 100.0).abs() < 1e-6);
+}
+
+#[test]
+fn farkas_unsat_kernel_audits_linear_contradictions_fail_closed() {
+    // 1. Valid 3-cycle contradiction: (x - y <= 0), (y - z <= 0), (z - x <= -1) with [1, 1, 1] -> 0 <= -1
+    let valid_cycle = KernelRule::FarkasUnsat {
+        constraints: vec![
+            FarkasLinearLe {
+                terms: vec![("x".into(), 1), ("y".into(), -1)],
+                rhs: 0,
+            },
+            FarkasLinearLe {
+                terms: vec![("y".into(), 1), ("z".into(), -1)],
+                rhs: 0,
+            },
+            FarkasLinearLe {
+                terms: vec![("z".into(), 1), ("x".into(), -1)],
+                rhs: -1,
+            },
+        ],
+        multipliers: vec![1, 1, 1],
+    };
+    assert!(
+        verify_kernel_rule(&valid_cycle, None).is_ok(),
+        "valid 3-cycle Farkas UNSAT proof must pass kernel audit"
+    );
+
+    // 2. Valid weighted linear contradiction: (2x + y <= 4), (-x <= -2), (-y <= -1) with [1, 2, 1] -> 0 <= -1
+    let valid_weighted = KernelRule::FarkasUnsat {
+        constraints: vec![
+            FarkasLinearLe {
+                terms: vec![("x".into(), 2), ("y".into(), 1)],
+                rhs: 4,
+            },
+            FarkasLinearLe {
+                terms: vec![("x".into(), -1)],
+                rhs: -2,
+            },
+            FarkasLinearLe {
+                terms: vec![("y".into(), -1)],
+                rhs: -1,
+            },
+        ],
+        multipliers: vec![1, 2, 1],
+    };
+    let cert = KernelProofCert::new(
+        1,
+        "farkas linear contradiction".into(),
+        "L1-SMT".into(),
+        vec![valid_weighted],
+    );
+    let bundle = KernelProofBundle {
+        format: KERNEL_PROOF_FORMAT.into(),
+        count: 1,
+        certificates: vec![cert],
+    };
+    let dir = std::env::temp_dir().join(format!("taut_farkas_kernel_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("kernel_proofs.json"),
+        serde_json::to_string_pretty(&bundle).unwrap(),
+    )
+    .unwrap();
+    let audit = verify_proof_certificates_dir(&dir, "kernel").expect("kernel audit");
+    assert!(audit.ok, "valid Farkas bundle must audit cleanly: {:?}", audit);
+
+    // 3. Fail-Closed negative controls:
+    // (a) Negative multiplier
+    let bad_neg_mult = KernelRule::FarkasUnsat {
+        constraints: vec![
+            FarkasLinearLe {
+                terms: vec![("x".into(), 1)],
+                rhs: 0,
+            },
+            FarkasLinearLe {
+                terms: vec![("x".into(), 1)],
+                rhs: 1,
+            },
+        ],
+        multipliers: vec![1, -1],
+    };
+    assert!(verify_kernel_rule(&bad_neg_mult, None).is_err());
+
+    // (b) Non-cancelling variable coefficient
+    let bad_uncancelled = KernelRule::FarkasUnsat {
+        constraints: vec![
+            FarkasLinearLe {
+                terms: vec![("x".into(), 1), ("y".into(), -1)],
+                rhs: -1,
+            },
+            FarkasLinearLe {
+                terms: vec![("y".into(), 1)],
+                rhs: 0,
+            },
+        ],
+        multipliers: vec![1, 1],
+    };
+    assert!(verify_kernel_rule(&bad_uncancelled, None).is_err());
+
+    // (c) Non-negative RHS (0 <= 0 is NOT a contradiction)
+    let bad_non_neg_rhs = KernelRule::FarkasUnsat {
+        constraints: vec![
+            FarkasLinearLe {
+                terms: vec![("x".into(), 1)],
+                rhs: 5,
+            },
+            FarkasLinearLe {
+                terms: vec![("x".into(), -1)],
+                rhs: -5,
+            },
+        ],
+        multipliers: vec![1, 1],
+    };
+    assert!(verify_kernel_rule(&bad_non_neg_rhs, None).is_err());
+
+    // (d) Mismatched lengths and empty constraints
+    let bad_len = KernelRule::FarkasUnsat {
+        constraints: vec![FarkasLinearLe {
+            terms: vec![],
+            rhs: -1,
+        }],
+        multipliers: vec![1, 2],
+    };
+    assert!(verify_kernel_rule(&bad_len, None).is_err());
+    let bad_empty = KernelRule::FarkasUnsat {
+        constraints: vec![],
+        multipliers: vec![],
+    };
+    assert!(verify_kernel_rule(&bad_empty, None).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
 }

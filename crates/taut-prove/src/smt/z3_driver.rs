@@ -337,9 +337,29 @@ pub(super) fn parse_z3_model(stdout: &str, vars: &BTreeMap<String, SmtSort>) -> 
             let Some(sym) = parts.next() else {
                 continue;
             };
-            let Some((orig, &sort)) = vars.iter().find(|(k, _)| smt_ident(k) == sym) else {
-                continue;
-            };
+            let (orig, sort): (String, SmtSort) =
+                if let Some((k, &s)) = vars.iter().find(|(k, _)| smt_ident(k) == sym) {
+                    // Filter compiler-internal SSA / temporary symbols so diagnostics focus on user vars.
+                    if k.starts_with("__ssa_")
+                        || k.starts_with("__up_")
+                        || k.starts_with("__uc_")
+                        || k.starts_with("__sh_")
+                        || k.starts_with("__dec_entry")
+                        || k.starts_with("__call_ret_")
+                    {
+                        continue;
+                    }
+                    if let Some(rest) = k.strip_prefix("__len__") {
+                        (format!("len({})", rest.replace("__", ".")), s)
+                    } else {
+                        (k.clone(), s)
+                    }
+                } else if let Some(rest) = sym.strip_prefix("__len__") {
+                    // Auto-declared list/text/bytes lengths (`__len__xs`, `__len__self__buf`) -> readable `len(...)`.
+                    (format!("len({})", rest.replace("__", ".")), SmtSort::Int)
+                } else {
+                    continue;
+                };
             // Handle both single-line `(define-fun x () Int 1900)` and multi-line `(define-fun x () Float64\n  (fp ...))`
             let _params = parts.next();
             let _sort_tok = parts.next();

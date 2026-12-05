@@ -10545,3 +10545,151 @@ pub fn bad_nan_pipeline(raw Float) UnitFloat {
             "unproved-finite float returning from clamp01_unchecked MUST be rejected (NaN leaks through else branch!)"
         );
     }
+
+    #[test]
+    fn pr98_formal_type_contract_fusion_end_to_end() {
+        // 1. Value-expression `if`, pure-LIA constant bitwise `>>` & `&`, monotonic variable-step
+        //    loop synthesis, and De Morgan early-return premise splitting.
+        let good_src = r#"
+pub record SizedBag {
+    xs List[Int]
+    n Int
+    where len(xs) == n && n >= 0
+}
+
+pub pure fn bag_empty() SizedBag {
+    SizedBag { xs = [], n = 0 }
+}
+
+pub pure fn bag_zeros(k Int) SizedBag
+    requires k >= 0
+{
+    SizedBag { xs = list_filled(k, 0), n = k }
+}
+
+pub fn bag_push(inout self SizedBag, v Int) {
+    mutate self {
+        self.xs = push(self.xs, v)
+        self.n = self.n + 1
+    }
+}
+
+pub fn bag_pop(inout self SizedBag)
+    requires self.n > 0
+{
+    mutate self {
+        self.xs = list_pop_shrink(self.xs)
+        self.n = self.n - 1
+    }
+}
+
+pub fn branchless_search_step(xs List[Int], target Int) Int
+    requires len(xs) >= 1 && len(xs) <= 1000000
+    ensures result >= 0 && result <= len(xs)
+{
+    var lo = 0
+    var hi = len(xs)
+    while lo < hi
+        invariant lo >= 0 && hi <= len(xs) && lo <= hi
+        decreases hi - lo
+    {
+        let mid = lo + ((hi - lo) >> 1)
+        let v = xs[mid]
+        lo = if v < target { mid + 1 } else { lo }
+        hi = if v < target { hi } else { mid }
+    }
+    lo
+}
+
+pub pure fn mask32_index(table List[Int], x Int) Int
+    requires len(table) == 32
+{
+    let idx = x & 31
+    table[idx]
+}
+
+pub fn sieve_mark_step(limit Int, p Int) Int
+    requires limit >= 4 && limit <= 1000000 && p >= 2 && p * p <= limit
+{
+    var flags = list_filled(limit + 1, 1)
+    var m = p * p
+    while m <= limit {
+        flags[m] = 0
+        m = m + p
+    }
+    flags[limit]
+}
+
+pub pure fn opaque_check(x Int) Bool {
+    x == 999
+}
+
+pub fn demorgan_guard_index(xs List[Int], i Int) Int
+    requires len(xs) == 10 && i >= 0
+{
+    if opaque_check(i) || i >= 10 {
+        return 0
+    }
+    xs[i]
+}
+"#;
+        let rep_good = check_program(&taut_syntax::parse(good_src).expect("parse good_src"));
+        assert!(
+            rep_good.ok,
+            "PR #98 formal fusion suite must verify cleanly, got: {:?}",
+            rep_good.diagnostics
+        );
+
+        // 2. Fail-Closed negative control on record `where len(xs) == n` construction.
+        let bad_ctor_src = r#"
+pub record SizedBag {
+    xs List[Int]
+    n Int
+    where len(xs) == n
+}
+
+pub pure fn bad_bag() SizedBag {
+    SizedBag { xs = [10, 20], n = 1 }
+}
+"#;
+        let rep_bad_ctor = check_program(&taut_syntax::parse(bad_ctor_src).expect("parse bad_ctor"));
+        assert!(
+            !rep_bad_ctor.ok && rep_bad_ctor.diagnostics.iter().any(|d| d.code == "E0414"),
+            "mismatched len(xs) vs n in RecordLit MUST fail closed with E0414, got: {:?}",
+            rep_bad_ctor.diagnostics
+        );
+
+        // 3. Fail-Closed negative control on `mutate` violating `where len(xs) == n` + clean counterexample.
+        let bad_mutate_src = r#"
+pub record SizedBag {
+    xs List[Int]
+    n Int
+    where len(xs) == n
+}
+
+pub fn bad_push(inout self SizedBag, v Int) {
+    mutate self {
+        self.xs = push(self.xs, v)
+    }
+}
+"#;
+        let rep_bad_mut = check_program(&taut_syntax::parse(bad_mutate_src).expect("parse bad_mut"));
+        assert!(
+            !rep_bad_mut.ok && rep_bad_mut.diagnostics.iter().any(|d| d.code == "E0421"),
+            "pushing to self.xs without incrementing self.n MUST fail closed with E0421, got: {:?}",
+            rep_bad_mut.diagnostics
+        );
+        let ce_diag = rep_bad_mut
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "E0421")
+            .unwrap();
+        for key in ce_diag.counterexample.keys() {
+            assert!(
+                !key.starts_with("__ssa_") && !key.starts_with("__up_") && !key.starts_with("__len__"),
+                "counterexample leaked raw internal temp `{}`: {:?}",
+                key,
+                ce_diag.counterexample
+            );
+        }
+    }

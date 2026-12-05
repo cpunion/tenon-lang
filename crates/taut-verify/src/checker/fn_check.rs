@@ -118,16 +118,14 @@ impl CheckerCtx {
             if let Some(n) = iv {
                 env.set_int(&eff_cname, AbsInt::exact(n as i128));
                 smt_int_vars.insert(eff_cname.clone());
-                if was_canonicalized {
-                    smt_premises.push((
-                        Self::make_bind_eq(
-                            eff_cname.clone(),
-                            Expr { kind: ExprKind::Int(n), span: cdecl.span },
-                            cdecl.span,
-                        ),
-                        BTreeMap::new(),
-                    ));
-                }
+                smt_premises.push((
+                    Self::make_bind_eq(
+                        eff_cname.clone(),
+                        Expr { kind: ExprKind::Int(n), span: cdecl.span },
+                        cdecl.span,
+                    ),
+                    BTreeMap::new(),
+                ));
             }
             if let Some(x) = fv {
                 env.set_float(&eff_cname, x, x);
@@ -1569,7 +1567,7 @@ impl CheckerCtx {
                 for wc in &rec.where_clauses {
                     let rewritten = substitute_field_idents(wc, &rec.fields, var_name);
                     env.assume_expr(&rewritten, Some(var_name));
-                    smt_premises.push((wc.clone(), field_subst.clone()));
+                    smt_premises.push((rewritten, BTreeMap::new()));
                 }
             }
         }
@@ -2532,12 +2530,69 @@ impl CheckerCtx {
                                         };
                                         let field_decl = rec.fields.iter().find(|f| f.name == *field);
                                         let f_sk = field_decl.and_then(|f| self.float_scalar_of_ty(&f.ty));
+                                        let dst_lk = format!("__len__{}__{}", var, field);
+                                        let old_field_len = env.get_int(&dst_lk);
                                         let new_abs = env.eval_abs_int(&new_val_expr, None);
                                         let new_float_iv = env.eval_abs_float_with_prec(&new_val_expr, None, f_sk);
                                         let new_is_finite = env.eval_is_finite_with_prec(&new_val_expr, None, f_sk);
                                         let new_list_lit_len: Option<i64> = match &new_val_expr.kind {
                                             ExprKind::List(elems) => Some(elems.len() as i64),
                                             _ => None,
+                                        };
+                                        // Detect list-length-preserving/transforming field updates BEFORE wiping L0 facts:
+                                        enum FieldListLenOp {
+                                            None,
+                                            PushSame,
+                                            PopSame,
+                                            Filled(Expr),
+                                            CopyFrom(String, AbsInt),
+                                        }
+                                        let field_list_op = if op == &AssignOp::Set
+                                            && field_decl.is_some_and(|f| {
+                                                matches!(
+                                                    self.resolve_base_type(&f.ty),
+                                                    TypeExpr::Named { ref name, .. }
+                                                        if name == "List" || name == "Text" || name == "Bytes"
+                                                )
+                                            }) {
+                                            match &new_val_expr.kind {
+                                                ExprKind::Call { callee, args } => {
+                                                    if let ExprKind::Ident(cn) = &callee.kind {
+                                                        if cn == "push"
+                                                            && args.len() == 2
+                                                            && expr_simple_path(&args[0].value).as_deref() == Some(fkey.as_str())
+                                                        {
+                                                            FieldListLenOp::PushSame
+                                                        } else if cn == "list_pop_shrink"
+                                                            && args.len() == 1
+                                                            && expr_simple_path(&args[0].value).as_deref() == Some(fkey.as_str())
+                                                        {
+                                                            FieldListLenOp::PopSame
+                                                        } else if cn == "list_filled" && args.len() == 2 {
+                                                            FieldListLenOp::Filled(args[0].value.clone())
+                                                        } else {
+                                                            FieldListLenOp::None
+                                                        }
+                                                    } else {
+                                                        FieldListLenOp::None
+                                                    }
+                                                }
+                                                _ => {
+                                                    if let Some(sp_src) = expr_simple_path(&new_val_expr) {
+                                                        if sp_src != fkey {
+                                                            let src_lk = format!("__len__{}", sp_src.replace('.', "__"));
+                                                            let src_abs = env.get_int(&src_lk);
+                                                            FieldListLenOp::CopyFrom(src_lk, src_abs)
+                                                        } else {
+                                                            FieldListLenOp::None
+                                                        }
+                                                    } else {
+                                                        FieldListLenOp::None
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            FieldListLenOp::None
                                         };
                                         // Wipe stale L0 facts for `fkey` (`p.v`, `__len__p__v`, `__arr__p__v`) BEFORE storing post-assignment facts!
                                         env.remove_var_and_fields(&fkey);
@@ -2574,22 +2629,171 @@ impl CheckerCtx {
                                                 BTreeMap::new(),
                                             ));
                                         } else {
-                                            smt_premises.retain(|(p, s)| !premise_mentions_target(p, s, &fkey));
-                                            if let Some(n) = new_list_lit_len {
-                                                let dst_lk = format!("__len__{}__{}", var, field);
-                                                env.set_int(dst_lk.clone(), AbsInt::exact(n as i128));
-                                                smt_int_vars.insert(dst_lk.clone());
-                                                smt_premises.push((
-                                                    Expr {
-                                                        kind: ExprKind::Binary {
-                                                            op: BinOp::Eq,
-                                                            left: Box::new(Expr { kind: ExprKind::Ident(dst_lk), span: *span }),
-                                                            right: Box::new(Expr { kind: ExprKind::Int(n), span: *span }),
+                                            match field_list_op {
+                                                FieldListLenOp::PushSame => {
+                                                    let prev_lk = self.fresh_internal_name(&format!("__ssa_len_{}_{}", var, field));
+                                                    let new_len_abs = AbsInt::top().refine_interval(
+                                                        old_field_len.interval.add(Interval { min: 1, max: 1 }),
+                                                    );
+                                                    env.set_int(dst_lk.clone(), new_len_abs);
+                                                    smt_int_vars.insert(prev_lk.clone());
+                                                    smt_int_vars.insert(dst_lk.clone());
+                                                    rename_ident_in_premises(smt_premises, &dst_lk, &prev_lk);
+                                                    // Also drop stale array element premises for `fkey` without losing `prev_lk`!
+                                                    let arr_key = format!("__arr__{}", fkey.replace('.', "__"));
+                                                    smt_premises.retain(|(p, s)| !premise_mentions_target(p, s, &arr_key));
+                                                    smt_premises.push((
+                                                        Expr {
+                                                            kind: ExprKind::Binary {
+                                                                op: BinOp::Eq,
+                                                                left: Box::new(Expr { kind: ExprKind::Ident(dst_lk), span: *span }),
+                                                                right: Box::new(Expr {
+                                                                    kind: ExprKind::Binary {
+                                                                        op: BinOp::Add,
+                                                                        left: Box::new(Expr { kind: ExprKind::Ident(prev_lk), span: *span }),
+                                                                        right: Box::new(Expr { kind: ExprKind::Int(1), span: *span }),
+                                                                    },
+                                                                    span: *span,
+                                                                }),
+                                                            },
+                                                            span: *span,
+                                                        },
+                                                        BTreeMap::new(),
+                                                    ));
+                                                }
+                                                FieldListLenOp::PopSame => {
+                                                    let prev_lk = self.fresh_internal_name(&format!("__ssa_len_{}_{}", var, field));
+                                                    let popped_min = (old_field_len.interval.min - 1).max(0);
+                                                    let popped_max = (old_field_len.interval.max - 1).max(0);
+                                                    env.set_int(
+                                                        dst_lk.clone(),
+                                                        AbsInt::top().refine_interval(Interval { min: popped_min, max: popped_max }),
+                                                    );
+                                                    smt_int_vars.insert(prev_lk.clone());
+                                                    smt_int_vars.insert(dst_lk.clone());
+                                                    rename_ident_in_premises(smt_premises, &dst_lk, &prev_lk);
+                                                    let arr_key = format!("__arr__{}", fkey.replace('.', "__"));
+                                                    smt_premises.retain(|(p, s)| !premise_mentions_target(p, s, &arr_key));
+                                                    let ite_expr = Expr {
+                                                        kind: ExprKind::If {
+                                                            cond: Box::new(Expr {
+                                                                kind: ExprKind::Binary {
+                                                                    op: BinOp::Gt,
+                                                                    left: Box::new(Expr { kind: ExprKind::Ident(prev_lk.clone()), span: *span }),
+                                                                    right: Box::new(Expr { kind: ExprKind::Int(0), span: *span }),
+                                                                },
+                                                                span: *span,
+                                                            }),
+                                                            then_block: Block {
+                                                                stmts: vec![],
+                                                                tail: Some(Box::new(Expr {
+                                                                    kind: ExprKind::Binary {
+                                                                        op: BinOp::Sub,
+                                                                        left: Box::new(Expr { kind: ExprKind::Ident(prev_lk), span: *span }),
+                                                                        right: Box::new(Expr { kind: ExprKind::Int(1), span: *span }),
+                                                                    },
+                                                                    span: *span,
+                                                                })),
+                                                                span: *span,
+                                                            },
+                                                            else_branch: Some(Box::new(Expr { kind: ExprKind::Int(0), span: *span })),
                                                         },
                                                         span: *span,
-                                                    },
-                                                    BTreeMap::new(),
-                                                ));
+                                                    };
+                                                    smt_premises.push((
+                                                        Expr {
+                                                            kind: ExprKind::Binary {
+                                                                op: BinOp::Eq,
+                                                                left: Box::new(Expr { kind: ExprKind::Ident(dst_lk), span: *span }),
+                                                                right: Box::new(ite_expr),
+                                                            },
+                                                            span: *span,
+                                                        },
+                                                        BTreeMap::new(),
+                                                    ));
+                                                }
+                                                FieldListLenOp::Filled(n_expr) => {
+                                                    smt_premises.retain(|(p, s)| !premise_mentions_target(p, s, &fkey));
+                                                    let n_abs = env.eval_abs_int(&n_expr, None);
+                                                    let fl_min = n_abs.interval.min.max(0);
+                                                    let fl_max = n_abs.interval.max.max(0);
+                                                    env.set_int(
+                                                        dst_lk.clone(),
+                                                        AbsInt::top().refine_interval(Interval { min: fl_min, max: fl_max }),
+                                                    );
+                                                    if self.expr_smt_encodable(&n_expr) {
+                                                        smt_int_vars.insert(dst_lk.clone());
+                                                        let rhs_len = if n_abs.interval.min >= 0 {
+                                                            n_expr
+                                                        } else {
+                                                            Expr {
+                                                                kind: ExprKind::If {
+                                                                    cond: Box::new(Expr {
+                                                                        kind: ExprKind::Binary {
+                                                                            op: BinOp::Ge,
+                                                                            left: Box::new(n_expr.clone()),
+                                                                            right: Box::new(Expr { kind: ExprKind::Int(0), span: *span }),
+                                                                        },
+                                                                        span: *span,
+                                                                    }),
+                                                                    then_block: Block {
+                                                                        stmts: vec![],
+                                                                        tail: Some(Box::new(n_expr)),
+                                                                        span: *span,
+                                                                    },
+                                                                    else_branch: Some(Box::new(Expr { kind: ExprKind::Int(0), span: *span })),
+                                                                },
+                                                                span: *span,
+                                                            }
+                                                        };
+                                                        smt_premises.push((
+                                                            Expr {
+                                                                kind: ExprKind::Binary {
+                                                                    op: BinOp::Eq,
+                                                                    left: Box::new(Expr { kind: ExprKind::Ident(dst_lk), span: *span }),
+                                                                    right: Box::new(rhs_len),
+                                                                },
+                                                                span: *span,
+                                                            },
+                                                            BTreeMap::new(),
+                                                        ));
+                                                    }
+                                                }
+                                                FieldListLenOp::CopyFrom(src_lk, src_abs) => {
+                                                    smt_premises.retain(|(p, s)| !premise_mentions_target(p, s, &fkey));
+                                                    env.set_int(dst_lk.clone(), src_abs);
+                                                    smt_int_vars.insert(dst_lk.clone());
+                                                    smt_int_vars.insert(src_lk.clone());
+                                                    smt_premises.push((
+                                                        Expr {
+                                                            kind: ExprKind::Binary {
+                                                                op: BinOp::Eq,
+                                                                left: Box::new(Expr { kind: ExprKind::Ident(dst_lk), span: *span }),
+                                                                right: Box::new(Expr { kind: ExprKind::Ident(src_lk), span: *span }),
+                                                            },
+                                                            span: *span,
+                                                        },
+                                                        BTreeMap::new(),
+                                                    ));
+                                                }
+                                                FieldListLenOp::None => {
+                                                    smt_premises.retain(|(p, s)| !premise_mentions_target(p, s, &fkey));
+                                                    if let Some(n) = new_list_lit_len {
+                                                        env.set_int(dst_lk.clone(), AbsInt::exact(n as i128));
+                                                        smt_int_vars.insert(dst_lk.clone());
+                                                        smt_premises.push((
+                                                            Expr {
+                                                                kind: ExprKind::Binary {
+                                                                    op: BinOp::Eq,
+                                                                    left: Box::new(Expr { kind: ExprKind::Ident(dst_lk), span: *span }),
+                                                                    right: Box::new(Expr { kind: ExprKind::Int(n), span: *span }),
+                                                                },
+                                                                span: *span,
+                                                            },
+                                                            BTreeMap::new(),
+                                                        ));
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2835,6 +3039,7 @@ impl CheckerCtx {
                                 env,
                                 smt_int_vars,
                                 &pre_mutate_premises,
+                                smt_premises,
                                 *span,
                             );
                         }
@@ -3945,6 +4150,7 @@ impl CheckerCtx {
         env: &L0Env,
         smt_int_vars: &BTreeSet<String>,
         smt_premises: &[(Expr, BTreeMap<String, String>)],
+        post_premises: &[(Expr, BTreeMap<String, String>)],
         span: Span,
     ) {
         let mut sym_fields: BTreeMap<String, String> = BTreeMap::new();
@@ -4017,9 +4223,7 @@ impl CheckerCtx {
                     }
                     L0Result::Unknown => {
                         let mut q = self.new_smt_query();
-                        for v in smt_int_vars {
-                            q.declare_int(v.clone());
-                        }
+                        self.declare_query_vars(&mut q, smt_int_vars);
                         for (p, s) in smt_premises {
                             if var == "self" && !s.contains_key("self") {
                                 let mut s2 = s.clone();
@@ -4080,12 +4284,20 @@ impl CheckerCtx {
             }
         }
 
+        let mut post_subst = BTreeMap::new();
+        post_subst.insert("self".into(), var.to_string());
+        for f in &rec.fields {
+            let fpath = format!("{}.{}", var, f.name);
+            post_subst.insert(f.name.clone(), fpath.clone());
+            post_subst.insert(fpath.clone(), fpath);
+        }
+
         for wc in &rec.where_clauses {
+            // Check post-body SSA premises first (handles list length ops `push`/`list_pop_shrink`/`list_filled`,
+            // `let`, `if/else`, `while`, and scalar field mutations uniformly in SSA form).
             let mut q = self.new_smt_query();
-            for v in smt_int_vars {
-                q.declare_int(v.clone());
-            }
-            for (p, s) in smt_premises {
+            self.declare_query_vars(&mut q, smt_int_vars);
+            for (p, s) in post_premises {
                 if var == "self" && !s.contains_key("self") {
                     let mut s2 = s.clone();
                     s2.insert("self".into(), "self".into());
@@ -4094,8 +4306,8 @@ impl CheckerCtx {
                     let _ = q.add_premise_expr(p, s);
                 }
             }
-            if q.set_goal_expr(wc, &subst).is_ok() {
-                match q.solve() {
+            match q.set_goal_expr(wc, &post_subst) {
+                Ok(()) => match q.solve() {
                     SmtOutcome::Proved => {
                         self.proofs.push(ProofRecord {
                             obligation: format!("mutate({}) record invariant `{}`", var, rec.name),
@@ -4127,6 +4339,18 @@ impl CheckerCtx {
                             counterexample: BTreeMap::new(),
                         });
                     }
+                },
+                Err(err_msg) => {
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0422".into(),
+                        message: format!(
+                            "cannot statically prove mutate `{}` record invariant on `{}` (Fail-Closed)",
+                            var, rec.name
+                        ),
+                        span,
+                        notes: vec![err_msg],
+                        counterexample: BTreeMap::new(),
+                    });
                 }
             }
         }

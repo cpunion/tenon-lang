@@ -664,6 +664,22 @@ pub(super) fn substitute_field_idents(expr: &Expr, fields: &[FieldDecl], prefix:
                 }),
                 field: s.clone(),
             },
+            ExprKind::Field { target, field } => {
+                if matches!(&target.kind, ExprKind::Ident(b) if b == "self") {
+                    ExprKind::Field {
+                        target: Box::new(Expr {
+                            kind: ExprKind::Ident(prefix.to_string()),
+                            span: target.span,
+                        }),
+                        field: field.clone(),
+                    }
+                } else {
+                    ExprKind::Field {
+                        target: Box::new(rewrite(target, fields, prefix)),
+                        field: field.clone(),
+                    }
+                }
+            }
             ExprKind::Binary { op, left, right } => ExprKind::Binary {
                 op: *op,
                 left: Box::new(rewrite(left, fields, prefix)),
@@ -673,6 +689,45 @@ pub(super) fn substitute_field_idents(expr: &Expr, fields: &[FieldDecl], prefix:
                 op: *op,
                 expr: Box::new(rewrite(expr, fields, prefix)),
             },
+            ExprKind::Index { target, index } => ExprKind::Index {
+                target: Box::new(rewrite(target, fields, prefix)),
+                index: Box::new(rewrite(index, fields, prefix)),
+            },
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => ExprKind::If {
+                cond: Box::new(rewrite(cond, fields, prefix)),
+                then_block: Block {
+                    stmts: then_block.stmts.clone(),
+                    tail: then_block
+                        .tail
+                        .as_ref()
+                        .map(|t| Box::new(rewrite(t, fields, prefix))),
+                    span: then_block.span,
+                },
+                else_branch: else_branch
+                    .as_ref()
+                    .map(|eb| Box::new(rewrite(eb, fields, prefix))),
+            },
+            ExprKind::Quantifier {
+                is_forall,
+                var,
+                lo,
+                hi,
+                body,
+            } => {
+                let mut inner_fields = fields.clone();
+                inner_fields.remove(var.as_str());
+                ExprKind::Quantifier {
+                    is_forall: *is_forall,
+                    var: var.clone(),
+                    lo: Box::new(rewrite(lo, fields, prefix)),
+                    hi: Box::new(rewrite(hi, fields, prefix)),
+                    body: Box::new(rewrite(body, &inner_fields, prefix)),
+                }
+            }
             ExprKind::Call { callee, args } => ExprKind::Call {
                 callee: callee.clone(),
                 args: args
@@ -2226,7 +2281,197 @@ impl CheckerCtx {
                 out.push(v_le_m);
             }
         }
+        // Monotonic non-negative step loop invariant synthesis:
+        // For any mutated variable `v` starting at `v >= lo >= 0` whose ONLY updates inside `body`
+        // are `v += step` (or `v = v + step`) with loop-invariant non-negative `step >= 0` and no
+        // `inout` escape, soundly synthesize `v >= lo` (e.g. `var p = 2; while p*p <= limit { ...; p += 1 }`
+        // -> `p >= 2`, and `var m = p*p; while m <= limit { flags[m] = 0; m += p }` -> `m >= 0`)!
+        self.synthesize_monotonic_step_invariants(body, mutated, pre_env, cond.span, &mut out);
         out
+    }
+
+    fn synthesize_monotonic_step_invariants(
+        &self,
+        body: &Block,
+        mutated: &BTreeSet<String>,
+        pre_env: &L0Env,
+        sp: Span,
+        out: &mut Vec<Expr>,
+    ) {
+        fn check_block_monotonic(
+            blk: &Block,
+            v: &str,
+            mutated: &BTreeSet<String>,
+            pre_env: &L0Env,
+            saw_inc: &mut bool,
+        ) -> bool {
+            for s in &blk.stmts {
+                match s {
+                    Stmt::Assign { target, op, value, .. } => {
+                        if let ExprKind::Ident(lhs) = &target.kind {
+                            if lhs == v {
+                                match op {
+                                    AssignOp::AddSet => {
+                                        if mutated.iter().any(|m| expr_mentions_ident(value, m)) {
+                                            return false;
+                                        }
+                                        if pre_env.eval_abs_int(value, None).interval.min < 0 {
+                                            return false;
+                                        }
+                                        *saw_inc = true;
+                                    }
+                                    AssignOp::Set => {
+                                        if let ExprKind::Binary { op: BinOp::Add, left, right } = &value.kind {
+                                            let step = if matches!(&left.kind, ExprKind::Ident(s) if s == v) {
+                                                Some(right.as_ref())
+                                            } else if matches!(&right.kind, ExprKind::Ident(s) if s == v) {
+                                                Some(left.as_ref())
+                                            } else {
+                                                None
+                                            };
+                                            let Some(step_expr) = step else { return false };
+                                            if mutated.iter().any(|m| expr_mentions_ident(step_expr, m)) {
+                                                return false;
+                                            }
+                                            if pre_env.eval_abs_int(step_expr, None).interval.min < 0 {
+                                                return false;
+                                            }
+                                            *saw_inc = true;
+                                        } else {
+                                            return false;
+                                        }
+                                    }
+                                    _ => return false,
+                                }
+                            }
+                        }
+                        if !check_expr_no_escape_v(value, v, mutated, pre_env, saw_inc) {
+                            return false;
+                        }
+                    }
+                    Stmt::Let { value, .. } => {
+                        if !check_expr_no_escape_v(value, v, mutated, pre_env, saw_inc) {
+                            return false;
+                        }
+                    }
+                    Stmt::Expr { expr, .. } => {
+                        if !check_expr_no_escape_v(expr, v, mutated, pre_env, saw_inc) {
+                            return false;
+                        }
+                    }
+                    Stmt::While { cond, body: wb, .. } => {
+                        if !check_expr_no_escape_v(cond, v, mutated, pre_env, saw_inc)
+                            || !check_block_monotonic(wb, v, mutated, pre_env, saw_inc)
+                        {
+                            return false;
+                        }
+                    }
+                    Stmt::For { iter, body: fb, .. } => {
+                        if !check_expr_no_escape_v(iter, v, mutated, pre_env, saw_inc)
+                            || !check_block_monotonic(fb, v, mutated, pre_env, saw_inc)
+                        {
+                            return false;
+                        }
+                    }
+                    Stmt::Mutate { target, body: mb, .. } => {
+                        if target == v || !check_block_monotonic(mb, v, mutated, pre_env, saw_inc) {
+                            return false;
+                        }
+                    }
+                    Stmt::Phase { body: pb, .. } => {
+                        if !check_block_monotonic(pb, v, mutated, pre_env, saw_inc) {
+                            return false;
+                        }
+                    }
+                    Stmt::Return { value: Some(e), .. } => {
+                        if !check_expr_no_escape_v(e, v, mutated, pre_env, saw_inc) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(tail) = &blk.tail {
+                if !check_expr_no_escape_v(tail, v, mutated, pre_env, saw_inc) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn check_expr_no_escape_v(
+            e: &Expr,
+            v: &str,
+            mutated: &BTreeSet<String>,
+            pre_env: &L0Env,
+            saw_inc: &mut bool,
+        ) -> bool {
+            match &e.kind {
+                ExprKind::If { cond, then_block, else_branch } => {
+                    check_expr_no_escape_v(cond, v, mutated, pre_env, saw_inc)
+                        && check_block_monotonic(then_block, v, mutated, pre_env, saw_inc)
+                        && else_branch
+                            .as_deref()
+                            .is_none_or(|eb| check_expr_no_escape_v(eb, v, mutated, pre_env, saw_inc))
+                }
+                ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                    check_block_monotonic(b, v, mutated, pre_env, saw_inc)
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    check_expr_no_escape_v(scrutinee, v, mutated, pre_env, saw_inc)
+                        && arms
+                            .iter()
+                            .all(|a| check_expr_no_escape_v(&a.body, v, mutated, pre_env, saw_inc))
+                }
+                ExprKind::Call { callee, args } => {
+                    // Reject if `v` could be passed directly as an `inout` argument to a callee.
+                    if args.iter().any(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == v)) {
+                        // Safe for pure read-only builtins (`len`, `print`, etc.), conservative reject otherwise.
+                        let safe_builtin = matches!(
+                            &callee.kind,
+                            ExprKind::Ident(fnm)
+                                if matches!(fnm.as_str(), "len" | "print" | "wrapping_add" | "wrapping_sub" | "wrapping_mul")
+                        );
+                        if !safe_builtin {
+                            return false;
+                        }
+                    }
+                    check_expr_no_escape_v(callee, v, mutated, pre_env, saw_inc)
+                        && args
+                            .iter()
+                            .all(|a| check_expr_no_escape_v(&a.value, v, mutated, pre_env, saw_inc))
+                }
+                _ => true,
+            }
+        }
+
+        for v in mutated {
+            if v.contains('.') || v.starts_with("__") {
+                continue;
+            }
+            let v_expr = Expr {
+                kind: ExprKind::Ident(v.clone()),
+                span: sp,
+            };
+            let init_min = pre_env.eval_abs_int(&v_expr, None).interval.min;
+            if !(0..=(i64::MAX as i128)).contains(&init_min) {
+                continue;
+            }
+            let mut saw_inc = false;
+            if !check_block_monotonic(body, v, mutated, pre_env, &mut saw_inc) || !saw_inc {
+                continue;
+            }
+            let lo = init_min as i64;
+            let inv_ge = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Ge,
+                    left: Box::new(v_expr),
+                    right: Box::new(Expr { kind: ExprKind::Int(lo), span: sp }),
+                },
+                span: sp,
+            };
+            out.push(inv_ge);
+        }
     }
 
     /// For `v = a & m` (or `m & a`) where `m >= 0` is provable in L0, soundly records

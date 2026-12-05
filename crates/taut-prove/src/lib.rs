@@ -29,7 +29,7 @@ pub use modelcheck::{
     run_all_protocol_checks, verify_runtime_trace,
 };
 pub use proof_kernel::{
-    KERNEL_PROOF_FORMAT, KernelCmp, KernelProofBundle, KernelProofCert, KernelRule,
+    FarkasLinearLe, KERNEL_PROOF_FORMAT, KernelCmp, KernelProofBundle, KernelProofCert, KernelRule,
     build_kernel_proof_bundle, compute_kernel_cert_sha256, export_kernel_proof_bundle,
     verify_kernel_cert, verify_kernel_proof_bundle_dir, verify_kernel_rule,
 };

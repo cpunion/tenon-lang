@@ -3233,8 +3233,21 @@ impl CheckerCtx {
             // Propagate list/text length equality (`len(field) == len(val_var)`) for record invariants
             if matches!(
                 self.resolve_base_type(&f.ty),
-                TypeExpr::Named { ref name, .. } if name == "List" || name == "Text"
+                TypeExpr::Named { ref name, .. } if name == "List" || name == "Text" || name == "Bytes"
             ) {
+                let mk_len = |arg: Expr| Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Ident("len".into()),
+                            span: val_expr.span,
+                        }),
+                        args: vec![CallArg {
+                            name: None,
+                            value: arg,
+                        }],
+                    },
+                    span: val_expr.span,
+                };
                 if let Some(src_var) = expr_simple_path(val_expr) {
                     let src_len = format!("len({})", src_var);
                     let dst_len = format!("len({})", f.name);
@@ -3242,19 +3255,9 @@ impl CheckerCtx {
                         local_env.set_int(dst_len.clone(), local_env.get_int(&src_len));
                         local_env.diffs.insert((dst_len.clone(), src_len.clone()), 0);
                         local_env.diffs.insert((src_len.clone(), dst_len.clone()), 0);
-                        let mk_len = |arg: Expr| Expr {
-                            kind: ExprKind::Call {
-                                callee: Box::new(Expr {
-                                    kind: ExprKind::Ident("len".into()),
-                                    span: val_expr.span,
-                                }),
-                                args: vec![CallArg {
-                                    name: None,
-                                    value: arg,
-                                }],
-                            },
-                            span: val_expr.span,
-                        };
+                        let src_lk = format!("__len__{}", src_var.replace('.', "__"));
+                        let dst_lk = format!("__len__{}", f.name);
+                        local_env.set_int(dst_lk, local_env.get_int(&src_lk));
                         local_premises.push((
                             Expr {
                                 kind: ExprKind::Binary {
@@ -3269,6 +3272,74 @@ impl CheckerCtx {
                             },
                             BTreeMap::new(),
                         ));
+                    }
+                } else if let ExprKind::List(elems) = &val_expr.kind {
+                    let n = elems.len() as i64;
+                    local_env.set_int(format!("len({})", f.name), AbsInt::exact(n as i128));
+                    local_env.set_int(format!("__len__{}", f.name), AbsInt::exact(n as i128));
+                    local_premises.push((
+                        Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Eq,
+                                left: Box::new(mk_len(Expr {
+                                    kind: ExprKind::Ident(f.name.clone()),
+                                    span: val_expr.span,
+                                })),
+                                right: Box::new(Expr { kind: ExprKind::Int(n), span: val_expr.span }),
+                            },
+                            span: val_expr.span,
+                        },
+                        BTreeMap::new(),
+                    ));
+                } else if let ExprKind::Call { callee, args } = &val_expr.kind {
+                    if let ExprKind::Ident(cn) = &callee.kind {
+                        if cn == "list_filled" && args.len() == 2 && self.expr_smt_encodable(&args[0].value) {
+                            let n_expr = &args[0].value;
+                            let n_abs = local_env.eval_abs_int(n_expr, None);
+                            let fl_min = n_abs.interval.min.max(0);
+                            let fl_max = n_abs.interval.max.max(0);
+                            local_env.set_int(
+                                format!("__len__{}", f.name),
+                                AbsInt::top().refine_interval(Interval { min: fl_min, max: fl_max }),
+                            );
+                            let rhs_len = if n_abs.interval.min >= 0 {
+                                n_expr.clone()
+                            } else {
+                                Expr {
+                                    kind: ExprKind::If {
+                                        cond: Box::new(Expr {
+                                            kind: ExprKind::Binary {
+                                                op: BinOp::Ge,
+                                                left: Box::new(n_expr.clone()),
+                                                right: Box::new(Expr { kind: ExprKind::Int(0), span: val_expr.span }),
+                                            },
+                                            span: val_expr.span,
+                                        }),
+                                        then_block: Block {
+                                            stmts: vec![],
+                                            tail: Some(Box::new(n_expr.clone())),
+                                            span: val_expr.span,
+                                        },
+                                        else_branch: Some(Box::new(Expr { kind: ExprKind::Int(0), span: val_expr.span })),
+                                    },
+                                    span: val_expr.span,
+                                }
+                            };
+                            local_premises.push((
+                                Expr {
+                                    kind: ExprKind::Binary {
+                                        op: BinOp::Eq,
+                                        left: Box::new(mk_len(Expr {
+                                            kind: ExprKind::Ident(f.name.clone()),
+                                            span: val_expr.span,
+                                        })),
+                                        right: Box::new(rhs_len),
+                                    },
+                                    span: val_expr.span,
+                                },
+                                BTreeMap::new(),
+                            ));
+                        }
                     }
                 }
             }
@@ -3434,14 +3505,12 @@ impl CheckerCtx {
                 }
                 L0Result::Unknown => {
                     let mut q = self.new_smt_query();
-                    for v in &local_vars {
-                        q.declare_int(v.clone());
-                    }
+                    self.declare_query_vars(&mut q, &local_vars);
                     for (p, s) in &local_premises {
                         let _ = q.add_premise_expr(p, s);
                     }
-                    if q.set_goal_expr(&rewritten, &BTreeMap::new()).is_ok() {
-                        match q.solve() {
+                    match q.set_goal_expr(&rewritten, &BTreeMap::new()) {
+                        Ok(()) => match q.solve() {
                             SmtOutcome::Proved => self.proofs.push(ProofRecord {
                                 obligation: format!("record `{}` invariant", rec.name),
                                 tier: ProofTier::L1Smt,
@@ -3461,7 +3530,17 @@ impl CheckerCtx {
                                 notes: vec![msg],
                                 counterexample: BTreeMap::new(),
                             }),
-                        }
+                        },
+                        Err(err_msg) => self.diagnostics.push(Diagnostic {
+                            code: "E0415".into(),
+                            message: format!(
+                                "cannot statically prove record invariant for `{}` (Fail-Closed)",
+                                rec.name
+                            ),
+                            span,
+                            notes: vec![err_msg],
+                            counterexample: BTreeMap::new(),
+                        }),
                     }
                 }
             }
