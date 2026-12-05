@@ -15,6 +15,7 @@ pub mod auto_tile;
 pub mod egraph;
 pub mod emit_cuda_tpu;
 pub mod emit_metal;
+pub mod emit_mlir;
 pub mod fusion;
 pub mod hetero_stream;
 #[cfg(test)]
