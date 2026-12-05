@@ -161,3 +161,72 @@ fn http_multiplexed_c10k_single_thread_concurrent_keepalive() {
     let served = srv.join()
     assert served == 12
 }
+
+@test
+fn http_multiplexed_hardened_resists_slowloris_and_header_flood_without_blocking_healthy_clients() {
+    let port_box = atomic_new(0)
+    let stop_flag = atomic_new(0)
+    let evicted = atomic_new(0)
+    let limits = HttpConnLimits {
+        max_connections = 16,
+        max_header_bytes = 256,
+        max_buf_bytes = 4096,
+        idle_timeout_ms = 120
+    }
+
+    let srv = sync.thread_start(|| {
+            http_serve_multiplexed_hardened("127.0.0.1:0", limits, port_box, stop_flag, evicted, |req| {
+                    http_ok("ok:" ++ req.path)
+            })
+    })
+
+    var port = 0
+    while port == 0 {
+        port = port_box.load(sync.ORDER_SEQ_CST)
+        if port == 0 {
+            thread_sleep_ms(2)
+        }
+    }
+    assert port > 0
+    let host = f"127.0.0.1:{text.int_to_text(port)}"
+
+    // 1. Open 3 stalled Slowloris sockets that send incomplete headers and never finish
+    let slow1 = net_tcp_connect(host)
+    let slow2 = net_tcp_connect(host)
+    let slow3 = net_tcp_connect(host)
+    assert slow1 >= 0 && slow2 >= 0 && slow3 >= 0
+    let _ = net_write_text(slow1, "GET /slow1 HTTP/1.1\r\nX-Slow: ")
+    let _ = net_write_text(slow2, "GET /slow2 HTTP/1.1\r\nX-Slow: ")
+    let _ = net_write_text(slow3, "GET /slow3 HTTP/1.1\r\nX-Slow: ")
+
+    // 2. Open an oversized header-flood socket (> 256 bytes with no CRLFCRLF) -> expect 431 & immediate eviction
+    let flood = net_tcp_connect(host)
+    assert flood >= 0
+    var big_hdr = "GET /flood HTTP/1.1\r\nX-Big: "
+    var fi = 0
+    while fi < 32 {
+        big_hdr = big_hdr ++ "0123456789"
+        fi += 1
+    }
+    let _ = net_write_text(flood, big_hdr)
+    let flood_reply = net_read_text(flood, 1024)
+    assert len(flood_reply) >= 12 && str_slice(flood_reply, 0, 12) == "HTTP/1.1 431"
+    net_close(flood)
+
+    // 3. Healthy Keep-Alive client must be served immediately despite the 3 stalled Slowloris sockets
+    var healthy = match http_connect(host) { Ok(c) => c Err(_) => { assert false; HttpConn { fd = -1, host = "", buf = "" } } }
+    match healthy.get("/fast") { Ok(r) => { assert r.status == 200 && r.body == "ok:/fast" } Err(_) => { assert false } }
+    match healthy.get("/fast2") { Ok(r) => { assert r.status == 200 && r.body == "ok:/fast2" } Err(_) => { assert false } }
+    healthy.close()
+
+    // 4. Wait past `idle_timeout_ms` (120 ms) and verify all 3 Slowloris sockets were evicted cleanly
+    thread_sleep_ms(220)
+    net_close(slow1)
+    net_close(slow2)
+    net_close(slow3)
+
+    stop_flag.store(1, sync.ORDER_SEQ_CST)
+    let served = srv.join()
+    assert served == 2
+    assert evicted.load(sync.ORDER_SEQ_CST) >= 4
+}

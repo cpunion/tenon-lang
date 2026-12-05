@@ -362,15 +362,15 @@ def render_markdown(
         f"`{c9['taut_vs_rust_geomean']:.2f}×` Rust · **`{c9['taut_vs_go_geomean']:.2f}×` Go** ({1.0/c9['taut_vs_go_geomean']:.2f}× faster than Go) |"
     )
     lines.append(
-        f"| **Stdlib Containers Runtime (6 benchmarks geomean)** | **`{ct6['taut_vs_c_geomean']:.2f}×` C (`-O3`)** | "
+        f"| **Stdlib Containers & Cyclic Graph Runtime ({ct6['count']} benchmarks geomean)** | **`{ct6['taut_vs_c_geomean']:.2f}×` C (`-O3`)** | "
         f"`{ct6['taut_vs_rust_geomean']:.2f}×` Rust · **`{ct6['taut_vs_go_geomean']:.2f}×` Go** ({1.0/ct6['taut_vs_go_geomean']:.2f}× faster than Go) |"
     )
     lines.append(
-        f"| **Full 15-Benchmark Runtime Geomean** | **`{a15['taut_vs_c_geomean']:.2f}×` C (`-O3`)** | "
+        f"| **Full {a15['count']}-Benchmark Runtime Geomean** | **`{a15['taut_vs_c_geomean']:.2f}×` C (`-O3`)** | "
         f"`{a15['taut_vs_rust_geomean']:.2f}×` Rust · **`{a15['taut_vs_go_geomean']:.2f}×` Go** ({1.0/a15['taut_vs_go_geomean']:.2f}× faster than Go) |"
     )
     lines.append(
-        f"| **Compiled Binary Size (15 workloads)** | **`{fmt_size(sz['taut']['min_kb'])} – {fmt_size(sz['taut']['max_kb'])}`** (median `{fmt_size(sz['taut']['median_kb'])}`) | "
+        f"| **Compiled Binary Size ({a15['count']} workloads)** | **`{fmt_size(sz['taut']['min_kb'])} – {fmt_size(sz['taut']['max_kb'])}`** (median `{fmt_size(sz['taut']['median_kb'])}`) | "
         f"C: `{fmt_size(sz['c']['min_kb'])}–{fmt_size(sz['c']['max_kb'])}` · "
         f"Rust: `{fmt_size(sz['rust']['min_kb'])}–{fmt_size(sz['rust']['max_kb'])}` · "
         f"Go: `{fmt_size(sz['go']['min_kb'])}–{fmt_size(sz['go']['max_kb'])}` |"
@@ -504,6 +504,55 @@ def render_markdown(
     lines.append("| NVIDIA L4 (Ada, SM 8.9) | CUDA PTX | `44.693 ms` | **`1.118 ms`** | **`40.0×`** | `benchmarks/gpu/hosted_mlp/results_gce_l4.json` |")
     lines.append("| NVIDIA RTX PRO 6000 Blackwell (SM 12.0) | CUDA PTX | `27.412 ms` | **`0.369 ms`** | **`74.3×`** | `benchmarks/gpu/hosted_mlp/results_colab_blackwell.json` |")
     lines.append("")
+
+    if report.get("gpu_mojo_parity"):
+        gm = report["gpu_mojo_parity"]
+        lines.append(f"### Mojo-Parity Hardware-Ceiling Kernels ({gm.get('device', 'Apple Silicon Metal')})")
+        lines.append("")
+        lines.append("| Kernel | Shape | Taut Tile-IR | Baseline / Ref | Throughput | Efficiency / Parity |")
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: |")
+        for g in gm.get("gemm_f16", []):
+            lines.append(
+                f"| FP16 `simdgroup_float8x8` Double-Buf + `uint4` + L2-Swizzle GEMM | `{g['n']}×{g['n']}×{g['n']}` | "
+                f"`{g['taut_ms']:.4f} ms` | MPS `{g['mps_ms']:.4f} ms` | "
+                f"**`{g['taut_tflops']:.2f} TFLOPS`** (MPS `{g['mps_tflops']:.2f}`) | **`{g['pct_of_mps']:.1f}%` of MPS** (err `{g['max_err']:.4f}`) |"
+            )
+        if gm.get("rmsnorm_f32"):
+            rm = gm["rmsnorm_f32"]
+            lines.append(
+                f"| Fused FP32 `float4` SIMD RMSNorm (`tile_rmsnorm_generated.h`) | `{rm['shape']}` | "
+                f"`{rm['ms']:.4f} ms` | FP64 CPU ref | **`{rm['gbps']:.1f} GB/s`** | err `{rm['max_err']:.6f}` |"
+            )
+        if gm.get("q4_0_gemv"):
+            q4 = gm["q4_0_gemv"]
+            lines.append(
+                f"| Quantized `Q4_0` GEMV (`tile_q4_0_gemv_generated.h`) | `{q4['shape']}` | "
+                f"`{q4['ms']:.4f} ms` | Memory-BW ceiling | **`{q4['gbps']:.1f} GB/s`** | finite verified |"
+            )
+        lines.append("")
+
+    if report.get("python_nogil"):
+        py = report["python_nogil"]
+        lines.append("### PEP 703 Free-Threaded No-GIL Python Native Extension Benchmark")
+        lines.append("")
+        lines.append(
+            f"- **Python**: `{py['python_version']}` · `Py_GIL_DISABLED={py['py_gil_disabled_build']}` · "
+            f"`gil_after_import={py['gil_enabled_after_import']}` · `mod.gil_not_used()={py['module_gil_not_used']}`"
+        )
+        lines.append(
+            f"- **Extension**: `{py['extension_so_kb']:.1f} KB` native `.so` · `live_objects={py['live_objects_after_stress']}` · "
+            f"1T Compute: **`{py['compute_1t_speedup_vs_python']:.1f}×` faster than Pure Python** (`{py['compute_1t_pure_python_ms']:.1f} ms` -> `{py['compute_1t_taut_ms']:.2f} ms`) · "
+            f"Zero-Copy Dot Product: **`{py['dot_f64_speedup_vs_python']:.1f}×` faster** (`f64 {py['dot_f64_taut_zerocopy_ms']:.3f} ms` / `f32 {py['dot_f32_taut_zerocopy_ms']:.3f} ms`)"
+        )
+        lines.append("")
+        lines.append("| Threads | Compute Wall | Throughput | Scaling vs 1T | Shared RC + Tensor Stress |")
+        lines.append("| ---: | ---: | ---: | ---: | ---: |")
+        for nt_str, sc in py.get("scaling_compute", {}).items():
+            rc_ms = py.get("scaling_shared_rc", {}).get(nt_str, {}).get("wall_ms", 0.0)
+            lines.append(
+                f"| {nt_str} | `{sc['wall_ms']:.2f} ms` | `{sc['throughput_mops']:.1f} Mops/s` | **`{sc['scaling_vs_1t']:.2f}×`** | `{rc_ms:.2f} ms` |"
+            )
+        lines.append("")
 
     # Section 5: Language Capabilities & Ergonomics Comparison
     lines.append("## 5. Language Capabilities & Ergonomics Comparison")
@@ -649,6 +698,8 @@ def main() -> int:
     parser.add_argument("--reps", type=int, default=5, help="Interleaved reps for benchmarks/run.py")
     parser.add_argument("--reuse-cpu", type=Path, help="Reuse an existing benchmarks/run.py JSON output")
     parser.add_argument("--reuse-scale", type=Path, help="Reuse an existing run_scale_bench.py JSON output")
+    parser.add_argument("--reuse-python-nogil", type=Path, help="Reuse an existing bench_nogil.py JSON output")
+    parser.add_argument("--reuse-gpu-mojo", type=Path, help="Reuse an existing mojo_parity/run.py JSON output")
     parser.add_argument("--include-stage3", action="store_true", help="Also time Stage-3 self-host fixed-point verification")
     parser.add_argument("--output-json", type=Path, default=DEFAULT_JSON, help="Path to write JSON snapshot")
     parser.add_argument("--output-md", type=Path, default=DEFAULT_MD, help="Path to write Markdown dashboard")
@@ -727,6 +778,19 @@ def main() -> int:
         print("[3/3] Measuring single-file dev loop, real-app artifacts" + (" & Stage-3 fixed point..." if args.include_stage3 else "..."))
         dev_data = measure_dev_loop_and_artifacts(taut_bin, include_stage3=args.include_stage3)
 
+        python_nogil_data = None
+        if args.reuse_python_nogil and args.reuse_python_nogil.exists():
+            python_nogil_data = json.loads(args.reuse_python_nogil.read_text())
+
+        gpu_mojo_data = None
+        if args.reuse_gpu_mojo and args.reuse_gpu_mojo.exists():
+            gpu_mojo_data = json.loads(args.reuse_gpu_mojo.read_text())
+        elif platform.system() == "Darwin" and (BENCH_DIR / "gpu/mojo_parity/run.py").exists():
+            gm_json = tmp_dir / "gpu_mojo.json"
+            res = run_cmd([sys.executable, str(BENCH_DIR / "gpu/mojo_parity/run.py"), "--json", str(gm_json)], check=False)
+            if res.returncode == 0 and gm_json.exists():
+                gpu_mojo_data = json.loads(gm_json.read_text())
+
     git_sha = first_line(["git", "-C", str(ROOT), "rev-parse", "--short=7", "HEAD"])
     git_full = first_line(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
     git_branch = args.branch_label or first_line(["git", "-C", str(ROOT), "rev-parse", "--abbrev-ref", "HEAD"])
@@ -753,6 +817,8 @@ def main() -> int:
         "cpu_and_size": cpu_data,
         "compiler_scale": scale_data,
         "dev_loop_and_artifacts": dev_data,
+        "gpu_mojo_parity": gpu_mojo_data,
+        "python_nogil": python_nogil_data,
     }
 
     md_repo = render_markdown(report, issue_number=args.sync_issue or DEFAULT_ISSUE, link_base="../")

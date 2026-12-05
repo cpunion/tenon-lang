@@ -861,6 +861,206 @@ pub fn http_serve_multiplexed(
     served
 }
 
+/// Hardening limits for high-concurrency / slow-connection (Slowloris-resistant) multiplexed servers.
+pub record HttpConnLimits {
+    max_connections  Int
+    max_header_bytes Int
+    max_buf_bytes    Int
+    idle_timeout_ms  Int
+}
+
+pub pure fn http_default_limits() HttpConnLimits {
+    HttpConnLimits {
+        max_connections = 10000,
+        max_header_bytes = 16384,
+        max_buf_bytes = 1048576,
+        idle_timeout_ms = 5000
+    }
+}
+
+/// Slow-Connection & Slowloris-Hardened C10K Multiplexed HTTP/1.1 Server:
+///   - Non-blocking OS `kqueue`/`epoll` event loop with zero retained idle buffers (`conn_bufs[slot] = ""` after each reply)
+///   - Enforces `max_connections` (`503`), `max_header_bytes` (`431`), `max_buf_bytes` (`413`), and `idle_timeout_ms` eviction
+///   - Reports evicted slow/abusive connection count into `evicted_out` so callers/tests can verify bounded memory & zero leaks
+pub fn http_serve_multiplexed_hardened(
+    addr Text,
+    limits HttpConnLimits,
+    port_out AtomicInt,
+    stop AtomicInt,
+    evicted_out AtomicInt,
+    handler fn(HttpRequest) HttpResponse
+) Int {
+    let lfd = net_tcp_listen(addr)
+    if lfd < 0 {
+        port_out.store(-1, sync.ORDER_SEQ_CST)
+        return -1
+    }
+    let port = net_tcp_local_port(lfd)
+    net_set_nonblocking(lfd, true)
+    let rfd = reactor_new()
+    reactor_add(rfd, lfd, reactor.EVENT_READ, 0)
+
+    var conn_fds List[Int] = []
+    var conn_bufs List[Text] = []
+    var conn_last_ms List[Int] = []
+    var served = 0
+
+    port_out.store(port, sync.ORDER_SEQ_CST)
+
+    while stop.load(sync.ORDER_SEQ_CST) == 0 {
+        let evs = reactor_wait(rfd, 15, 64)
+        let now_ms = time_now_ms()
+        var ei = 0
+        while ei < len(evs) {
+            let tok = reactor.event_token(evs[ei])
+            if tok == 0 {
+                var accepting = true
+                while accepting {
+                    let cfd = net_tcp_accept(lfd)
+                    if cfd >= 0 {
+                        if len(conn_fds) >= limits.max_connections {
+                            let _ = net_write_text(cfd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+                            net_close(cfd)
+                            evicted_out.fetch_add(1, sync.ORDER_SEQ_CST)
+                        } else {
+                            net_set_nonblocking(cfd, true)
+                            net_set_nodelay(cfd, true)
+                            reactor_add(rfd, cfd, reactor.EVENT_READ, cfd)
+                            conn_fds = push(conn_fds, cfd)
+                            conn_bufs = push(conn_bufs, "")
+                            conn_last_ms = push(conn_last_ms, now_ms)
+                        }
+                    } else {
+                        accepting = false
+                    }
+                }
+            } else {
+                var slot = -1
+                var si = 0
+                while si < len(conn_fds) {
+                    if conn_fds[si] == tok {
+                        slot = si
+                        break
+                    }
+                    si += 1
+                }
+                if slot >= 0 {
+                    var should_close = false
+                    var reading = true
+                    while reading && !should_close {
+                        let chunk = net_read_text(tok, 8192)
+                        if len(chunk) > 0 {
+                            conn_bufs[slot] = conn_bufs[slot] ++ chunk
+                            conn_last_ms[slot] = now_ms
+                            let blen = len(conn_bufs[slot])
+                            if blen > limits.max_buf_bytes {
+                                let _ = net_write_text(tok, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntoo large")
+                                evicted_out.fetch_add(1, sync.ORDER_SEQ_CST)
+                                should_close = true
+                            } else if find_header_end(conn_bufs[slot]) < 0 && blen > limits.max_header_bytes {
+                                let _ = net_write_text(tok, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhdr limit!")
+                                evicted_out.fetch_add(1, sync.ORDER_SEQ_CST)
+                                should_close = true
+                            }
+                        } else {
+                            if !net_last_would_block() {
+                                should_close = true
+                            }
+                            reading = false
+                        }
+                    }
+                    var draining = true
+                    while draining && !should_close {
+                        match parse_http_request(conn_bufs[slot]) {
+                            Some((req, consumed)) => {
+                                let req_ka = req.keep_alive
+                                var res = handler(req)
+                                if !req_ka {
+                                    res = HttpResponse {
+                                        status = res.status
+                                        reason = res.reason
+                                        headers = res.headers
+                                        body = res.body
+                                        keep_alive = false
+                                    }
+                                }
+                                let wire = encode_http_response(res)
+                                let wn = net_write_text(tok, wire)
+                                served += 1
+                                conn_last_ms[slot] = now_ms
+                                if wn < 0 || !res.keep_alive {
+                                    should_close = true
+                                } else {
+                                    let cur = conn_bufs[slot]
+                                    if consumed < len(cur) {
+                                        conn_bufs[slot] = str_slice(cur, consumed, len(cur))
+                                    } else {
+                                        // Release idle buffer immediately so stalled keep-alive sockets retain 0 heap buffer
+                                        conn_bufs[slot] = ""
+                                    }
+                                }
+                            }
+                            None => {
+                                draining = false
+                            }
+                        }
+                    }
+                    if should_close {
+                        reactor_del(rfd, tok)
+                        net_close(tok)
+                        let last = len(conn_fds) - 1
+                        if slot < last {
+                            conn_fds[slot] = conn_fds[last]
+                            conn_bufs[slot] = conn_bufs[last]
+                            conn_last_ms[slot] = conn_last_ms[last]
+                        }
+                        conn_fds = list_pop_shrink(conn_fds)
+                        conn_bufs = list_pop_shrink(conn_bufs)
+                        conn_last_ms = list_pop_shrink(conn_last_ms)
+                    }
+                }
+            }
+            ei += 1
+        }
+        // Sweep & evict stalled / Slowloris connections that exceeded `idle_timeout_ms`
+        if limits.idle_timeout_ms > 0 && len(conn_fds) > 0 {
+            let sweep_now = time_now_ms()
+            var k = 0
+            while k < len(conn_fds) {
+                if sweep_now - conn_last_ms[k] >= limits.idle_timeout_ms {
+                    let sfd = conn_fds[k]
+                    reactor_del(rfd, sfd)
+                    net_close(sfd)
+                    evicted_out.fetch_add(1, sync.ORDER_SEQ_CST)
+                    let last = len(conn_fds) - 1
+                    if k < last {
+                        conn_fds[k] = conn_fds[last]
+                        conn_bufs[k] = conn_bufs[last]
+                        conn_last_ms[k] = conn_last_ms[last]
+                    }
+                    conn_fds = list_pop_shrink(conn_fds)
+                    conn_bufs = list_pop_shrink(conn_bufs)
+                    conn_last_ms = list_pop_shrink(conn_last_ms)
+                } else {
+                    k += 1
+                }
+            }
+        }
+    }
+
+    var ci = 0
+    while ci < len(conn_fds) {
+        let cfd = conn_fds[ci]
+        reactor_del(rfd, cfd)
+        net_close(cfd)
+        ci += 1
+    }
+    reactor_del(rfd, lfd)
+    reactor_close(rfd)
+    net_close(lfd)
+    served
+}
+
 // =========================================================================
 // High-Performance HTTP/1.1 Client (Persistent Keep-Alive + One-Shot Helpers)
 // =========================================================================
