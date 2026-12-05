@@ -8,7 +8,8 @@ use std::process::ExitCode;
 use taut_evolve::{append_evolution_lock, check_evolution, emit_expand_contract_sql};
 use taut_syntax::Item;
 use taut_verify::{
-    ProofTier, check_program, export_program_tla_specs, export_tla_specs, run_all_protocol_checks,
+    ProofTier, check_program, export_kernel_proof_bundle, export_program_quint_specs,
+    export_program_tla_specs, export_quint_specs, export_tla_specs, run_all_protocol_checks,
 };
 
 pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
@@ -110,6 +111,14 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
             ),
             Err(e) => eprintln!("warning: failed to export proof certificates: {}", e),
         }
+        match export_kernel_proof_bundle(&pdir, &report.proofs, &certs) {
+            Ok(kn) => println!(
+                "Exported {} minimal-TCB kernel proof certificate(s) -> `{}`",
+                kn,
+                pdir.join("kernel_proofs.json").display()
+            ),
+            Err(e) => eprintln!("warning: failed to export kernel proof bundle: {}", e),
+        }
     }
     if let Some(rpath) = emit_repro_test {
         let repro = taut_verify::emit_repro_test_from_diagnostics(file, Some(&prog), &report.diagnostics);
@@ -150,8 +159,10 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
     if report.ok {
         let mir_suffix = match &mir_summary {
             Some(ms) => format!(
-                ", mir_cfg={} proved/{} ast_fallback",
-                ms.mir_proved, ms.mir_unsupported_fallback
+                ", mir_cfg={} proved/{} ast_fallback ({:.1}% MIR)",
+                ms.mir_proved,
+                ms.mir_unsupported_fallback,
+                ms.mir_coverage_pct()
             ),
             None => String::new(),
         };
@@ -429,6 +440,15 @@ pub(crate) fn cmd_modelcheck(args: &[String]) -> ExitCode {
         .windows(2)
         .find(|w| w[0] == "--export-tla")
         .map(|w| w[1].as_str());
+    let export_quint_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--export-quint")
+        .map(|w| w[1].as_str());
+    let backend = args
+        .windows(2)
+        .find(|w| w[0] == "--backend")
+        .map(|w| w[1].as_str())
+        .unwrap_or("rust");
     let replay_trace = args
         .windows(2)
         .find(|w| w[0] == "--replay")
@@ -465,7 +485,7 @@ pub(crate) fn cmd_modelcheck(args: &[String]) -> ExitCode {
             skip_next = false;
             continue;
         }
-        if a == "--export-tla" || a == "--replay" {
+        if a == "--export-tla" || a == "--export-quint" || a == "--backend" || a == "--replay" {
             skip_next = true;
             continue;
         }
@@ -484,7 +504,7 @@ pub(crate) fn cmd_modelcheck(args: &[String]) -> ExitCode {
             }
         };
         let (rep, hit) = modelcheck_program_cached(&prog, no_cache);
-        let exp = if let Some(dir) = export_dir {
+        let mut exp = if let Some(dir) = export_dir {
             match export_program_tla_specs(&prog, Path::new(dir)) {
                 Ok(files) => files,
                 Err(e) => {
@@ -495,10 +515,24 @@ pub(crate) fn cmd_modelcheck(args: &[String]) -> ExitCode {
         } else {
             Vec::new()
         };
+        if let Some(qdir) = export_quint_dir {
+            match export_program_quint_specs(&prog, Path::new(qdir)) {
+                Ok(files) => exp.extend(files),
+                Err(e) => {
+                    eprintln!("failed to export Quint specs: {}", e);
+                    return ExitCode::from(1);
+                }
+            }
+        } else if backend == "quint" {
+            let tmp_q = std::env::temp_dir().join("taut_quint_specs");
+            if let Ok(files) = export_program_quint_specs(&prog, &tmp_q) {
+                exp.extend(files);
+            }
+        }
         (rep, exp, hit)
     } else {
         let rep = run_all_protocol_checks();
-        let exp = if let Some(dir) = export_dir {
+        let mut exp = if let Some(dir) = export_dir {
             match export_tla_specs(Path::new(dir)) {
                 Ok(files) => files,
                 Err(e) => {
@@ -509,6 +543,20 @@ pub(crate) fn cmd_modelcheck(args: &[String]) -> ExitCode {
         } else {
             Vec::new()
         };
+        if let Some(qdir) = export_quint_dir {
+            match export_quint_specs(Path::new(qdir)) {
+                Ok(files) => exp.extend(files),
+                Err(e) => {
+                    eprintln!("failed to export Quint specs: {}", e);
+                    return ExitCode::from(1);
+                }
+            }
+        } else if backend == "quint" {
+            let tmp_q = std::env::temp_dir().join("taut_quint_specs");
+            if let Ok(files) = export_quint_specs(&tmp_q) {
+                exp.extend(files);
+            }
+        }
         (rep, exp, false)
     };
 
@@ -582,7 +630,7 @@ pub(crate) fn cmd_modelcheck(args: &[String]) -> ExitCode {
         }
     }
     if !exported.is_empty() {
-        println!("Exported TLA+ specs for TLC cross-checking:");
+        println!("Exported formal protocol specs (TLA+/Quint):");
         for f in &exported {
             println!("  - {}", f);
         }
@@ -616,7 +664,7 @@ pub(crate) fn cmd_verify_proofs(args: &[String]) -> ExitCode {
         }
     }
     let Some(dir) = dir_arg else {
-        eprintln!("usage: taut verify-proofs <proof_dir> [--solver z3|cvc5|auto]");
+        eprintln!("usage: taut verify-proofs <proof_dir> [--solver kernel|z3|cvc5|all|auto]");
         return ExitCode::from(2);
     };
     match taut_verify::verify_proof_certificates_dir(Path::new(dir), solver) {

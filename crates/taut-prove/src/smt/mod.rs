@@ -142,10 +142,13 @@ pub(super) fn replay_certificate(
 ///    and verifies it outputs `unsat` with exit code 0.
 #[cfg(target_arch = "wasm32")]
 pub fn verify_proof_certificates_dir(
-    _dir: &std::path::Path,
-    _solver: &str,
+    dir: &std::path::Path,
+    solver: &str,
 ) -> Result<ProofAuditReport, String> {
-    Err("independent SMT proof auditing requires a native z3/cvc5 binary (unavailable in browser WASM)".into())
+    if solver == "kernel" {
+        return crate::proof_kernel::verify_kernel_proof_bundle_dir(dir);
+    }
+    Err("independent SMT proof auditing requires a native z3/cvc5 binary (use `--solver kernel` in WASM)".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -153,6 +156,22 @@ pub fn verify_proof_certificates_dir(
     dir: &std::path::Path,
     solver: &str,
 ) -> Result<ProofAuditReport, String> {
+    if solver == "kernel" {
+        return crate::proof_kernel::verify_kernel_proof_bundle_dir(dir);
+    }
+    if solver == "all" {
+        let k_rep = crate::proof_kernel::verify_kernel_proof_bundle_dir(dir)?;
+        let s_rep = verify_proof_certificates_dir(dir, "auto")?;
+        let mut failed = k_rep.failed;
+        failed.extend(s_rep.failed);
+        return Ok(ProofAuditReport {
+            ok: failed.is_empty(),
+            solver: format!("{}+{}", k_rep.solver, s_rep.solver),
+            total: k_rep.total + s_rep.total,
+            verified: k_rep.verified + s_rep.verified,
+            failed,
+        });
+    }
     let manifest_path = dir.join("proof_manifest.json");
     let raw = std::fs::read_to_string(&manifest_path)
         .map_err(|e| format!("failed to read `{}`: {}", manifest_path.display(), e))?;

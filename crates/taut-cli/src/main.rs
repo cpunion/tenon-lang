@@ -115,8 +115,8 @@ USAGE:
   taut build-wasm <app.taut> [-o <out.wasm>]       Compile declarative .taut view/pacing to binary WebAssembly store
   taut evolve check <v1.taut> <v2.taut> [--lock <file>] [--emit-migration <sql>] [--json]
                                                   Verify schema evolution compatibility, ledger & Expand-Contract SQL
-  taut modelcheck [file.taut] [--export-tla <dir>] [--replay <trace.jsonl>] [--json]
-                                                  Run L2-b protocol safety/liveness model checker & trace replay
+  taut modelcheck [file.taut] [--export-tla <dir>] [--export-quint <dir>] [--backend rust|tla|quint] [--replay <trace.jsonl>] [--json]
+                                                  Run L2-b protocol safety/liveness model checker, TLA+/Quint export & trace replay
   taut pkg <init|lock|verify|tree|add|sync|publish|search> [dir]
                                                   Manage `taut.toml`, `taut.lock` SHA-256 ledger, git deps & local registry
   taut new <name> [--template cli|lib|web|gpui|openui-web|tui|gpu]
