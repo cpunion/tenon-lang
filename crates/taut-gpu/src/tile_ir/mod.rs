@@ -11,6 +11,7 @@
 //! ablation verification!
 
 pub mod ad_spmd;
+pub mod auto_tile;
 pub mod egraph;
 pub mod emit_cuda_tpu;
 pub mod emit_metal;
