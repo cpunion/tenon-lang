@@ -193,7 +193,7 @@ pub fn prove_binop_no_overflow(
                 if let (Some(y), Some(x)) = (diff_key(left), diff_key(right)) {
                     if li.min >= 0
                         && ri.min >= 0
-                        && env.diffs.get(&(x, y)).is_some_and(|&d| d <= 0)
+                        && env.diff_path_upper_bound(&x, &y, 4).is_some_and(|(d, _)| d <= 0)
                     {
                         return true;
                     }

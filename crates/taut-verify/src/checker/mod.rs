@@ -165,7 +165,8 @@ pub struct VerificationSummary {
     pub nonzero_divs_proved: usize,
     /// Refinement casts statically proved infallible.
     pub infallible_casts: usize,
-    /// Bounds obligations independently audited in-process by the minimal-TCB `FarkasUnsat` kernel.
+    /// Safety obligations independently audited in-process by the minimal-TCB `FarkasUnsat` kernel
+    /// (array/list bounds, `nsw` overflow freedom, and NonZero division denominators).
     pub farkas_kernel_audited: usize,
 }
 
@@ -193,6 +194,9 @@ pub struct CheckReport {
     /// Structured verification metrics separating zero-annotation automatic proofs from explicit contracts.
     #[serde(default)]
     pub summary: VerificationSummary,
+    /// Concrete `FarkasUnsat` / algebraic kernel witnesses captured when proof recording is active (`--emit-proofs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_witnesses: Vec<(String, taut_prove::proof_kernel::KernelRule)>,
 }
 
 use crate::checker_builtins::{BUILTIN_SIGS, is_unsafe_builtin, lookup_builtin};
@@ -449,6 +453,7 @@ pub(crate) fn check_program_with_options(
             binding_defs: ctx.semantic_binding_defs,
         },
         summary,
+        kernel_witnesses: ctx.kernel_witnesses,
     }
 }
 
@@ -1032,6 +1037,8 @@ pub(crate) struct ItemCheckDelta {
     pub proved_nonzero_divs: BTreeSet<usize>,
     #[serde(default)]
     pub farkas_kernel_audited: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_witnesses: Vec<(String, taut_prove::proof_kernel::KernelRule)>,
     pub infallible_casts: BTreeSet<usize>,
     pub refine_cast_types: BTreeMap<usize, TypeExpr>,
     #[serde(default)]
@@ -1107,6 +1114,8 @@ struct CheckerCtx {
     proved_no_overflow: BTreeSet<usize>,
     proved_nonzero_divs: BTreeSet<usize>,
     farkas_kernel_audited: usize,
+    record_kernel_witnesses: bool,
+    kernel_witnesses: Vec<(String, taut_prove::proof_kernel::KernelRule)>,
     infallible_casts: BTreeSet<usize>,
     refine_cast_types: BTreeMap<usize, TypeExpr>,
     semantic_local_types: BTreeMap<u64, String>,
@@ -1791,6 +1800,8 @@ impl CheckerCtx {
             proved_no_overflow: BTreeSet::new(),
             proved_nonzero_divs: BTreeSet::new(),
             farkas_kernel_audited: 0,
+            record_kernel_witnesses: crate::smt::is_proof_recording(),
+            kernel_witnesses: Vec::new(),
             infallible_casts: BTreeSet::new(),
             refine_cast_types: BTreeMap::new(),
             semantic_local_types: BTreeMap::new(),
@@ -1864,6 +1875,8 @@ impl CheckerCtx {
             proved_no_overflow: BTreeSet::new(),
             proved_nonzero_divs: BTreeSet::new(),
             farkas_kernel_audited: 0,
+            record_kernel_witnesses: self.record_kernel_witnesses,
+            kernel_witnesses: Vec::new(),
             infallible_casts: BTreeSet::new(),
             refine_cast_types: BTreeMap::new(),
             semantic_local_types: BTreeMap::new(),
@@ -1889,6 +1902,7 @@ impl CheckerCtx {
             proved_no_overflow: std::mem::take(&mut self.proved_no_overflow),
             proved_nonzero_divs: std::mem::take(&mut self.proved_nonzero_divs),
             farkas_kernel_audited: std::mem::take(&mut self.farkas_kernel_audited),
+            kernel_witnesses: std::mem::take(&mut self.kernel_witnesses),
             infallible_casts: std::mem::take(&mut self.infallible_casts),
             refine_cast_types: std::mem::take(&mut self.refine_cast_types),
             semantic_local_types: std::mem::take(&mut self.semantic_local_types),
@@ -1913,6 +1927,7 @@ impl CheckerCtx {
         self.proved_no_overflow.extend(d.proved_no_overflow);
         self.proved_nonzero_divs.extend(d.proved_nonzero_divs);
         self.farkas_kernel_audited += d.farkas_kernel_audited;
+        self.kernel_witnesses.extend(d.kernel_witnesses);
         self.infallible_casts.extend(d.infallible_casts);
         self.refine_cast_types.extend(d.refine_cast_types);
         self.semantic_local_types.extend(d.semantic_local_types);

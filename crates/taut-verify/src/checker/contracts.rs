@@ -389,14 +389,28 @@ impl CheckerCtx {
         }
     }
 
+    pub(super) fn record_farkas_audit(
+        &mut self,
+        obligation: impl Into<String>,
+        rule: taut_prove::proof_kernel::KernelRule,
+    ) {
+        self.farkas_kernel_audited += 1;
+        if self.record_kernel_witnesses {
+            self.kernel_witnesses.push((obligation.into(), rule));
+        }
+    }
+
     /// Audits an L0-discharged list bounds proof (`0 <= index < len(lpath)`) directly with the
     /// minimal-TCB in-process `FarkasUnsat` integer kernel (no Z3 trust required).
+    /// Supports bitwise-masked indices, affine offset indices (`xs[lo + 7]`, `xs[j - 1]`),
+    /// multi-hop difference-bound witness chains (up to 4 hops), relational lower bounds,
+    /// and exact interval proofs. Returns the verified upper-bound `KernelRule::FarkasUnsat`.
     pub(super) fn try_audit_list_bounds_farkas(
         &self,
         lpath: &str,
         index: &Expr,
         env: &L0Env,
-    ) -> bool {
+    ) -> Option<taut_prove::proof_kernel::KernelRule> {
         use taut_prove::proof_kernel::{FarkasLinearLe, KernelRule, verify_kernel_rule};
 
         if let ExprKind::Binary {
@@ -405,88 +419,148 @@ impl CheckerCtx {
             right,
         } = &index.kind
         {
-            return self.try_audit_list_bounds_farkas(lpath, right, env)
-                || self.try_audit_list_bounds_farkas(lpath, left, env);
+            return self
+                .try_audit_list_bounds_farkas(lpath, right, env)
+                .or_else(|| self.try_audit_list_bounds_farkas(lpath, left, env));
         }
+
+        let var_offset = env.expr_var_offset(index, None);
         let idx_iv = env.eval_abs_int(index, None).interval;
-        if idx_iv.min < 0 {
-            return false;
-        }
-        let lo = idx_iv.min.min(i64::MAX as i128) as i64;
-        // 1. Farkas refutation of `idx <= -1` given `-idx <= -lo` (`lo >= 0`):
-        let lower_ok = verify_kernel_rule(
-            &KernelRule::FarkasUnsat {
-                constraints: vec![
-                    FarkasLinearLe { terms: vec![("idx".into(), -1)], rhs: -lo },
-                    FarkasLinearLe { terms: vec![("idx".into(), 1)], rhs: -1 },
-                ],
-                multipliers: vec![1, 1],
-            },
-            None,
-        )
-        .is_ok();
-        if !lower_ok {
-            return false;
-        }
-        // 2. Farkas refutation of `len - idx <= 0` from L0 octagonal diff bounds or exact intervals:
-        let len_key = format!("__len__{}", lpath.replace('.', "__"));
-        if let Some(idx_key) = expr_simple_path(index) {
-            if let Some(&d) = env.diffs.get(&(idx_key.clone(), len_key.clone())) {
-                if d <= -1 && d >= i64::MIN as i128 {
-                    if verify_kernel_rule(
-                        &KernelRule::FarkasUnsat {
-                            constraints: vec![
-                                FarkasLinearLe {
-                                    terms: vec![("idx".into(), 1), ("len".into(), -1)],
-                                    rhs: d as i64,
-                                },
-                                FarkasLinearLe {
-                                    terms: vec![("len".into(), 1), ("idx".into(), -1)],
-                                    rhs: 0,
-                                },
-                            ],
-                            multipliers: vec![1, 1],
-                        },
-                        None,
-                    )
-                    .is_ok()
-                    {
-                        return true;
-                    }
-                }
-            }
-            for ((a, mid), &d1) in &env.diffs {
-                if a != &idx_key || !(i64::MIN as i128..=i64::MAX as i128).contains(&d1) {
-                    continue;
-                }
-                if let Some(&d2) = env.diffs.get(&(mid.clone(), len_key.clone())) {
-                    if !(i64::MIN as i128..=i64::MAX as i128).contains(&d2) {
-                        continue;
-                    }
-                    if d1.checked_add(d2).is_some_and(|s| s <= -1) {
+
+        // 1. Farkas refutation of `index <= -1`:
+        let lower_ok = if idx_iv.min >= 0 {
+            let lo = idx_iv.min.min(i64::MAX as i128) as i64;
+            verify_kernel_rule(
+                &KernelRule::FarkasUnsat {
+                    constraints: vec![
+                        FarkasLinearLe { terms: vec![("idx".into(), -1)], rhs: -lo },
+                        FarkasLinearLe { terms: vec![("idx".into(), 1)], rhs: -1 },
+                    ],
+                    multipliers: vec![1, 1],
+                },
+                None,
+            )
+            .is_ok()
+        } else if let Some((ref idx_var, offset)) = var_offset {
+            let mut found = false;
+            if let Some(neg_rhs) = (-1i128).checked_sub(offset) {
+                if (i64::MIN as i128..=i64::MAX as i128).contains(&neg_rhs) {
+                    for (base, base_abs) in &env.ints {
+                        let base_min = base_abs.interval.min;
+                        if base_min < 0 {
+                            continue;
+                        }
+                        let Some((d_bv, edges)) = env.diff_path_upper_bound(base, idx_var, 4) else {
+                            continue;
+                        };
+                        let Some(lb) = base_min.checked_sub(d_bv).and_then(|v| v.checked_add(offset))
+                        else {
+                            continue;
+                        };
+                        if lb < 0 {
+                            continue;
+                        }
+                        let b_lo = base_min.min(i64::MAX as i128) as i64;
+                        let mut constraints = Vec::with_capacity(edges.len() + 2);
+                        constraints.push(FarkasLinearLe {
+                            terms: vec![(base.clone(), -1)],
+                            rhs: -b_lo,
+                        });
+                        let mut edges_ok = true;
+                        for (eu, ev, w) in &edges {
+                            if !(i64::MIN as i128..=i64::MAX as i128).contains(w) {
+                                edges_ok = false;
+                                break;
+                            }
+                            constraints.push(FarkasLinearLe {
+                                terms: vec![(eu.clone(), 1), (ev.clone(), -1)],
+                                rhs: *w as i64,
+                            });
+                        }
+                        if !edges_ok {
+                            continue;
+                        }
+                        constraints.push(FarkasLinearLe {
+                            terms: vec![(idx_var.clone(), 1)],
+                            rhs: neg_rhs as i64,
+                        });
+                        let multipliers = vec![1; constraints.len()];
                         if verify_kernel_rule(
                             &KernelRule::FarkasUnsat {
-                                constraints: vec![
-                                    FarkasLinearLe {
-                                        terms: vec![("idx".into(), 1), ("mid".into(), -1)],
-                                        rhs: d1 as i64,
-                                    },
-                                    FarkasLinearLe {
-                                        terms: vec![("mid".into(), 1), ("len".into(), -1)],
-                                        rhs: d2 as i64,
-                                    },
-                                    FarkasLinearLe {
-                                        terms: vec![("len".into(), 1), ("idx".into(), -1)],
-                                        rhs: 0,
-                                    },
-                                ],
-                                multipliers: vec![1, 1, 1],
+                                constraints,
+                                multipliers,
                             },
                             None,
                         )
                         .is_ok()
                         {
-                            return true;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        } else {
+            false
+        };
+        if !lower_ok {
+            return None;
+        }
+
+        // 2. Farkas refutation of `len - index <= 0` from multi-hop DBM chains (including offsets)
+        //    or exact intervals:
+        let len_key = format!("__len__{}", lpath.replace('.', "__"));
+        if let Some((idx_var, offset)) = var_offset {
+            if let Some((d, edges)) = env.diff_path_upper_bound(&idx_var, &len_key, 4) {
+                if d.checked_add(offset).is_some_and(|s| s <= -1)
+                    && (i64::MIN as i128..=i64::MAX as i128).contains(&offset)
+                {
+                    if edges.is_empty() {
+                        // Direct `len(xs) + offset` with `offset <= -1`
+                        let rule = KernelRule::FarkasUnsat {
+                            constraints: vec![
+                                FarkasLinearLe {
+                                    terms: vec![("idx".into(), 1), (len_key.clone(), -1)],
+                                    rhs: offset as i64,
+                                },
+                                FarkasLinearLe {
+                                    terms: vec![(len_key.clone(), 1), ("idx".into(), -1)],
+                                    rhs: 0,
+                                },
+                            ],
+                            multipliers: vec![1, 1],
+                        };
+                        if verify_kernel_rule(&rule, None).is_ok() {
+                            return Some(rule);
+                        }
+                    } else {
+                        let mut constraints = Vec::with_capacity(edges.len() + 1);
+                        let mut edges_ok = true;
+                        for (eu, ev, w) in edges {
+                            if !(i64::MIN as i128..=i64::MAX as i128).contains(&w) {
+                                edges_ok = false;
+                                break;
+                            }
+                            constraints.push(FarkasLinearLe {
+                                terms: vec![(eu, 1), (ev, -1)],
+                                rhs: w as i64,
+                            });
+                        }
+                        if edges_ok {
+                            // Negation of `idx_var + offset < len_key` is `len_key - idx_var <= offset`
+                            constraints.push(FarkasLinearLe {
+                                terms: vec![(len_key.clone(), 1), (idx_var, -1)],
+                                rhs: offset as i64,
+                            });
+                            let multipliers = vec![1; constraints.len()];
+                            let rule = KernelRule::FarkasUnsat {
+                                constraints,
+                                multipliers,
+                            };
+                            if verify_kernel_rule(&rule, None).is_ok() {
+                                return Some(rule);
+                            }
                         }
                     }
                 }
@@ -498,23 +572,374 @@ impl CheckerCtx {
             && (i64::MIN as i128..=i64::MAX as i128).contains(&len_iv.min)
             && len_iv.min > i64::MIN as i128
         {
-            return verify_kernel_rule(
-                &KernelRule::FarkasUnsat {
-                    constraints: vec![
-                        FarkasLinearLe { terms: vec![("idx".into(), 1)], rhs: idx_iv.max as i64 },
-                        FarkasLinearLe { terms: vec![("len".into(), -1)], rhs: -(len_iv.min as i64) },
-                        FarkasLinearLe {
-                            terms: vec![("len".into(), 1), ("idx".into(), -1)],
-                            rhs: 0,
-                        },
-                    ],
-                    multipliers: vec![1, 1, 1],
-                },
-                None,
-            )
-            .is_ok();
+            let rule = KernelRule::FarkasUnsat {
+                constraints: vec![
+                    FarkasLinearLe { terms: vec![("idx".into(), 1)], rhs: idx_iv.max as i64 },
+                    FarkasLinearLe { terms: vec![("len".into(), -1)], rhs: -(len_iv.min as i64) },
+                    FarkasLinearLe {
+                        terms: vec![("len".into(), 1), ("idx".into(), -1)],
+                        rhs: 0,
+                    },
+                ],
+                multipliers: vec![1, 1, 1],
+            };
+            if verify_kernel_rule(&rule, None).is_ok() {
+                return Some(rule);
+            }
         }
-        false
+        None
+    }
+
+    /// Audits an L0-proved overflow-free integer operation (`+`, `-`, linear `*`) with the
+    /// minimal-TCB in-process `FarkasUnsat` kernel.
+    pub(super) fn try_audit_overflow_farkas(
+        &self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        target_sk: Option<ScalarKind>,
+        env: &L0Env,
+    ) -> Option<taut_prove::proof_kernel::KernelRule> {
+        use taut_prove::proof_kernel::{FarkasLinearLe, KernelRule, verify_kernel_rule};
+
+        let (ty_min, ty_max) = crate::mir::scalar_int_bounds(target_sk);
+        if ty_min < i64::MIN as i128 || ty_max > i64::MAX as i128 {
+            return None;
+        }
+        let neg_ty_max_p1 = -(ty_max + 1); // `i64::MIN` when `ty_max == i64::MAX` (exact i64!)
+        if !(i64::MIN as i128..=i64::MAX as i128).contains(&neg_ty_max_p1) {
+            return None;
+        }
+        let li = env.eval_abs_int(left, None).interval;
+        let ri = env.eval_abs_int(right, None).interval;
+        let in_i64_neg = |v: i128| v > i64::MIN as i128 && v <= i64::MAX as i128;
+
+        match op {
+            BinOp::Add => {
+                // 1. Exact interval proof for `a + b in [ty_min, ty_max]`:
+                if in_i64_neg(li.min)
+                    && in_i64_neg(li.max)
+                    && in_i64_neg(ri.min)
+                    && in_i64_neg(ri.max)
+                {
+                    if let (Some(lo), Some(hi)) =
+                        (li.min.checked_add(ri.min), li.max.checked_add(ri.max))
+                    {
+                        if lo >= ty_min && hi <= ty_max {
+                            let upper_rule = KernelRule::FarkasUnsat {
+                                constraints: vec![
+                                    FarkasLinearLe { terms: vec![("a".into(), 1)], rhs: li.max as i64 },
+                                    FarkasLinearLe { terms: vec![("b".into(), 1)], rhs: ri.max as i64 },
+                                    FarkasLinearLe {
+                                        terms: vec![("a".into(), -1), ("b".into(), -1)],
+                                        rhs: neg_ty_max_p1 as i64,
+                                    },
+                                ],
+                                multipliers: vec![1, 1, 1],
+                            };
+                            let lower_rhs = if lo >= 0 {
+                                Some(-1i64)
+                            } else if ty_min > i64::MIN as i128 {
+                                Some((ty_min - 1) as i64)
+                            } else {
+                                None
+                            };
+                            if let Some(lrhs) = lower_rhs {
+                                let lower_rule = KernelRule::FarkasUnsat {
+                                    constraints: vec![
+                                        FarkasLinearLe { terms: vec![("a".into(), -1)], rhs: -(li.min as i64) },
+                                        FarkasLinearLe { terms: vec![("b".into(), -1)], rhs: -(ri.min as i64) },
+                                        FarkasLinearLe {
+                                            terms: vec![("a".into(), 1), ("b".into(), 1)],
+                                            rhs: lrhs,
+                                        },
+                                    ],
+                                    multipliers: vec![1, 1, 1],
+                                };
+                                if verify_kernel_rule(&upper_rule, None).is_ok()
+                                    && verify_kernel_rule(&lower_rule, None).is_ok()
+                                {
+                                    return Some(upper_rule);
+                                }
+                            }
+                        }
+                    }
+                }
+                // 2. Symbolic relational `Int` proof: `x + c` where `x >= 0`, `c > 0`, `x - y <= -c`:
+                if matches!(target_sk, None | Some(ScalarKind::I64)) {
+                    let check_rel = |var_expr: &Expr, c_val: i64, v_min: i128| -> Option<KernelRule> {
+                        if c_val <= 0 || v_min < 0 {
+                            return None;
+                        }
+                        let v = expr_simple_path(var_expr)?;
+                        let ((_, y), &d) = env
+                            .diffs
+                            .iter()
+                            .find(|((a, _), d)| a == &v && **d <= -(c_val as i128) && **d >= i64::MIN as i128)?;
+                        let neg_rhs = (i64::MIN as i128).checked_add(c_val as i128)?;
+                        if !(i64::MIN as i128..=i64::MAX as i128).contains(&neg_rhs) {
+                            return None;
+                        }
+                        // Refute `v + c >= i64::MAX + 1` <=> `-v <= i64::MIN + c`:
+                        let upper_rule = KernelRule::FarkasUnsat {
+                            constraints: vec![
+                                FarkasLinearLe {
+                                    terms: vec![(v.clone(), 1), (y.clone(), -1)],
+                                    rhs: d as i64,
+                                },
+                                FarkasLinearLe {
+                                    terms: vec![(y.clone(), 1)],
+                                    rhs: i64::MAX,
+                                },
+                                FarkasLinearLe {
+                                    terms: vec![(v, -1)],
+                                    rhs: neg_rhs as i64,
+                                },
+                            ],
+                            multipliers: vec![1, 1, 1],
+                        };
+                        if verify_kernel_rule(&upper_rule, None).is_ok() {
+                            return Some(upper_rule);
+                        }
+                        None
+                    };
+                    if let ExprKind::Int(c) = right.kind {
+                        if let Some(r) = check_rel(left, c, li.min) {
+                            return Some(r);
+                        }
+                    }
+                    if let ExprKind::Int(c) = left.kind {
+                        if let Some(r) = check_rel(right, c, ri.min) {
+                            return Some(r);
+                        }
+                    }
+                }
+                None
+            }
+            BinOp::Sub => {
+                // 1. Exact interval proof for `a - b in [ty_min, ty_max]`:
+                if in_i64_neg(li.min)
+                    && in_i64_neg(li.max)
+                    && in_i64_neg(ri.min)
+                    && in_i64_neg(ri.max)
+                {
+                    if let (Some(lo), Some(hi)) =
+                        (li.min.checked_sub(ri.max), li.max.checked_sub(ri.min))
+                    {
+                        if lo >= ty_min && hi <= ty_max {
+                            let upper_rule = KernelRule::FarkasUnsat {
+                                constraints: vec![
+                                    FarkasLinearLe { terms: vec![("a".into(), 1)], rhs: li.max as i64 },
+                                    FarkasLinearLe { terms: vec![("b".into(), -1)], rhs: -(ri.min as i64) },
+                                    FarkasLinearLe {
+                                        terms: vec![("a".into(), -1), ("b".into(), 1)],
+                                        rhs: neg_ty_max_p1 as i64,
+                                    },
+                                ],
+                                multipliers: vec![1, 1, 1],
+                            };
+                            let lower_rhs = if lo >= 0 {
+                                Some(-1i64)
+                            } else if ty_min > i64::MIN as i128 {
+                                Some((ty_min - 1) as i64)
+                            } else {
+                                None
+                            };
+                            if let Some(lrhs) = lower_rhs {
+                                let lower_rule = KernelRule::FarkasUnsat {
+                                    constraints: vec![
+                                        FarkasLinearLe { terms: vec![("a".into(), -1)], rhs: -(li.min as i64) },
+                                        FarkasLinearLe { terms: vec![("b".into(), 1)], rhs: ri.max as i64 },
+                                        FarkasLinearLe {
+                                            terms: vec![("a".into(), 1), ("b".into(), -1)],
+                                            rhs: lrhs,
+                                        },
+                                    ],
+                                    multipliers: vec![1, 1, 1],
+                                };
+                                if verify_kernel_rule(&upper_rule, None).is_ok()
+                                    && verify_kernel_rule(&lower_rule, None).is_ok()
+                                {
+                                    return Some(upper_rule);
+                                }
+                            }
+                        }
+                    }
+                }
+                // 2. Symbolic relational `Int` proof: `y - x` where `0 <= x <= y`:
+                if matches!(target_sk, None | Some(ScalarKind::I64)) {
+                    if let (Some(y), Some(x)) = (expr_simple_path(left), expr_simple_path(right)) {
+                        if li.min >= 0 && ri.min >= 0 {
+                            if let Some((d, edges)) = env.diff_path_upper_bound(&x, &y, 4) {
+                                if d <= 0 && !edges.is_empty() {
+                                    let mut lower_constraints = Vec::with_capacity(edges.len() + 1);
+                                    let mut edges_ok = true;
+                                    for (eu, ev, w) in edges {
+                                        if !(i64::MIN as i128..=i64::MAX as i128).contains(&w) {
+                                            edges_ok = false;
+                                            break;
+                                        }
+                                        lower_constraints.push(FarkasLinearLe {
+                                            terms: vec![(eu, 1), (ev, -1)],
+                                            rhs: w as i64,
+                                        });
+                                    }
+                                    if edges_ok {
+                                        lower_constraints.push(FarkasLinearLe {
+                                            terms: vec![(y.clone(), 1), (x.clone(), -1)],
+                                            rhs: -1,
+                                        });
+                                        let lower_rule = KernelRule::FarkasUnsat {
+                                            multipliers: vec![1; lower_constraints.len()],
+                                            constraints: lower_constraints,
+                                        };
+                                        let upper_rule = KernelRule::FarkasUnsat {
+                                            constraints: vec![
+                                                FarkasLinearLe { terms: vec![(y.clone(), 1)], rhs: i64::MAX },
+                                                FarkasLinearLe { terms: vec![(x.clone(), -1)], rhs: 0 },
+                                                FarkasLinearLe {
+                                                    terms: vec![(y, -1), (x, 1)],
+                                                    rhs: i64::MIN,
+                                                },
+                                            ],
+                                            multipliers: vec![1, 1, 1],
+                                        };
+                                        if verify_kernel_rule(&lower_rule, None).is_ok()
+                                            && verify_kernel_rule(&upper_rule, None).is_ok()
+                                        {
+                                            return Some(lower_rule);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // `x - c` where `x >= 0` and `0 <= c <= i64::MAX`:
+                    if let ExprKind::Int(c) = right.kind {
+                        if c >= 0 && li.min >= 0 && li.max <= i64::MAX as i128 {
+                            let rhs_up = (i64::MIN as i128).saturating_sub(c as i128);
+                            let _ = rhs_up;
+                            // Upper: `x <= i64::MAX` and `-x <= i64::MIN` (since `c >= 0`, `x - c >= i64::MAX + 1 => x >= i64::MAX + 1`)
+                            let upper_rule = KernelRule::FarkasUnsat {
+                                constraints: vec![
+                                    FarkasLinearLe { terms: vec![("x".into(), 1)], rhs: i64::MAX },
+                                    FarkasLinearLe { terms: vec![("x".into(), -1)], rhs: i64::MIN },
+                                ],
+                                multipliers: vec![1, 1],
+                            };
+                            // Lower: `-x <= 0` and `x <= -1` (since `x >= 0`, `x - c <= -c - 1 => x <= -1`, and `-c >= -i64::MAX > i64::MIN`)
+                            let lower_rule = KernelRule::FarkasUnsat {
+                                constraints: vec![
+                                    FarkasLinearLe { terms: vec![("x".into(), -1)], rhs: 0 },
+                                    FarkasLinearLe { terms: vec![("x".into(), 1)], rhs: -1 },
+                                ],
+                                multipliers: vec![1, 1],
+                            };
+                            if verify_kernel_rule(&upper_rule, None).is_ok()
+                                && verify_kernel_rule(&lower_rule, None).is_ok()
+                            {
+                                return Some(upper_rule);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            BinOp::Mul => {
+                // Linear constant multiplication `k * x` or `x * k` with `k > 0`:
+                let (k_opt, x_iv) = if li.min == li.max && li.min > 0 && li.min <= i64::MAX as i128 {
+                    (Some(li.min as i64), ri)
+                } else if ri.min == ri.max && ri.min > 0 && ri.min <= i64::MAX as i128 {
+                    (Some(ri.min as i64), li)
+                } else {
+                    (None, li)
+                };
+                if let Some(k) = k_opt {
+                    if in_i64_neg(x_iv.min) && in_i64_neg(x_iv.max) {
+                        if let (Some(lo), Some(hi)) = (
+                            (k as i128).checked_mul(x_iv.min),
+                            (k as i128).checked_mul(x_iv.max),
+                        ) {
+                            if lo >= ty_min && hi <= ty_max {
+                                let upper_rule = KernelRule::FarkasUnsat {
+                                    constraints: vec![
+                                        FarkasLinearLe { terms: vec![("x".into(), 1)], rhs: x_iv.max as i64 },
+                                        FarkasLinearLe {
+                                            terms: vec![("x".into(), -k)],
+                                            rhs: neg_ty_max_p1 as i64,
+                                        },
+                                    ],
+                                    multipliers: vec![k, 1],
+                                };
+                                let lower_rhs = if lo >= 0 {
+                                    Some(-1i64)
+                                } else if ty_min > i64::MIN as i128 {
+                                    Some((ty_min - 1) as i64)
+                                } else {
+                                    None
+                                };
+                                if let Some(lrhs) = lower_rhs {
+                                    let lower_rule = KernelRule::FarkasUnsat {
+                                        constraints: vec![
+                                            FarkasLinearLe {
+                                                terms: vec![("x".into(), -1)],
+                                                rhs: -(x_iv.min as i64),
+                                            },
+                                            FarkasLinearLe { terms: vec![("x".into(), k)], rhs: lrhs },
+                                        ],
+                                        multipliers: vec![k, 1],
+                                    };
+                                    if verify_kernel_rule(&upper_rule, None).is_ok()
+                                        && verify_kernel_rule(&lower_rule, None).is_ok()
+                                    {
+                                        return Some(upper_rule);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Audits an L0-proved NonZero integer division/modulo denominator with `FarkasUnsat`.
+    pub(super) fn try_audit_nonzero_div_farkas(
+        &self,
+        denom: &Expr,
+        env: &L0Env,
+    ) -> Option<taut_prove::proof_kernel::KernelRule> {
+        use taut_prove::proof_kernel::{FarkasLinearLe, KernelRule, verify_kernel_rule};
+
+        let iv = env.eval_abs_int(denom, None).interval;
+        let rule = if iv.min >= 1 {
+            let lo = iv.min.min(i64::MAX as i128) as i64;
+            KernelRule::FarkasUnsat {
+                constraints: vec![
+                    FarkasLinearLe { terms: vec![("denom".into(), -1)], rhs: -lo },
+                    FarkasLinearLe { terms: vec![("denom".into(), 1)], rhs: 0 },
+                ],
+                multipliers: vec![1, 1],
+            }
+        } else if iv.max <= -1 {
+            let hi = iv.max.max(i64::MIN as i128) as i64;
+            KernelRule::FarkasUnsat {
+                constraints: vec![
+                    FarkasLinearLe { terms: vec![("denom".into(), 1)], rhs: hi },
+                    FarkasLinearLe { terms: vec![("denom".into(), -1)], rhs: 0 },
+                ],
+                multipliers: vec![1, 1],
+            }
+        } else {
+            return None;
+        };
+        if verify_kernel_rule(&rule, None).is_ok() {
+            Some(rule)
+        } else {
+            None
+        }
     }
 
     pub(super) fn try_prove_list_index_in_bounds(
@@ -598,6 +1023,8 @@ impl CheckerCtx {
             return None;
         }
         let mut q = self.new_smt_query();
+        q.speculative = true;
+        q.rlimit = 60_000;
         for v in smt_int_vars {
             if v != "_"
                 && !self.cur_float_sorts.contains_key(v)

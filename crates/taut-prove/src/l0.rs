@@ -421,6 +421,9 @@ pub struct L0Env {
     pub float_precisions: BTreeMap<String, ScalarKind>,
     /// Difference bounds `a - b <= c` stored as `(a, b) -> c`.
     pub diffs: BTreeMap<(String, String), i128>,
+    /// Linear difference aliases `var == a - b + c` stored as `var -> (a, b, c)`
+    /// (soundly invalidated in `remove_var_and_fields` whenever `var`, `a`, or `b` changes).
+    pub diff_aliases: BTreeMap<String, (String, String, i128)>,
     /// Symbolic product lower bounds `var >= a * b` (used to prove 2D row-major `y * w + x < len(grid)` in L0!).
     pub product_lbs: BTreeMap<String, Vec<(String, String)>>,
     /// Element abstract integer intervals for refined `List[RefinedT]` / `[T; N]` bindings (`list_var -> AbsInt`).
@@ -589,20 +592,259 @@ impl L0Env {
         }
     }
 
-    fn var_lt(&self, a: &str, b: &str) -> bool {
-        if let Some(&d) = self.diffs.get(&(a.to_string(), b.to_string())) {
-            if d <= -1 {
-                return true;
+    pub fn record_diff(&mut self, a: String, b: String, bound: i128) {
+        if a == b {
+            return;
+        }
+        self.diffs
+            .entry((a, b))
+            .and_modify(|cur| {
+                if bound < *cur {
+                    *cur = bound;
+                }
+            })
+            .or_insert(bound);
+    }
+
+    /// Shortest-path difference-bound closure up to `max_hops` edges in `self.diffs`.
+    /// Returns `(bound, edges)` proving `src - dst <= bound` where each edge `(u, v, d)` satisfies
+    /// `u - v <= d` and the chain forms an exact Farkas witness from `src` to `dst`.
+    pub fn diff_path_upper_bound(
+        &self,
+        src: &str,
+        dst: &str,
+        max_hops: usize,
+    ) -> Option<(i128, Vec<(String, String, i128)>)> {
+        if src == dst {
+            return Some((0, Vec::new()));
+        }
+        if max_hops == 0 || self.diffs.is_empty() {
+            return None;
+        }
+        if let Some(&d) = self.diffs.get(&(src.to_string(), dst.to_string())) {
+            if max_hops == 1 {
+                return Some((d, vec![(src.to_string(), dst.to_string(), d)]));
             }
         }
-        // Check 1-hop transitivity: `a < mid` and `mid <= b`, or `a <= mid` and `mid < b`
-        for ((x, mid), &d1) in &self.diffs {
-            if x == a && d1 <= 0 {
-                if let Some(&d2) = self.diffs.get(&(mid.clone(), b.to_string())) {
-                    if d1 + d2 <= -1 {
-                        return true;
+        // Bellman-Ford relaxation bounded by `max_hops` (deterministic over BTreeMap order).
+        let mut best: BTreeMap<String, (i128, Vec<(String, String, i128)>)> = BTreeMap::new();
+        best.insert(src.to_string(), (0, Vec::new()));
+        for _ in 0..max_hops {
+            let snapshot: Vec<(String, i128, Vec<(String, String, i128)>)> = best
+                .iter()
+                .map(|(k, (d, path))| (k.clone(), *d, path.clone()))
+                .collect();
+            let mut changed = false;
+            for (u, dist_u, path_u) in snapshot {
+                for ((ea, eb), &w) in &self.diffs {
+                    if ea != &u {
+                        continue;
+                    }
+                    // Prevent cyclic vertex reuse in witness chain.
+                    if eb == src || path_u.iter().any(|(_, pv, _)| pv == eb) {
+                        continue;
+                    }
+                    let Some(nd) = dist_u.checked_add(w) else {
+                        continue;
+                    };
+                    let improve = best.get(eb).is_none_or(|(cur, _)| nd < *cur);
+                    if improve {
+                        let mut npath = path_u.clone();
+                        npath.push((ea.clone(), eb.clone(), w));
+                        best.insert(eb.clone(), (nd, npath));
+                        changed = true;
                     }
                 }
+            }
+            if !changed {
+                break;
+            }
+        }
+        best.remove(dst)
+    }
+
+    /// Decomposes an affine expression `v`, `v + c`, `c + v`, `v - c` (including nested constants)
+    /// into `(v, offset)`.
+    pub fn expr_var_offset(&self, expr: &Expr, self_var: Option<&str>) -> Option<(String, i128)> {
+        if let Some(v) = expr_var_name(expr, self_var) {
+            return Some((v, 0));
+        }
+        if let ExprKind::Binary { op, left, right } = &expr.kind {
+            match op {
+                BinOp::Add => {
+                    if let (Some((v, c0)), Some(c)) = (
+                        self.expr_var_offset(left, self_var),
+                        self.eval_const_int(right, self_var),
+                    ) {
+                        return c0.checked_add(c).map(|s| (v, s));
+                    }
+                    if let (Some(c), Some((v, c0))) = (
+                        self.eval_const_int(left, self_var),
+                        self.expr_var_offset(right, self_var),
+                    ) {
+                        return c0.checked_add(c).map(|s| (v, s));
+                    }
+                }
+                BinOp::Sub => {
+                    if let (Some((v, c0)), Some(c)) = (
+                        self.expr_var_offset(left, self_var),
+                        self.eval_const_int(right, self_var),
+                    ) {
+                        return c0.checked_sub(c).map(|s| (v, s));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Decomposes `a - b + c` (e.g. `hi - lo + 1`, `hi - lo`, `(hi + 1) - lo`) into `(a, b, c)`.
+    fn expr_var_diff_offset(
+        &self,
+        expr: &Expr,
+        self_var: Option<&str>,
+    ) -> Option<(String, String, i128)> {
+        match &expr.kind {
+            ExprKind::Binary {
+                op: BinOp::Sub,
+                left,
+                right,
+            } => {
+                if let (Some((a, ca)), Some((b, cb))) = (
+                    self.expr_var_offset(left, self_var),
+                    self.expr_var_offset(right, self_var),
+                ) {
+                    if a != b {
+                        return ca.checked_sub(cb).map(|c| (a, b, c));
+                    }
+                }
+                if let (Some((a, b, c0)), Some(c)) = (
+                    self.expr_var_diff_offset(left, self_var),
+                    self.eval_const_int(right, self_var),
+                ) {
+                    return c0.checked_sub(c).map(|s| (a, b, s));
+                }
+                None
+            }
+            ExprKind::Binary {
+                op: BinOp::Add,
+                left,
+                right,
+            } => {
+                if let (Some((a, b, c0)), Some(c)) = (
+                    self.expr_var_diff_offset(left, self_var),
+                    self.eval_const_int(right, self_var),
+                ) {
+                    return c0.checked_add(c).map(|s| (a, b, s));
+                }
+                if let (Some(c), Some((a, b, c0))) = (
+                    self.eval_const_int(left, self_var),
+                    self.expr_var_diff_offset(right, self_var),
+                ) {
+                    return c0.checked_add(c).map(|s| (a, b, s));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Propagates tightened interval bounds on `var` (where `var == a - b + c0`) back into `self.diffs`.
+    fn propagate_diff_alias_bounds(&mut self, var: &str) {
+        let Some((a, b, c0)) = self.diff_aliases.get(var).cloned() else {
+            return;
+        };
+        let iv = self.get_int(var).interval;
+        let lim = (i64::MAX as i128) / 2;
+        if iv.min > -lim && iv.min <= lim {
+            // a - b + c0 >= iv.min  ==>  b - a <= c0 - iv.min
+            if let Some(d_ba) = c0.checked_sub(iv.min) {
+                self.record_diff(b.clone(), a.clone(), d_ba);
+            }
+        }
+        if iv.max < lim && iv.max >= -lim {
+            // a - b + c0 <= iv.max  ==>  a - b <= iv.max - c0
+            if let Some(d_ab) = iv.max.checked_sub(c0) {
+                self.record_diff(a, b, d_ab);
+            }
+        }
+    }
+
+    fn unwrap_half_expr<'a>(&self, e: &'a Expr, self_var: Option<&str>) -> Option<&'a Expr> {
+        match &e.kind {
+            ExprKind::Binary {
+                op: BinOp::Div,
+                left,
+                right,
+            } if self.eval_const_int(right, self_var) == Some(2) => Some(left),
+            ExprKind::Binary {
+                op: BinOp::Shr,
+                left,
+                right,
+            } if self.eval_const_int(right, self_var) == Some(1) => Some(left),
+            _ => None,
+        }
+    }
+
+    /// Recognizes binary-search midpoint expressions:
+    /// `lo + (hi - lo) / 2`, `lo + ((hi - lo) >> 1)`, `(lo + hi) / 2`, `(lo + hi) >> 1`.
+    fn match_midpoint_expr(&self, expr: &Expr, self_var: Option<&str>) -> Option<(String, String)> {
+        // Form 1: `(lo + hi) / 2` or `(lo + hi) >> 1`
+        if let Some(inner) = self.unwrap_half_expr(expr, self_var) {
+            if let ExprKind::Binary {
+                op: BinOp::Add,
+                left,
+                right,
+            } = &inner.kind
+            {
+                if let (Some(a), Some(b)) = (
+                    expr_var_name(left, self_var),
+                    expr_var_name(right, self_var),
+                ) {
+                    if a != b {
+                        return Some((a, b));
+                    }
+                }
+            }
+        }
+        // Form 2: `lo + (hi - lo) / 2` or `(hi - lo) / 2 + lo`
+        if let ExprKind::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } = &expr.kind
+        {
+            for (base_e, half_e) in [(left, right), (right, left)] {
+                if let (Some(lo), Some(inner)) = (
+                    expr_var_name(base_e, self_var),
+                    self.unwrap_half_expr(half_e, self_var),
+                ) {
+                    if let ExprKind::Binary {
+                        op: BinOp::Sub,
+                        left: hi_e,
+                        right: lo_e2,
+                    } = &inner.kind
+                    {
+                        if let (Some(hi), Some(lo2)) = (
+                            expr_var_name(hi_e, self_var),
+                            expr_var_name(lo_e2, self_var),
+                        ) {
+                            if lo == lo2 && lo != hi {
+                                return Some((lo, hi));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn var_lt(&self, a: &str, b: &str) -> bool {
+        if let Some((d, _)) = self.diff_path_upper_bound(a, b, 4) {
+            if d <= -1 {
+                return true;
             }
         }
         let ai = self.get_int(a).interval;
@@ -737,6 +979,9 @@ impl L0Env {
         self.float_precisions.retain(|k, _| !key_matches_var(k, name));
         self.diffs
             .retain(|(a, b), _| !key_matches_var(a, name) && !key_matches_var(b, name));
+        self.diff_aliases.retain(|k, (a, b, _)| {
+            !key_matches_var(k, name) && !key_matches_var(a, name) && !key_matches_var(b, name)
+        });
         self.product_lbs.retain(|k, pairs| {
             if key_matches_var(k, name) {
                 return false;
@@ -865,6 +1110,15 @@ impl L0Env {
                     .entry(nk)
                     .and_modify(|prev| *prev = (*prev).min(c))
                     .or_insert(c);
+            }
+        }
+        let old_aliases = std::mem::take(&mut self.diff_aliases);
+        for (k, (a, b, c)) in old_aliases {
+            let nk = rename_key_var(&k, old_sym, new_sym).unwrap_or(k);
+            let na = rename_key_var(&a, old_sym, new_sym).unwrap_or(a);
+            let nb = rename_key_var(&b, old_sym, new_sym).unwrap_or(b);
+            if nk != na && nk != nb && na != nb {
+                self.diff_aliases.insert(nk, (na, nb, c));
             }
         }
         let old_prods = std::mem::take(&mut self.product_lbs);
@@ -2053,10 +2307,26 @@ impl L0Env {
                 BinOp::Lt => cur = cur.refine_interval(Interval { min: i64::MIN as i128, max: c - 1 }),
                 BinOp::Le => cur = cur.refine_interval(Interval { min: i64::MIN as i128, max: c }),
                 BinOp::Eq => cur = cur.refine_interval(Interval::exact(c)),
-                BinOp::Ne if c == 0 => cur.non_zero = true,
+                BinOp::Ne => {
+                    if c == 0 {
+                        cur.non_zero = true;
+                    }
+                    if cur.interval.min == c && c < i64::MAX as i128 {
+                        cur = cur.refine_interval(Interval {
+                            min: c + 1,
+                            max: cur.interval.max,
+                        });
+                    } else if cur.interval.max == c && c > i64::MIN as i128 {
+                        cur = cur.refine_interval(Interval {
+                            min: cur.interval.min,
+                            max: c - 1,
+                        });
+                    }
+                }
                 _ => {}
             }
-            self.set_int(var, cur);
+            self.set_int(var.clone(), cur);
+            self.propagate_diff_alias_bounds(&var);
             return;
         }
         if let (Some(c), Some(var)) = (
@@ -2076,72 +2346,116 @@ impl L0Env {
         }
 
         // Difference bound: `a + ca <op> b + cb` (subsumes `a <= b`, `a < b`, `i == len(xs) - 1`, `j == len(xs)`)
-        let expr_var_offset = |e: &Expr| -> Option<(String, i128)> {
-            if let Some(v) = expr_var_name(e, self_var) {
-                return Some((v, 0));
-            }
-            if let ExprKind::Binary { op: bop, left: bl, right: br } = &e.kind {
-                match bop {
-                    BinOp::Add => {
-                        if let (Some(v), Some(c)) = (expr_var_name(bl, self_var), self.eval_const_int(br, self_var)) {
-                            return Some((v, c));
-                        }
-                        if let (Some(c), Some(v)) = (self.eval_const_int(bl, self_var), expr_var_name(br, self_var)) {
-                            return Some((v, c));
+        if let (Some((a, ca)), Some((b, cb))) = (
+            self.expr_var_offset(left, self_var),
+            self.expr_var_offset(right, self_var),
+        ) {
+            if a != b {
+                match op {
+                    BinOp::Le => {
+                        if let Some(d) = cb.checked_sub(ca) {
+                            self.record_diff(a, b, d);
                         }
                     }
-                    BinOp::Sub => {
-                        if let (Some(v), Some(c)) = (expr_var_name(bl, self_var), self.eval_const_int(br, self_var)) {
-                            return c.checked_neg().map(|nc| (v, nc));
+                    BinOp::Lt => {
+                        if let Some(d) = cb.checked_sub(ca).and_then(|v| v.checked_sub(1)) {
+                            self.record_diff(a, b, d);
+                        }
+                    }
+                    BinOp::Ge => {
+                        if let Some(d) = ca.checked_sub(cb) {
+                            self.record_diff(b, a, d);
+                        }
+                    }
+                    BinOp::Gt => {
+                        if let Some(d) = ca.checked_sub(cb).and_then(|v| v.checked_sub(1)) {
+                            self.record_diff(b, a, d);
+                        }
+                    }
+                    BinOp::Eq => {
+                        if let Some(d1) = cb.checked_sub(ca) {
+                            self.record_diff(a.clone(), b.clone(), d1);
+                        }
+                        if let Some(d2) = ca.checked_sub(cb) {
+                            self.record_diff(b, a, d2);
                         }
                     }
                     _ => {}
                 }
             }
-            None
-        };
-        if let (Some((a, ca)), Some((b, cb))) = (expr_var_offset(left), expr_var_offset(right)) {
-            if a != b {
-                let mut tighten = |x: String, y: String, bound: i128| {
-                    self.diffs
-                        .entry((x, y))
-                        .and_modify(|cur| {
-                            if bound < *cur {
-                                *cur = bound;
+        }
+
+        // Linear difference alias (`let m = hi - lo + 1`) and binary-search midpoint (`let mid = lo + (hi - lo) / 2`)
+        if op == BinOp::Eq {
+            if let Some(var) = expr_var_name(left, self_var) {
+                if let Some((a, b, c0)) = self.expr_var_diff_offset(right, self_var) {
+                    if var != a && var != b && a != b {
+                        self.diff_aliases.insert(var.clone(), (a.clone(), b.clone(), c0));
+                        let mut cur = self.get_int(&var);
+                        if let Some((d_ba, _)) = self.diff_path_upper_bound(&b, &a, 3) {
+                            // b - a <= d_ba  ==>  a - b >= -d_ba  ==>  var >= c0 - d_ba
+                            if let Some(lo_b) = c0.checked_sub(d_ba) {
+                                cur = cur.refine_interval(Interval {
+                                    min: lo_b,
+                                    max: i64::MAX as i128,
+                                });
                             }
-                        })
-                        .or_insert(bound);
-                };
-                match op {
-                    BinOp::Le => {
-                        if let Some(d) = cb.checked_sub(ca) {
-                            tighten(a, b, d);
+                        }
+                        if let Some((d_ab, _)) = self.diff_path_upper_bound(&a, &b, 3) {
+                            // a - b <= d_ab  ==>  var <= d_ab + c0
+                            if let Some(hi_b) = d_ab.checked_add(c0) {
+                                cur = cur.refine_interval(Interval {
+                                    min: i64::MIN as i128,
+                                    max: hi_b,
+                                });
+                            }
+                        }
+                        self.set_int(var.clone(), cur);
+                        self.propagate_diff_alias_bounds(&var);
+                    }
+                } else if let Some((a, b)) = self.match_midpoint_expr(right, self_var) {
+                    // Determine ordered `(lo, hi)` pair with `lo >= 0` and `lo <= hi` (or `lo < hi`).
+                    let pair = if self.get_int(&a).interval.min >= 0 {
+                        if let Some((d, _)) = self.diff_path_upper_bound(&a, &b, 3) {
+                            if d <= 0 { Some((a.clone(), b.clone(), d)) } else { None }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        if self.get_int(&b).interval.min >= 0 {
+                            if let Some((d, _)) = self.diff_path_upper_bound(&b, &a, 3) {
+                                if d <= 0 { Some((b.clone(), a.clone(), d)) } else { None }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((lo, hi, d_lo_hi)) = pair {
+                        if var != lo && var != hi {
+                            self.record_diff(lo.clone(), var.clone(), 0); // lo <= mid
+                            if d_lo_hi <= -1 {
+                                self.record_diff(var.clone(), hi.clone(), -1); // mid < hi
+                            } else {
+                                self.record_diff(var.clone(), hi.clone(), 0); // mid <= hi
+                            }
+                            let lo_min = self.get_int(&lo).interval.min;
+                            let hi_max = self.get_int(&hi).interval.max;
+                            let cur = self.get_int(&var).refine_interval(Interval {
+                                min: lo_min,
+                                max: if d_lo_hi <= -1 {
+                                    hi_max.saturating_sub(1)
+                                } else {
+                                    hi_max
+                                },
+                            });
+                            self.set_int(var, cur);
                         }
                     }
-                    BinOp::Lt => {
-                        if let Some(d) = cb.checked_sub(ca).and_then(|v| v.checked_sub(1)) {
-                            tighten(a, b, d);
-                        }
-                    }
-                    BinOp::Ge => {
-                        if let Some(d) = ca.checked_sub(cb) {
-                            tighten(b, a, d);
-                        }
-                    }
-                    BinOp::Gt => {
-                        if let Some(d) = ca.checked_sub(cb).and_then(|v| v.checked_sub(1)) {
-                            tighten(b, a, d);
-                        }
-                    }
-                    BinOp::Eq => {
-                        if let Some(d1) = cb.checked_sub(ca) {
-                            tighten(a.clone(), b.clone(), d1);
-                        }
-                        if let Some(d2) = ca.checked_sub(cb) {
-                            tighten(b, a, d2);
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
@@ -2192,7 +2506,8 @@ impl L0Env {
                 BinOp::Eq => cur = cur.refine_interval(ri),
                 _ => {}
             }
-            self.set_int(var, cur);
+            self.set_int(var.clone(), cur);
+            self.propagate_diff_alias_bounds(&var);
         } else if let Some(var) = expr_var_name(right, self_var) {
             let li = self.eval_abs_int(left, self_var).interval;
             let mut cur = self.get_int(&var);
@@ -2204,7 +2519,8 @@ impl L0Env {
                 BinOp::Eq => cur = cur.refine_interval(li),
                 _ => {}
             }
-            self.set_int(var, cur);
+            self.set_int(var.clone(), cur);
+            self.propagate_diff_alias_bounds(&var);
         }
     }
 
@@ -2770,15 +3086,81 @@ impl L0Env {
             }
         }
 
-        // 2. Difference bound check (`a - b <= c`)
+        // 2. Multi-hop offset-aware difference bound check (`a + ca <op> b + cb`)
         let is_float_cmp =
             self.expr_is_float(left, self_var) || self.expr_is_float(right, self_var);
-        if let (Some(a), Some(b)) = (
+        if !is_float_cmp {
+            if let (Some((a, ca)), Some((b, cb))) = (
+                self.expr_var_offset(left, self_var),
+                self.expr_var_offset(right, self_var),
+            ) {
+                if a == b {
+                    let ok = match op {
+                        BinOp::Eq => ca == cb,
+                        BinOp::Ne => ca != cb,
+                        BinOp::Le => ca <= cb,
+                        BinOp::Lt => ca < cb,
+                        BinOp::Ge => ca >= cb,
+                        BinOp::Gt => ca > cb,
+                        _ => false,
+                    };
+                    return if ok {
+                        L0Result::Proved
+                    } else {
+                        L0Result::Disproved(format!("`{} + {} {} {} + {}` is always false", a, ca, op.symbol(), b, cb))
+                    };
+                }
+                if matches!(op, BinOp::Le | BinOp::Lt) {
+                    if let Some((bound, _)) = self.diff_path_upper_bound(&a, &b, 4) {
+                        // a + ca <= b + cb  <=>  a - b <= cb - ca
+                        if let Some(req) = cb.checked_sub(ca) {
+                            if (op == BinOp::Le && bound <= req)
+                                || (op == BinOp::Lt && req.checked_sub(1).is_some_and(|r1| bound <= r1))
+                            {
+                                return L0Result::Proved;
+                            }
+                        }
+                    }
+                }
+                if matches!(op, BinOp::Ge | BinOp::Gt) {
+                    if let Some((bound, _)) = self.diff_path_upper_bound(&b, &a, 4) {
+                        // a + ca >= b + cb  <=>  b - a <= ca - cb
+                        if let Some(req) = ca.checked_sub(cb) {
+                            if (op == BinOp::Ge && bound <= req)
+                                || (op == BinOp::Gt && req.checked_sub(1).is_some_and(|r1| bound <= r1))
+                            {
+                                return L0Result::Proved;
+                            }
+                        }
+                    }
+                }
+            } else if let (Some((a, ca)), Some(c)) = (
+                self.expr_var_offset(left, self_var),
+                self.eval_const_int(right, self_var),
+            ) {
+                // Relational lower bound: `b >= lo` and `b - a <= d` ==> `a + ca >= lo - d + ca`
+                if matches!(op, BinOp::Ge | BinOp::Gt) {
+                    let target = if op == BinOp::Gt { c.saturating_add(1) } else { c };
+                    for (b, b_abs) in &self.ints {
+                        if b == &a || b_abs.interval.min <= (i64::MIN as i128) / 2 {
+                            continue;
+                        }
+                        if let Some((d, _)) = self.diff_path_upper_bound(b, &a, 3) {
+                            if let Some(lb) = b_abs.interval.min.checked_sub(d).and_then(|v| v.checked_add(ca)) {
+                                if lb >= target {
+                                    return L0Result::Proved;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let (Some(a), Some(b)) = (
             expr_var_name(left, self_var),
             expr_var_name(right, self_var),
         ) {
             if a == b {
-                let may_be_nan = is_float_cmp && !self.eval_is_finite(left, self_var);
+                let may_be_nan = !self.eval_is_finite(left, self_var);
                 if may_be_nan {
                     return match op {
                         BinOp::Lt | BinOp::Gt => {

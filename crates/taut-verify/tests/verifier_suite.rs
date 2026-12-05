@@ -10763,3 +10763,192 @@ pub pure fn bump_counter(inout c Counter) {
             rep.summary
         );
     }
+
+    #[test]
+    fn zero_annotation_multi_hop_dbm_diff_aliases_midpoint_and_farkas_bundle_export() {
+        let src = r#"
+pub pure fn sort_network_head(xs List[Int], lo Int, hi Int) Int {
+    let n = len(xs)
+    if lo < 0 || hi >= n || hi <= lo {
+        return 0
+    }
+    let m = hi - lo + 1
+    if m == 2 { return xs[lo] + xs[lo + 1] }
+    if m == 3 { return xs[lo] + xs[lo + 2] }
+    if m == 4 { return xs[lo] + xs[lo + 3] }
+    if m == 5 { return xs[lo] + xs[lo + 4] }
+    if m == 6 { return xs[lo] + xs[lo + 5] }
+    if m == 7 { return xs[lo] + xs[lo + 6] }
+    // Here `m >= 8`, so `lo + 7 <= hi < n == len(xs)` purely in L0 + FarkasUnsat!
+    xs[lo] + xs[lo + 1] + xs[lo + 7]
+}
+
+pub pure fn bsearch_mid_probe(xs List[Int], lo Int, hi Int, denom Int) Int {
+    let n = len(xs)
+    if lo < 0 || hi > n || lo >= hi || denom <= 0 {
+        return 0
+    }
+    let mid1 = lo + (hi - lo) / 2
+    let mid2 = (lo + hi) >> 1
+    (xs[mid1] + xs[mid2]) / denom
+}
+"#;
+        let prog = parse(src).expect("parse multi-hop DBM + midpoint test");
+        taut_verify::begin_proof_recording();
+        let rep = check_program(&prog);
+        let smt_certs = taut_verify::end_proof_recording();
+        assert!(rep.ok, "expected clean verification: {:?}", rep.diagnostics);
+        assert_eq!(
+            rep.summary.l1_smt_proofs, 0,
+            "expected ALL sort-network offset bounds, midpoints, and div!=0 to discharge in L0 (0 Z3), got summary={:?}",
+            rep.summary
+        );
+        assert!(
+            rep.summary.bounds_checks_elided >= 17,
+            "expected all 17 bounds accesses in sort_network_head + bsearch_mid_probe elided, got {:?}",
+            rep.summary
+        );
+        assert!(
+            rep.summary.farkas_kernel_audited >= 18,
+            "expected FarkasUnsat kernel to audit bounds, nsw, and nonzero div obligations, got {:?}",
+            rep.summary
+        );
+        assert!(
+            rep.kernel_witnesses.len() >= 18,
+            "expected concrete FarkasUnsat witnesses recorded during proof recording, got {}",
+            rep.kernel_witnesses.len()
+        );
+
+        // Export & verify bundle purely via minimal-TCB kernel (`--solver kernel`), then verify tamper rejection!
+        let dir = std::env::temp_dir().join(format!(
+            "taut_c1_farkas_bundle_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exported = taut_verify::export_kernel_proof_bundle_with_witnesses(
+            &dir,
+            &rep.proofs,
+            &smt_certs,
+            &rep.kernel_witnesses,
+        )
+        .expect("export kernel proof bundle with Farkas witnesses");
+        assert!(exported >= rep.kernel_witnesses.len());
+
+        let raw = std::fs::read_to_string(dir.join("kernel_proofs.json")).unwrap();
+        let bundle: taut_verify::KernelProofBundle = serde_json::from_str(&raw).unwrap();
+        let farkas_certs = bundle
+            .certificates
+            .iter()
+            .filter(|c| c.tier == "L0-FarkasKernel")
+            .count();
+        assert!(
+            farkas_certs >= 18,
+            "expected >=18 exported L0-FarkasKernel certs, got {}",
+            farkas_certs
+        );
+
+        let audit = taut_verify::verify_kernel_proof_bundle_dir(&dir).expect("kernel audit");
+        assert!(audit.ok, "kernel audit must pass: {:?}", audit);
+        assert_eq!(audit.verified, bundle.count);
+
+        // Tamper with a Farkas witness RHS and recompute SHA-256 -> mathematical verifier must still fail closed!
+        let mut tampered = bundle.clone();
+        let fc = tampered
+            .certificates
+            .iter_mut()
+            .find(|c| c.tier == "L0-FarkasKernel")
+            .unwrap();
+        if let taut_verify::KernelRule::FarkasUnsat { ref mut constraints, .. } = fc.steps[0] {
+            constraints[0].rhs = constraints[0].rhs.saturating_add(1_000_000);
+        }
+        fc.sha256 = taut_verify::compute_kernel_cert_sha256(&fc.obligation, &fc.tier, &fc.steps);
+        std::fs::write(
+            dir.join("kernel_proofs.json"),
+            serde_json::to_string_pretty(&tampered).unwrap(),
+        )
+        .unwrap();
+        let bad_audit = taut_verify::verify_kernel_proof_bundle_dir(&dir).expect("tampered audit");
+        assert!(
+            !bad_audit.ok,
+            "tampered FarkasUnsat witness (even with recomputed SHA-256) must fail closed!"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soundness_negative_controls_diff_alias_invalidation_off_by_one_and_shl_wrap() {
+        // 1. Off-by-one `xs[lo + 8]` when `m == 8` (only `lo..=lo+7` is valid) MUST NOT be elided!
+        // 2. Mutating `hi = lo` after `let m = hi - lo + 1` MUST invalidate `diff_aliases`!
+        // 3. Midpoint `(lo + hi) / 2` when `lo <= hi` (possibly `lo == hi == len(xs)`) MUST NOT elide `xs[mid]`!
+        let src = r#"
+pub pure fn off_by_one_m8(xs List[Int], lo Int, hi Int) Int {
+    let n = len(xs)
+    if lo < 0 || hi >= n || hi <= lo {
+        return 0
+    }
+    let m = hi - lo + 1
+    if m == 8 {
+        return xs[lo + 8]
+    }
+    0
+}
+
+pub pure fn mutated_lo_invalidates_alias(xs List[Int], lo_in Int, hi Int) Int {
+    let n = len(xs)
+    var lo = lo_in
+    if lo < 0 || hi >= n || hi <= lo {
+        return 0
+    }
+    let m = hi - lo + 1
+    if m >= 8 {
+        lo = hi
+        return xs[lo + 7]
+    }
+    0
+}
+
+pub pure fn mutated_m_invalidates_alias(xs List[Int], lo Int, hi Int) Int {
+    let n = len(xs)
+    if lo < 0 || hi >= n || hi <= lo {
+        return 0
+    }
+    var m = hi - lo + 1
+    m = 10
+    if m >= 8 {
+        return xs[lo + 7]
+    }
+    0
+}
+
+pub pure fn equal_bounds_midpoint_oob(xs List[Int], lo Int, hi Int) Int {
+    let n = len(xs)
+    if lo < 0 || hi > n || lo > hi {
+        return 0
+    }
+    let mid = lo + (hi - lo) / 2
+    xs[mid]
+}
+"#;
+        let rep = check_program(&parse(src).expect("parse negative controls"));
+        assert!(rep.ok, "well-typed negative controls should compile (keeping runtime bounds checks): {:?}", rep.diagnostics);
+        assert_eq!(
+            rep.summary.bounds_checks_elided, 0,
+            "SOUNDNESS VIOLATION: off-by-one `xs[lo + 8]`, mutated-alias `xs[lo + 7]`, or `lo == hi == n` midpoint was falsely elided! summary={:?}",
+            rep.summary
+        );
+
+        // 4. `x << 2` for unconstrained `x` can wrap 64-bit unsigned mod 2^64, so `x << 2 == x * 4` MUST be rejected!
+        let shl_unsound = r#"
+pub pure fn bad_shl_claim(x Int) Int
+    requires x >= 0
+    ensures result == x * 4
+{
+    x << 2
+}
+"#;
+        let shl_rep = check_program(&parse(shl_unsound).expect("parse shl wrap test"));
+        assert!(
+            !shl_rep.ok,
+            "SOUNDNESS VIOLATION: unconstrained `x << 2` must NOT prove `x * 4` without upper bound!"
+        );
+    }

@@ -535,6 +535,11 @@ pub struct SmtQuery {
     pub premises: Vec<String>,
     pub goal: String,
     pub rlimit: u64,
+    /// When `true`, marks an optimization-only query (e.g. speculative bounds-check elision)
+    /// where returning `Unknown`/`Counterexample` safely falls back to a runtime check.
+    /// Avoids multi-second nonlinear retries on unprovable speculative checks while keeping
+    /// mandatory contract verification at full solver budget.
+    pub speculative: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

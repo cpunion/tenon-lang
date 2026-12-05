@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use taut_evolve::{append_evolution_lock, check_evolution, emit_expand_contract_sql};
 use taut_syntax::Item;
 use taut_verify::{
-    ProofTier, check_program, export_kernel_proof_bundle, export_program_quint_specs,
+    ProofTier, check_program, export_kernel_proof_bundle_with_witnesses, export_program_quint_specs,
     export_program_tla_specs, export_quint_specs, export_tla_specs, run_all_protocol_checks,
 };
 
@@ -112,7 +112,12 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
             ),
             Err(e) => eprintln!("warning: failed to export proof certificates: {}", e),
         }
-        match export_kernel_proof_bundle(&pdir, &report.proofs, &certs) {
+        match export_kernel_proof_bundle_with_witnesses(
+            &pdir,
+            &report.proofs,
+            &certs,
+            &report.kernel_witnesses,
+        ) {
             Ok(kn) => println!(
                 "Exported {} minimal-TCB kernel proof certificate(s) -> `{}`",
                 kn,

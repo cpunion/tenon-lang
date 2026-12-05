@@ -1905,6 +1905,19 @@ pub(super) fn encode_expr_with_mode(
                     ));
                 }
                 BinOp::Shl => {
+                    // Exact pure-LIA identity for constant shift `x << k` (0 <= k <= 60):
+                    // `(bv2nat (bvshl ((_ int2bv 64) l) ((_ int2bv 64) k))) == (mod (* l 2^k) 2^64)`
+                    // holds for ALL integers `l` (positive, zero, and negative) under SMT-LIB
+                    // Euclidean `mod`, avoiding 64-bit `int2bv` SAT bit-blasting in Z3!
+                    if let ExprKind::Int(k) = right.kind {
+                        if (0..=60).contains(&k) {
+                            let mult = 1i128 << k;
+                            if k == 0 {
+                                return Ok(format!("(mod {} 18446744073709551616)", l));
+                            }
+                            return Ok(format!("(mod (* {} {}) 18446744073709551616)", l, mult));
+                        }
+                    }
                     return Ok(format!(
                         "(bv2nat (bvshl ((_ int2bv 64) {}) ((_ int2bv 64) {})))",
                         l, r
