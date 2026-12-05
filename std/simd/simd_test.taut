@@ -1,4 +1,10 @@
 import std.simd.simd
+import std.core.types
+import std.core.ops
+import std.text.text
+import std.collections.map
+import std.encoding.json
+import std.nn.tensor
 
 @test
 fn simd_first_class_operators_across_all_vector_types() {
@@ -116,4 +122,83 @@ fn simd_f32x4_and_f64x4_load_and_select() {
     let sel = vf.select(5, simd_f64x4_splat(10.0))
     // mask 0b0101 -> [1.5, 10.0, 3.5, 10.0] = 25.0
     assert sel.reduce_sum() == 25.0
+}
+
+@test
+fn simd_swisstable_map_churn_tombstones_retain_and_cow() {
+    var m = map.Map[Int, Int].with_capacity(16)
+    var i = 0
+    while i < 300 {
+        m.set(i, i * 3 + 1)
+        i += 1
+    }
+    assert m.len() == 300
+    let snap = m
+
+    // Delete 150 keys (exercises 16-way SwissTable tombstones + O(1) back-index swap-remove)
+    i = 0
+    while i < 300 {
+        assert m.remove(i).unwrap_or(-1) == i * 3 + 1
+        i += 2
+    }
+    assert m.len() == 150
+    assert snap.len() == 300
+    assert snap.get_or(100, -1) == 301
+    assert !m.has(100)
+    assert m.get_or(101, -1) == 304
+
+    // Re-insert into tombstones & trigger rehash
+    i = 0
+    while i < 300 {
+        m.set(i, i * 5)
+        i += 2
+    }
+    assert m.len() == 300
+    assert m.get_or(200, -1) == 1000
+
+    m.retain(|k, _v| (k % 3) == 0)
+    assert m.len() == 100
+    assert m.get_or(99, -1) == 298
+    assert !m.has(100)
+    m.clear()
+    assert m.is_empty()
+}
+
+@test
+fn simd_text_find_byte_count_byte_and_json_roundtrip() {
+    let long_s = "0123456789abcdef_hello_0123456789abcdef_world_0123456789abcdef!"
+    assert long_s.find_byte(104).unwrap_or(999) == 17
+    assert long_s.find_byte(33).unwrap_or(999) == 62
+    assert long_s.find_byte(122).is_none()
+    assert long_s.count_byte(95) == 4
+    assert long_s.find("world_0123456789").unwrap_or(999) == 40
+
+    // Pretty-printed JSON (> 32 leading spaces) + long unescaped + multi-escape Unicode
+    let pretty = "                                        {\"long_key_0123456789abcdef\":\"long_val_0123456789abcdef_0123456789abcdef\",\"esc\":\"a\\\"b\\\\c\\nd\\u4f60\\u597d\",\"n\":123456789}"
+    match json.parse(pretty) {
+        Ok(v) => {
+            assert v.get_str("long_key_0123456789abcdef").unwrap_or("") == "long_val_0123456789abcdef_0123456789abcdef"
+            assert v.get_int("n").unwrap_or(0) == 123456789
+            let out = v.stringify()
+            assert out.contains("123456789")
+            assert out.contains("long_val_0123456789abcdef_0123456789abcdef")
+        }
+        Err(_) => {
+            assert false
+        }
+    }
+}
+
+@test
+fn simd_nn_dot_f32_simd_8wide_and_tail() {
+    var a List[Float32] = []
+    var b List[Float32] = []
+    var i = 0
+    while i < 19 {
+        a.push((i + 1) as Float32)
+        b.push(2.0 as Float32)
+        i += 1
+    }
+    // sum(1..19) * 2 = 190 * 2 = 380.0
+    assert tensor.dot_f32_simd(a, b) == 380.0 as Float32
 }

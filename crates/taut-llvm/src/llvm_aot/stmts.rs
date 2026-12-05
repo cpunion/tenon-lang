@@ -642,11 +642,15 @@ impl<'a> LlvmFnGen<'a> {
                                         self.lower_expr_borrowed(&a.value, &mut temps)?
                                     ));
                                 }
+                                let target_sym = match csym {
+                                    "taut_bytes_set" => "__tn_bytes_set",
+                                    _ => csym,
+                                };
                                 let res = self.fresh_tmp();
                                 self.code.push_str(&format!(
                                     "  {} = call i64 @{}({})\n",
                                     res,
-                                    csym,
+                                    target_sym,
                                     avals.join(", ")
                                 ));
                                 self.flush_temps(&temps);
@@ -1042,10 +1046,14 @@ impl<'a> LlvmFnGen<'a> {
                                     for tv in tail_vals {
                                         avals.push(format!("i64 {}", tv));
                                     }
+                                    let target_sym = match csym {
+                                        "taut_bytes_set" => "__tn_bytes_set",
+                                        _ => csym,
+                                    };
                                     let res = self.fresh_tmp();
                                     self.code.push_str(&format!(
                                         "  {} = call i64 @{}({})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
-                                        res, csym, avals.join(", "), uniq, fidx, res
+                                        res, target_sym, avals.join(", "), uniq, fidx, res
                                     ));
                                 } else {
                                     let rhs = if field_is_rc && *op == AssignOp::Set {

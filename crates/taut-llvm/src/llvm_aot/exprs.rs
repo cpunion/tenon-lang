@@ -2765,11 +2765,15 @@ impl<'a> LlvmFnGen<'a> {
                         }
                         let mut all_temps = self.temp_rc_scopes.pop().unwrap();
                         all_temps.remove(0); // `a0` is consumed by the COW builtin
+                        let target_sym = match csym {
+                            "taut_bytes_set" => "__tn_bytes_set",
+                            _ => csym,
+                        };
                         let res = self.fresh_tmp();
                         self.code.push_str(&format!(
                             "  {} = call i64 @{}({})\n",
                             res,
-                            csym,
+                            target_sym,
                             avals.join(", ")
                         ));
                         self.flush_temps(&all_temps);
@@ -3452,6 +3456,10 @@ impl<'a> LlvmFnGen<'a> {
                         let target_sym = match csym {
                             "taut_byte_at" => "__tn_byte_at",
                             "taut_buf_push_byte" => "__tn_buf_push_byte",
+                            "taut_buf_push_str" => "__tn_buf_push_str",
+                            "taut_buf_push_slice" => "__tn_buf_push_slice",
+                            "taut_bytes_get" => "__tn_bytes_get",
+                            "taut_bytes_len" => "__tn_bytes_len",
                             _ => csym,
                         };
                         self.code.push_str(&format!(

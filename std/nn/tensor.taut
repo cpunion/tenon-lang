@@ -179,6 +179,25 @@ pub pure fn sgd_step(
     }
 }
 
+/// 256-bit `Float32x8` SIMD FMA dot product over packed `List[Float32]` vectors (zero heap allocs in AOT).
+pub pure fn dot_f32_simd(a List[Float32], b List[Float32]) Float32 {
+    let na = len(a)
+    let nb = len(b)
+    let n = if na < nb { na } else { nb }
+    var acc = simd_f32x8_splat(0.0 as Float32)
+    var i = 0
+    while i + 8 <= n {
+        acc = simd_f32x8_fma(simd_f32x8_load(a, i), simd_f32x8_load(b, i), acc)
+        i += 8
+    }
+    var sum = simd_f32x8_reduce_sum(acc)
+    while i < n {
+        sum = sum + a[i] * b[i]
+        i += 1
+    }
+    sum
+}
+
 /// Verified decoupled AdamW parameter step (`eps: PosFloat` statically proves denominator `> 0.0`).
 pub pure fn adamw_step(
     inout param List[Float],

@@ -1359,7 +1359,7 @@ int64_t taut_list_push(int64_t ptr, int64_t val) {
     }
     int64_t new_cap = (old_len >= obj->cap) ? (obj->cap * 2) : (old_len + 4);
     if (new_cap < old_len + 1) new_cap = old_len + 1;
-    if (new_cap < 4) new_cap = 4;
+    if (new_cap < 8) new_cap = 8;
     if (can_realloc) {
         TautObj* grown = (TautObj*)realloc(obj, sizeof(TautObj) + (size_t)new_cap * sizeof(int64_t));
         if (!grown) abort();

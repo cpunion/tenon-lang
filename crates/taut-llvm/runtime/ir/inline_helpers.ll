@@ -261,3 +261,137 @@ ret1:
 ret0:
   ret i64 0
 }
+
+define internal i64 @__tn_bytes_len(i64 %b) alwaysinline {
+entry:
+  %nz = icmp ne i64 %b, 0
+  br i1 %nz, label %ok, label %z
+ok:
+  %obj = inttoptr i64 %b to ptr
+  %lp = getelementptr inbounds i8, ptr %obj, i64 16
+  %len = load i64, ptr %lp, align 8, !tbaa !8
+  ret i64 %len
+z:
+  ret i64 0
+}
+
+define internal i64 @__tn_bytes_get(i64 %b, i64 %idx) alwaysinline {
+entry:
+  %nz = icmp ne i64 %b, 0
+  br i1 %nz, label %chk, label %oob
+chk:
+  %obj = inttoptr i64 %b to ptr
+  %lp = getelementptr inbounds i8, ptr %obj, i64 16
+  %len = load i64, ptr %lp, align 8, !tbaa !8
+  %ok = icmp ult i64 %idx, %len
+  br i1 %ok, label %inb, label %oob
+inb:
+  %base = getelementptr inbounds i8, ptr %obj, i64 40
+  %bp = getelementptr inbounds i8, ptr %base, i64 %idx
+  %v = load i8, ptr %bp, align 1, !tbaa !10
+  %ext = zext i8 %v to i64
+  ret i64 %ext
+oob:
+  ret i64 0
+}
+
+define internal i64 @__tn_bytes_set(i64 %b, i64 %idx, i64 %val) alwaysinline {
+entry:
+  %nz = icmp ne i64 %b, 0
+  %ge0 = icmp sge i64 %idx, 0
+  %pre = and i1 %nz, %ge0
+  br i1 %pre, label %do, label %retb
+do:
+  %u = call i64 @__tn_rc_ensure_unique(i64 %b)
+  %obj = inttoptr i64 %u to ptr
+  %lp = getelementptr inbounds i8, ptr %obj, i64 16
+  %len = load i64, ptr %lp, align 8, !tbaa !8
+  %ok = icmp ult i64 %idx, %len
+  br i1 %ok, label %st, label %retu
+st:
+  %base = getelementptr inbounds i8, ptr %obj, i64 40
+  %bp = getelementptr inbounds i8, ptr %base, i64 %idx
+  %v8 = trunc i64 %val to i8
+  store i8 %v8, ptr %bp, align 1, !tbaa !10
+  ret i64 %u
+retu:
+  ret i64 %u
+retb:
+  ret i64 %b
+}
+
+define internal i64 @__tn_buf_push_str(i64 %h, i64 %s) alwaysinline {
+entry:
+  %hnz = icmp ne i64 %h, 0
+  %snz = icmp ne i64 %s, 0
+  %both = and i1 %hnz, %snz
+  br i1 %both, label %chk, label %ret0
+chk:
+  %sobj = inttoptr i64 %s to ptr
+  %slp = getelementptr inbounds i8, ptr %sobj, i64 16
+  %n = load i64, ptr %slp, align 8, !tbaa !8
+  %bp = inttoptr i64 %h to ptr
+  %lp = getelementptr inbounds i8, ptr %bp, i64 8
+  %len = load i64, ptr %lp, align 8
+  %hasn = icmp sgt i64 %n, 0
+  br i1 %hasn, label %chk_cap, label %retlen
+chk_cap:
+  %cp = getelementptr inbounds i8, ptr %bp, i64 16
+  %cap = load i64, ptr %cp, align 8
+  %nlen = add nuw i64 %len, %n
+  %ok = icmp ule i64 %nlen, %cap
+  br i1 %ok, label %fast, label %slow
+fast:
+  %dp = load ptr, ptr %bp, align 8
+  %dst = getelementptr inbounds i8, ptr %dp, i64 %len
+  %src = getelementptr inbounds i8, ptr %sobj, i64 40
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)
+  store i64 %nlen, ptr %lp, align 8
+  ret i64 %nlen
+slow:
+  %r = tail call i64 @taut_buf_push_str(i64 %h, i64 %s)
+  ret i64 %r
+retlen:
+  ret i64 %len
+ret0:
+  ret i64 0
+}
+
+define internal i64 @__tn_buf_push_slice(i64 %h, i64 %s, i64 %start, i64 %end) alwaysinline {
+entry:
+  %hnz = icmp ne i64 %h, 0
+  %snz = icmp ne i64 %s, 0
+  %ge0 = icmp sge i64 %start, 0
+  %lt = icmp slt i64 %start, %end
+  %a0 = and i1 %hnz, %snz
+  %a1 = and i1 %ge0, %lt
+  %pre = and i1 %a0, %a1
+  br i1 %pre, label %chk, label %slow
+chk:
+  %sobj = inttoptr i64 %s to ptr
+  %slp = getelementptr inbounds i8, ptr %sobj, i64 16
+  %slen = load i64, ptr %slp, align 8, !tbaa !8
+  %eok = icmp ule i64 %end, %slen
+  br i1 %eok, label %chk_cap, label %slow
+chk_cap:
+  %n = sub nuw i64 %end, %start
+  %bp = inttoptr i64 %h to ptr
+  %lp = getelementptr inbounds i8, ptr %bp, i64 8
+  %cp = getelementptr inbounds i8, ptr %bp, i64 16
+  %len = load i64, ptr %lp, align 8
+  %cap = load i64, ptr %cp, align 8
+  %nlen = add nuw i64 %len, %n
+  %ok = icmp ule i64 %nlen, %cap
+  br i1 %ok, label %fast, label %slow
+fast:
+  %dp = load ptr, ptr %bp, align 8
+  %dst = getelementptr inbounds i8, ptr %dp, i64 %len
+  %base = getelementptr inbounds i8, ptr %sobj, i64 40
+  %src = getelementptr inbounds i8, ptr %base, i64 %start
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)
+  store i64 %nlen, ptr %lp, align 8
+  ret i64 %nlen
+slow:
+  %r = tail call i64 @taut_buf_push_slice(i64 %h, i64 %s, i64 %start, i64 %end)
+  ret i64 %r
+}

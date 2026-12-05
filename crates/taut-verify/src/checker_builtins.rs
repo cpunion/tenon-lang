@@ -85,6 +85,7 @@ pub(crate) const BUILTIN_SIGS: &[BuiltinSig] = &[
     // 4 O(n) Byte buffer primitives (pure)
     BuiltinSig { name: "buf_new", arity: 0, is_pure: true, allocates: true, param_types: &[], ret_type: "Int" },
     BuiltinSig { name: "buf_push_str", arity: 2, is_pure: true, allocates: true, param_types: &["Int", "Text"], ret_type: "Int" },
+    BuiltinSig { name: "buf_push_slice", arity: 4, is_pure: true, allocates: false, param_types: &["Int", "Text", "AnyInt", "AnyInt"], ret_type: "Int" },
     BuiltinSig { name: "buf_push_byte", arity: 2, is_pure: true, allocates: true, param_types: &["Int", "Int"], ret_type: "Int" },
     BuiltinSig { name: "buf_finish", arity: 1, is_pure: true, allocates: true, param_types: &["Int"], ret_type: "Text" },
     // 10 Minimal OS / I/O / FS / Process syscalls (impure)

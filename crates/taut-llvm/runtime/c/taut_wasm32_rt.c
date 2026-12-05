@@ -474,6 +474,21 @@ int64_t taut_buf_push_str(int64_t h, int64_t s) {
     b->len += n;
     return (int64_t)b->len;
 }
+int64_t taut_buf_push_slice(int64_t h, int64_t s, int64_t start, int64_t end) {
+    if (h == 0 || s == 0) return 0;
+    TautBuf* b = (TautBuf*)(uintptr_t)h;
+    TautObj* hdr = (TautObj*)(uintptr_t)s;
+    int64_t slen = hdr->len;
+    int64_t st = start < 0 ? 0 : (start > slen ? slen : start);
+    int64_t en = end < 0 ? 0 : (end > slen ? slen : end);
+    if (en > st) {
+        size_t n = (size_t)(en - st);
+        if (b->len + n > b->cap) wasm_buf_grow(b, b->len + n);
+        memcpy(b->data + b->len, (const uint8_t*)hdr->fields + st, n);
+        b->len += n;
+    }
+    return (int64_t)b->len;
+}
 int64_t taut_buf_push_byte(int64_t h, int64_t bv) {
     if (h == 0) return 0;
     TautBuf* b = (TautBuf*)(uintptr_t)h;
