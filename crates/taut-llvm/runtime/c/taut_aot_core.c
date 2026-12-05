@@ -445,7 +445,9 @@ int64_t taut_flat_pod_list_filled(int64_t len, int64_t elem_bytes, const void* i
     int64_t n = len < 0 ? 0 : len;
     int64_t total_bytes = n * elem_bytes;
     int64_t words = (total_bytes + 7) / 8;
-    if (words < 4) words = 4;
+    int64_t min_words = (4 * elem_bytes + 7) / 8;
+    if (min_words < 4) min_words = 4;
+    if (words < min_words) words = min_words;
     TautObj* fresh = taut_rc_alloc_raw(21, n, words);
     uint8_t* dst = (uint8_t*)(fresh->fields + 3);
     if (init_ptr == NULL) {

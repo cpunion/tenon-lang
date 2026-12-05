@@ -2942,11 +2942,9 @@ pub extern "C" fn taut_simd_f64x4_dot(a: i64, b: i64) -> i64 {
     unsafe {
         let pa = fields_ptr(a as *mut ObjHeader) as *const f64;
         let pb = fields_ptr(b as *mut ObjHeader) as *const f64;
-        let mut s = 0.0f64;
-        for i in 0..4 {
-            s += *pa.add(i) * *pb.add(i);
-        }
-        s.to_bits() as i64
+        let s0 = (*pa.add(2)).mul_add(*pb.add(2), *pa * *pb);
+        let s1 = (*pa.add(3)).mul_add(*pb.add(3), *pa.add(1) * *pb.add(1));
+        (s0 + s1).to_bits() as i64
     }
 }
 

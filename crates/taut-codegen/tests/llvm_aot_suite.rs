@@ -10492,3 +10492,134 @@ pub fn main() Int {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn llvm_aot_flat_pod_push_loop_register_cache_and_simd_fma() {
+    let src = r#"
+pub record Pair {
+    a Int
+    b Int
+}
+
+pub fn push_zero_iters() Int {
+    var xs List[Pair] = []
+    var i = 0
+    while i < 0 {
+        xs = push(xs, Pair { a = i, b = i + 1 })
+        i += 1
+    }
+    len(xs)
+}
+
+pub fn push_multi_grow(n Int) Int {
+    var xs List[Pair] = [Pair { a = 10, b = 20 }]
+    var i = 0
+    while i < n {
+        if (i & 1) == 0 {
+            xs = push(xs, Pair { a = i, b = i * 3 + 1 })
+        }
+        i += 1
+    }
+    var sum = len(xs) * 1000
+    var j = 0
+    while j < len(xs) {
+        let p = xs[j]
+        sum += p.a + p.b
+        j += 1
+    }
+    sum
+}
+
+pub fn push_with_cond_read(n Int) Int {
+    var xs List[Pair] = []
+    while len(xs) < n {
+        let k = len(xs)
+        xs = push(xs, Pair { a = k, b = k + 2 })
+    }
+    var sum = 0
+    var j = 0
+    while j < len(xs) {
+        sum += xs[j].a + xs[j].b
+        j += 1
+    }
+    sum
+}
+
+pub fn simd_dot_check() Int {
+    let a = simd_f64x4_new(1.5, 2.5, 3.5, 4.5)
+    let b = simd_f64x4_new(2.0, 4.0, 6.0, 8.0)
+    let d = simd_f64x4_dot(a, b)
+    (d * 10.0) as Int
+}
+
+pub fn main() Int {
+    push_zero_iters() + push_multi_grow(200) + push_with_cond_read(20) + simd_dot_check()
+}
+"#;
+    let prog = parse(src).expect("parse flat pod register cache + simd fma test");
+    let rep = taut_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    let mut opts = BuildOptions {
+        opt_level: "O3".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let ir = emit_llvm_ir_with_build_options(&prog, &opts).expect("emit LLVM IR");
+
+    let grow_start = ir.find("@taut_fn_push_multi_grow(").expect("push_multi_grow IR");
+    let grow_body = &ir[grow_start..grow_start + ir[grow_start..].find("\n}\n").unwrap()];
+    assert!(
+        grow_body.contains("%fpod_len_") && grow_body.contains("%fpod_cap_"),
+        "expected loop-level (len, cap) register cache in push_multi_grow:\n{}",
+        grow_body
+    );
+
+    let read_start = ir.find("@taut_fn_push_with_cond_read(").expect("push_with_cond_read IR");
+    let read_body = &ir[read_start..read_start + ir[read_start..].find("\n}\n").unwrap()];
+    assert!(
+        !read_body.contains("%fpod_len_"),
+        "must NOT cache len across loop when cond/body reads len(xs):\n{}",
+        read_body
+    );
+
+    let dot_start = ir.find("@taut_fn_simd_dot_check(").expect("simd_dot_check IR");
+    let dot_body = &ir[dot_start..dot_start + ir[dot_start..].find("\n}\n").unwrap()];
+    assert!(
+        dot_body.contains("@llvm.fma.v2f64"),
+        "expected FMA intrinsic @llvm.fma.v2f64 in simd_dot_check:\n{}",
+        dot_body
+    );
+
+    let aot_bin = std::env::temp_dir().join(format!(
+        "taut_a2_fpod_cache_fma_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let (_, run) = compile_and_run_for_test(&prog, &aot_bin, &opts).expect("AOT compile+run");
+    let _ = fs::remove_file(&aot_bin);
+    let out = String::from_utf8_lossy(&run.stdout);
+    // Expected:
+    // push_zero_iters() = 0
+    // push_multi_grow(200): 1 initial (10+20=30) + 100 even i in {0,2,...,198}:
+    //   len = 101 => len*1000 = 101000
+    //   sum_{k=0..99} (2k + 6k + 1) = 8*(99*100/2) + 100 = 39600 + 100 = 39700
+    //   total = 101000 + 30 + 39700 = 140730
+    // push_with_cond_read(20): sum_{k=0..19} (2k + 2) = 2*190 + 40 = 420
+    // simd_dot_check(): (1.5*2 + 2.5*4 + 3.5*6 + 4.5*8)*10 = (3+10+21+36)*10 = 700
+    // grand total = 0 + 140730 + 420 + 700 = 141850
+    assert!(
+        run.status.success()
+            && out.contains("main() => 141850")
+            && out.contains("cow_clones=0")
+            && out.contains("live_objects=0"),
+        "flat pod register cache + simd fma test failed: status={:?} stdout={} stderr={}",
+        run.status,
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+

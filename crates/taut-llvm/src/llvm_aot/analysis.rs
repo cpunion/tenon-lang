@@ -34,7 +34,7 @@ fn is_fresh_alloc_expr(
     }
 }
 
-fn count_ident_occurrences_expr(e: &Expr, name: &str) -> usize {
+pub(super) fn count_ident_occurrences_expr(e: &Expr, name: &str) -> usize {
     match &e.kind {
         ExprKind::Ident(s) => usize::from(s == name),
         ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => 0,
@@ -1294,6 +1294,181 @@ pub(super) fn collect_loop_index_mutated_targets(
     if let Some(t) = &blk.tail {
         visit_expr(t, vars, fields);
     }
+}
+
+fn expr_has_no_return_or_break(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Ident(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_) => true,
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TryCast { expr: inner, .. }
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::Await(inner)
+        | ExprKind::Field { target: inner, .. }
+        | ExprKind::TupleIndex { target: inner, .. } => expr_has_no_return_or_break(inner),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index { target: left, index: right } => {
+            expr_has_no_return_or_break(left) && expr_has_no_return_or_break(right)
+        }
+        ExprKind::Call { callee, args } => {
+            expr_has_no_return_or_break(callee)
+                && args.iter().all(|a| expr_has_no_return_or_break(&a.value))
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            fields.iter().all(|(_, v)| expr_has_no_return_or_break(v))
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => es.iter().all(expr_has_no_return_or_break),
+        ExprKind::If { cond, then_block, else_branch } => {
+            expr_has_no_return_or_break(cond)
+                && block_has_no_return_or_break(then_block)
+                && else_branch.as_deref().is_none_or(expr_has_no_return_or_break)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_has_no_return_or_break(scrutinee)
+                && arms.iter().all(|a| {
+                    a.guard.as_ref().is_none_or(expr_has_no_return_or_break)
+                        && expr_has_no_return_or_break(&a.body)
+                })
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => block_has_no_return_or_break(b),
+        _ => false,
+    }
+}
+
+fn block_has_no_return_or_break(blk: &Block) -> bool {
+    blk.stmts.iter().all(|s| match s {
+        Stmt::Return { .. } | Stmt::Break { .. } => false,
+        Stmt::Continue { .. } => true,
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::Expr { expr: value, .. }
+        | Stmt::Assert { cond: value, .. } => expr_has_no_return_or_break(value),
+        Stmt::Assign { target, value, .. } => {
+            expr_has_no_return_or_break(target) && expr_has_no_return_or_break(value)
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_has_no_return_or_break(cond) && block_has_no_return_or_break(body)
+        }
+        Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
+            block_has_no_return_or_break(body)
+        }
+        Stmt::For { .. } | Stmt::Defer { .. } | Stmt::Ghost { .. } => false,
+    }) && blk.tail.as_deref().is_none_or(expr_has_no_return_or_break)
+}
+
+/// Returns whether `blk` uses `name` EXCLUSIVELY in direct flat-POD push statements
+/// `name = push(name, RecordLit { ... })` (at least once, with zero other reads/writes of `name`
+/// and zero `return`/`break` exits anywhere in `blk`).
+pub(super) fn block_only_pushes_pod_record_lit(blk: &Block, name: &str) -> bool {
+    fn visit_block(blk: &Block, name: &str, saw_push: &mut bool) -> bool {
+        for s in &blk.stmts {
+            match s {
+                Stmt::Return { .. } | Stmt::Break { .. } => return false,
+                Stmt::Continue { .. } => {}
+                Stmt::Let { name: ln, value, .. } => {
+                    if ln == name
+                        || count_ident_occurrences_expr(value, name) != 0
+                        || !expr_has_no_return_or_break(value)
+                    {
+                        return false;
+                    }
+                }
+                Stmt::Assign { target, op, value, .. } => {
+                    if *op == AssignOp::Set {
+                        if let ExprKind::Ident(vn) = &target.kind {
+                            if vn == name {
+                                if let ExprKind::Call { callee, args } = &value.kind {
+                                    if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
+                                        && args.len() == 2
+                                        && matches!(&args[0].value.kind, ExprKind::Ident(s) if s == name)
+                                        && matches!(&args[1].value.kind, ExprKind::RecordLit { .. })
+                                        && count_ident_occurrences_expr(&args[1].value, name) == 0
+                                        && expr_has_no_return_or_break(&args[1].value)
+                                    {
+                                        *saw_push = true;
+                                        continue;
+                                    }
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                    if count_ident_occurrences_expr(target, name) != 0
+                        || count_ident_occurrences_expr(value, name) != 0
+                        || !expr_has_no_return_or_break(target)
+                        || !expr_has_no_return_or_break(value)
+                    {
+                        return false;
+                    }
+                }
+                Stmt::Assert { cond, .. } => {
+                    if count_ident_occurrences_expr(cond, name) != 0
+                        || !expr_has_no_return_or_break(cond)
+                    {
+                        return false;
+                    }
+                }
+                Stmt::Expr { expr, .. } => {
+                    if !visit_expr(expr, name, saw_push) {
+                        return false;
+                    }
+                }
+                Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
+                    if !visit_block(body, name, saw_push) {
+                        return false;
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    if count_ident_occurrences_expr(cond, name) != 0
+                        || !expr_has_no_return_or_break(cond)
+                        || !visit_block(body, name, saw_push)
+                    {
+                        return false;
+                    }
+                }
+                Stmt::LetTuple { .. } | Stmt::For { .. } | Stmt::Defer { .. } | Stmt::Ghost { .. } => {
+                    return false;
+                }
+            }
+        }
+        if let Some(t) = &blk.tail {
+            if !visit_expr(t, name, saw_push) {
+                return false;
+            }
+        }
+        true
+    }
+    fn visit_expr(e: &Expr, name: &str, saw_push: &mut bool) -> bool {
+        match &e.kind {
+            ExprKind::If { cond, then_block, else_branch } => {
+                count_ident_occurrences_expr(cond, name) == 0
+                    && expr_has_no_return_or_break(cond)
+                    && visit_block(then_block, name, saw_push)
+                    && else_branch.as_deref().is_none_or(|eb| visit_expr(eb, name, saw_push))
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => visit_block(b, name, saw_push),
+            ExprKind::Match { scrutinee, arms } => {
+                count_ident_occurrences_expr(scrutinee, name) == 0
+                    && expr_has_no_return_or_break(scrutinee)
+                    && arms.iter().all(|a| {
+                        a.guard.as_ref().is_none_or(|g| {
+                            count_ident_occurrences_expr(g, name) == 0
+                                && expr_has_no_return_or_break(g)
+                        }) && visit_expr(&a.body, name, saw_push)
+                    })
+            }
+            _ => {
+                count_ident_occurrences_expr(e, name) == 0
+                    && expr_has_no_return_or_break(e)
+            }
+        }
+    }
+    let mut saw_push = false;
+    visit_block(blk, name, &mut saw_push) && saw_push
 }
 
 pub(super) fn is_owner_field_expr(e: &Expr, owner: &str, field: &str) -> bool {

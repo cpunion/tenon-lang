@@ -77,6 +77,8 @@ impl<'a> LlvmFnGen<'a> {
             borrowed_rc_vars: BTreeSet::new(),
             always_unique_vars: BTreeSet::new(),
             fresh_heap_unique_vars: BTreeSet::new(),
+            known_flat_pod_list_vars: BTreeSet::new(),
+            flat_pod_push_cache: BTreeMap::new(),
             always_unique_fields: BTreeSet::new(),
             pending_inout_unique_hoists: BTreeMap::new(),
             stack_promoted_locals: BTreeSet::new(),
@@ -133,6 +135,7 @@ impl<'a> LlvmFnGen<'a> {
             var_types: self.var_types.clone(),
             owned_rc_vars: self.owned_rc_vars.clone(),
             borrowed_rc_vars: self.borrowed_rc_vars.clone(),
+            known_flat_pod_list_vars: self.known_flat_pod_list_vars.clone(),
             stack_record_allocas: self.stack_record_allocas.clone(),
             stack_cstruct_allocas: self.stack_cstruct_allocas.clone(),
         }
@@ -143,6 +146,7 @@ impl<'a> LlvmFnGen<'a> {
         self.var_types = saved.var_types;
         self.owned_rc_vars = saved.owned_rc_vars;
         self.borrowed_rc_vars = saved.borrowed_rc_vars;
+        self.known_flat_pod_list_vars = saved.known_flat_pod_list_vars;
         self.stack_record_allocas = saved.stack_record_allocas;
         self.stack_cstruct_allocas = saved.stack_cstruct_allocas;
     }
@@ -2976,17 +2980,19 @@ impl<'a> LlvmFnGen<'a> {
             "simd_f64x4_dot" if args.len() == 2 => {
                 let va = self.lower_simd_vec_reg(&args[0].value, "<4 x double>", 32, &mut temps)?;
                 let vb = self.lower_simd_vec_reg(&args[1].value, "<4 x double>", 32, &mut temps)?;
-                let prod = self.fresh_tmp();
-                let lo = self.fresh_tmp();
-                let hi = self.fresh_tmp();
+                let a0 = self.fresh_tmp();
+                let a1 = self.fresh_tmp();
+                let b0 = self.fresh_tmp();
+                let b1 = self.fresh_tmp();
+                let p0 = self.fresh_tmp();
                 let p2 = self.fresh_tmp();
                 let e0 = self.fresh_tmp();
                 let e1 = self.fresh_tmp();
                 let sum = self.fresh_tmp();
                 let b = self.fresh_tmp();
                 self.code.push_str(&format!(
-                    "  {} = fmul <4 x double> {}, {}\n  {} = shufflevector <4 x double> {}, <4 x double> poison, <2 x i32> <i32 0, i32 1>\n  {} = shufflevector <4 x double> {}, <4 x double> poison, <2 x i32> <i32 2, i32 3>\n  {} = fadd <2 x double> {}, {}\n  {} = extractelement <2 x double> {}, i32 0\n  {} = extractelement <2 x double> {}, i32 1\n  {} = fadd double {}, {}\n  {} = bitcast double {} to i64\n",
-                    prod, va, vb, lo, prod, hi, prod, p2, lo, hi, e0, p2, e1, p2, sum, e0, e1, b, sum
+                    "  {} = shufflevector <4 x double> {}, <4 x double> poison, <2 x i32> <i32 0, i32 1>\n  {} = shufflevector <4 x double> {}, <4 x double> poison, <2 x i32> <i32 2, i32 3>\n  {} = shufflevector <4 x double> {}, <4 x double> poison, <2 x i32> <i32 0, i32 1>\n  {} = shufflevector <4 x double> {}, <4 x double> poison, <2 x i32> <i32 2, i32 3>\n  {} = fmul <2 x double> {}, {}\n  {} = call <2 x double> @llvm.fma.v2f64(<2 x double> {}, <2 x double> {}, <2 x double> {})\n  {} = extractelement <2 x double> {}, i32 0\n  {} = extractelement <2 x double> {}, i32 1\n  {} = fadd double {}, {}\n  {} = bitcast double {} to i64\n",
+                    a0, va, a1, va, b0, vb, b1, vb, p0, a0, b0, p2, a1, b1, p0, e0, p2, e1, p2, sum, e0, e1, b, sum
                 ));
                 b
             }
@@ -4236,6 +4242,8 @@ impl<'a> LlvmFnGen<'a> {
             self.records,
         );
         self.fresh_heap_unique_vars = uniq_vars.clone();
+        self.known_flat_pod_list_vars.clear();
+        self.flat_pod_push_cache.clear();
         self.always_unique_vars = uniq_vars;
         self.always_unique_fields = uniq_fields;
         self.pending_inout_unique_hoists.clear();
@@ -4413,6 +4421,8 @@ impl<'a> LlvmFnGen<'a> {
             self.records,
         );
         self.fresh_heap_unique_vars = uniq_vars.clone();
+        self.known_flat_pod_list_vars.clear();
+        self.flat_pod_push_cache.clear();
         self.always_unique_vars = uniq_vars;
         self.always_unique_fields = uniq_fields;
         self.pending_inout_unique_hoists.clear();
@@ -4499,6 +4509,8 @@ impl<'a> LlvmFnGen<'a> {
             self.records,
         );
         self.fresh_heap_unique_vars = uniq_vars.clone();
+        self.known_flat_pod_list_vars.clear();
+        self.flat_pod_push_cache.clear();
         self.always_unique_vars = uniq_vars;
         self.always_unique_fields = uniq_fields;
         self.pending_inout_unique_hoists.clear();

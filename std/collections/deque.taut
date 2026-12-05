@@ -144,6 +144,10 @@ impl[T] Deque[T] {
     @inline
     pub pure fn push_back(inout self, item T) {
         if self.count >= self.cap {
+            if self.cap >= 4611686018427387904 || self.count >= 4611686018427387904 {
+                panic("deque capacity overflow")
+                return
+            }
             let next_cap = if self.cap == 0 { self.init_cap } else { self.cap * 2 }
             mutate self {
                 self.buf = deque_grow_push_back_buf(self.buf, self.head, self.count, next_cap, item)
@@ -164,6 +168,10 @@ impl[T] Deque[T] {
     @inline
     pub pure fn push_front(inout self, item T) {
         if self.count >= self.cap {
+            if self.cap >= 4611686018427387904 || self.count >= 4611686018427387904 {
+                panic("deque capacity overflow")
+                return
+            }
             let next_cap = if self.cap == 0 { self.init_cap } else { self.cap * 2 }
             let nh = if self.cap == 0 { 0 } else { next_cap - 1 }
             mutate self {
@@ -185,7 +193,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_front(inout self) Option[T] {
-        if self.count <= 0 {
+        if self.count == 0 {
             return None
         }
         let item = self.buf[self.head]
@@ -200,7 +208,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_back(inout self) Option[T] {
-        if self.count <= 0 {
+        if self.count == 0 {
             return None
         }
         let back_idx = (self.head + self.count - 1) & self.mask
@@ -214,7 +222,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_front_or(inout self, fallback T) T {
-        if self.count <= 0 {
+        if self.count == 0 {
             return fallback
         }
         let item = self.buf[self.head]
@@ -229,7 +237,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn pop_back_or(inout self, fallback T) T {
-        if self.count <= 0 {
+        if self.count == 0 {
             return fallback
         }
         let back_idx = (self.head + self.count - 1) & self.mask
@@ -243,7 +251,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn front_or(self, fallback T) T {
-        if self.count <= 0 {
+        if self.count == 0 {
             return fallback
         }
         self.buf[self.head]
@@ -251,7 +259,7 @@ impl[T] Deque[T] {
 
     @inline
     pub pure fn back_or(self, fallback T) T {
-        if self.count <= 0 {
+        if self.count == 0 {
             return fallback
         }
         let idx = (self.head + self.count - 1) & self.mask
