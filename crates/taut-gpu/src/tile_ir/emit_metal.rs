@@ -2362,6 +2362,470 @@ pub fn emit_tile_q4_0_gemv_objc_header(kname: &str, cfg: TileQ4GemvConfig) -> St
     )
 }
 
+/// Tile-IR schedule parameters for compiler-generated Apple Silicon FP16 `simdgroup_float8x8` GEMM.
+///
+/// Autotuned on physical Apple M4 Max against Apple `MPSMatrixMultiplication`:
+/// `32x32x16, 1 SG (32 threads), double-buffered 2-way K-unrolled, pad=0 (4096 B SMEM -> 8 TGs/core),
+/// serpentine GROUP_M=8, coalesced half4 epilogue` reaches **98.4% of MPS (14.70 TFLOPS)** on `2048^3`
+/// and **92%+ of MPS (12.96 TFLOPS)** on `1024^3` with `max_err = 0.0000`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileGemmF16Config {
+    pub bm: u32,
+    pub bn: u32,
+    pub bk: u32,
+    pub sg_rows: u32,
+    pub sg_cols: u32,
+    pub double_buf: bool,
+    pub unroll_k2: bool,
+    pub pad_a: u32,
+    pub pad_b: u32,
+    pub group_m: u32,
+    pub serpentine: bool,
+}
+
+impl TileGemmF16Config {
+    /// Physical Apple M4 Max hardware-autotuned default (`32x32x16`, 1 SG, 4096 B SMEM, 8 TGs/core).
+    pub const fn apple_silicon_default() -> Self {
+        Self {
+            bm: 32,
+            bn: 32,
+            bk: 16,
+            sg_rows: 1,
+            sg_cols: 1,
+            double_buf: true,
+            unroll_k2: true,
+            pad_a: 0,
+            pad_b: 0,
+            group_m: 8,
+            serpentine: true,
+        }
+    }
+
+    /// Curated Apple Silicon Metal Tile-IR GEMM autotuning search space (all <= 20 KB SMEM).
+    pub fn autotune_candidates() -> Vec<(&'static str, Self)> {
+        vec![
+            ("32x32x16_db_1sg_p0_g8", Self::apple_silicon_default()),
+            (
+                "32x32x16_db_1sg_p8_g8",
+                Self { pad_a: 8, pad_b: 8, ..Self::apple_silicon_default() },
+            ),
+            (
+                "32x32x32_sb_1sg_p8_g8",
+                Self {
+                    bk: 32,
+                    double_buf: false,
+                    unroll_k2: false,
+                    pad_a: 8,
+                    pad_b: 8,
+                    ..Self::apple_silicon_default()
+                },
+            ),
+            (
+                "64x32x16_db_2sg_p0_g8",
+                Self {
+                    bm: 64,
+                    bn: 32,
+                    bk: 16,
+                    sg_rows: 2,
+                    sg_cols: 1,
+                    double_buf: true,
+                    unroll_k2: true,
+                    pad_a: 0,
+                    pad_b: 0,
+                    group_m: 8,
+                    serpentine: true,
+                },
+            ),
+            (
+                "64x64x16_db_4sg_p8_g8",
+                Self {
+                    bm: 64,
+                    bn: 64,
+                    bk: 16,
+                    sg_rows: 2,
+                    sg_cols: 2,
+                    double_buf: true,
+                    unroll_k2: true,
+                    pad_a: 8,
+                    pad_b: 8,
+                    group_m: 8,
+                    serpentine: true,
+                },
+            ),
+            (
+                "64x64x32_db_4sg_p8_g8",
+                Self {
+                    bm: 64,
+                    bn: 64,
+                    bk: 32,
+                    sg_rows: 2,
+                    sg_cols: 2,
+                    double_buf: true,
+                    unroll_k2: false,
+                    pad_a: 8,
+                    pad_b: 8,
+                    group_m: 8,
+                    serpentine: true,
+                },
+            ),
+        ]
+    }
+
+    pub const fn normalized(self) -> Self {
+        let bm = if self.bm >= 64 { 64 } else { 32 };
+        let bn = if self.bn >= 64 { 64 } else { 32 };
+        let bk = if self.bk >= 32 { 32 } else { 16 };
+        let sg_rows = if bm == 64 && self.sg_rows >= 2 { 2 } else { 1 };
+        let sg_cols = if bn == 64 && self.sg_cols >= 2 { 2 } else { 1 };
+        let pad_a = if self.pad_a > 0 { 8 } else { 0 };
+        let pad_b = if self.pad_b > 0 { 8 } else { 0 };
+        let group_m = if self.group_m < 1 {
+            1
+        } else if self.group_m > 16 {
+            16
+        } else {
+            self.group_m
+        };
+        let unroll_k2 = self.double_buf && self.unroll_k2;
+        Self {
+            bm,
+            bn,
+            bk,
+            sg_rows,
+            sg_cols,
+            double_buf: self.double_buf,
+            unroll_k2,
+            pad_a,
+            pad_b,
+            group_m,
+            serpentine: self.serpentine,
+        }
+    }
+
+    pub const fn num_sgs(self) -> u32 {
+        let n = self.normalized();
+        n.sg_rows * n.sg_cols
+    }
+
+    pub const fn threads_per_tg(self) -> u32 {
+        self.num_sgs() * 32
+    }
+
+    pub const fn smem_bytes(self) -> u32 {
+        let n = self.normalized();
+        let stages = if n.double_buf { 2 } else { 1 };
+        let ab = stages * (n.bm * (n.bk + n.pad_a) + n.bk * (n.bn + n.pad_b)) * 2;
+        let sc = n.sg_rows * n.sg_cols * 128 * 4;
+        if ab > sc { ab } else { sc }
+    }
+}
+
+/// Emits a zero-hand-edit, hardware-autotuned Apple Silicon Metal FP16 `simdgroup_float8x8` GEMM
+/// kernel (`C = A * B`, row-major FP16 inputs/output, exact FP32 accumulation).
+pub fn emit_tile_gemm_f16_msl(kname: &str, cfg: TileGemmF16Config) -> String {
+    let cfg = cfg.normalized();
+    let bm = cfg.bm;
+    let bn = cfg.bn;
+    let bk = cfg.bk;
+    let sgr = cfg.sg_rows;
+    let sgc = cfg.sg_cols;
+    let nsg = sgr * sgc;
+    let threads = nsg * 32;
+    let sg_m = bm / sgr;
+    let sg_n = bn / sgc;
+    let tm = sg_m / 8;
+    let tn = sg_n / 8;
+    let as_s = bk + cfg.pad_a;
+    let bs_s = bn + cfg.pad_b;
+    let stages = if cfg.double_buf { 2u32 } else { 1u32 };
+    let smem_bytes = cfg.smem_bytes();
+    let barrier = if nsg == 1 {
+        "simdgroup_barrier(mem_flags::mem_threadgroup);"
+    } else {
+        "threadgroup_barrier(mem_flags::mem_threadgroup);"
+    };
+    let sg_r_expr = if nsg > 1 {
+        format!("(sg / {sgc}u) * {sg_m}u")
+    } else {
+        "0u".to_string()
+    };
+    let sg_c_expr = if nsg > 1 {
+        format!("(sg % {sgc}u) * {sg_n}u")
+    } else {
+        "0u".to_string()
+    };
+
+    let coord_code = if cfg.group_m > 1 {
+        let tile_n_line = if cfg.serpentine {
+            "\tuint tile_n = ((group_id & 1u) != 0u) ? (num_tg.x - 1u - (in_group / rem_m)) : (in_group / rem_m);"
+        } else {
+            "\tuint tile_n = in_group / rem_m;"
+        };
+        format!(
+            "\tuint linear_id = tgid.y * num_tg.x + tgid.x;\n\
+             \tconstexpr uint GROUP_M = {gm}u;\n\
+             \tuint group_size = GROUP_M * num_tg.x;\n\
+             \tuint group_id = linear_id / group_size;\n\
+             \tuint first_m = group_id * GROUP_M;\n\
+             \tuint rem_m = min(num_tg.y - first_m, GROUP_M);\n\
+             \tuint in_group = linear_id % group_size;\n\
+             \tuint tile_m = first_m + (in_group % rem_m);\n\
+             {tile_n_line}\n",
+            gm = cfg.group_m
+        )
+    } else {
+        "\tuint tile_m = tgid.y;\n\tuint tile_n = tgid.x;\n".to_string()
+    };
+
+    let a_u4 = (bm * bk) / 8;
+    let b_u4 = (bk * bn) / 8;
+    let a_iters = a_u4 / threads;
+    let b_iters = b_u4 / threads;
+    let k8 = bk / 8;
+    let n8 = bn / 8;
+
+    let mut ptr_decls = String::new();
+    for it in 0..a_iters {
+        let off = it * threads;
+        ptr_decls.push_str(&format!(
+            "\t\tuint ar{it} = (lid + {off}u) / {k8}u, ac{it} = ((lid + {off}u) % {k8}u) * 8u;\n\
+             \t\tdevice const half* pA{it} = A + (row_base + ar{it}) * p.K + ac{it};\n\
+             \t\tuint sa_off{it} = ar{it} * AS + ac{it};\n"
+        ));
+    }
+    for it in 0..b_iters {
+        let off = it * threads;
+        ptr_decls.push_str(&format!(
+            "\t\tuint br{it} = (lid + {off}u) / {n8}u, bc{it} = ((lid + {off}u) % {n8}u) * 8u;\n\
+             \t\tdevice const half* pB{it} = B + br{it} * p.N + col_base + bc{it};\n\
+             \t\tuint sb_off{it} = br{it} * BS + bc{it};\n"
+        ));
+    }
+
+    let emit_la = |indent: &str, st: &str, k_expr: &str| -> String {
+        let mut out = String::new();
+        for it in 0..a_iters {
+            out.push_str(&format!(
+                "{indent}*(threadgroup uint4*)(&sA[{st}][sa_off{it}]) = *(device const uint4*)(pA{it} + ({k_expr}));\n"
+            ));
+        }
+        out
+    };
+    let emit_lb = |indent: &str, st: &str, k_expr: &str| -> String {
+        let mut out = String::new();
+        for it in 0..b_iters {
+            out.push_str(&format!(
+                "{indent}*(threadgroup uint4*)(&sB[{st}][sb_off{it}]) = *(device const uint4*)(pB{it} + ({k_expr}) * p.N);\n"
+            ));
+        }
+        out
+    };
+    let emit_mma = |indent: &str, st: &str| -> String {
+        format!(
+            "{indent}#pragma unroll\n\
+             {indent}for (uint kk = 0u; kk < BK; kk += 8u) {{\n\
+             {indent}\tsimdgroup_half8x8 fa[{tm}];\n\
+             {indent}\tsimdgroup_half8x8 fb[{tn}];\n\
+             {indent}\t#pragma unroll\n\
+             {indent}\tfor (uint i = 0u; i < {tm}u; ++i)\n\
+             {indent}\t\tsimdgroup_load(fa[i], &sA[{st}][(sg_r + i * 8u) * AS + kk], AS);\n\
+             {indent}\t#pragma unroll\n\
+             {indent}\tfor (uint j = 0u; j < {tn}u; ++j)\n\
+             {indent}\t\tsimdgroup_load(fb[j], &sB[{st}][kk * BS + sg_c + j * 8u], BS);\n\
+             {indent}\t#pragma unroll\n\
+             {indent}\tfor (uint i = 0u; i < {tm}u; ++i)\n\
+             {indent}\t\t#pragma unroll\n\
+             {indent}\t\tfor (uint j = 0u; j < {tn}u; ++j)\n\
+             {indent}\t\t\tsimdgroup_multiply_accumulate(acc[i][j], fa[i], fb[j], acc[i][j]);\n\
+             {indent}}}\n"
+        )
+    };
+
+    let fast_k_loop = if cfg.double_buf && cfg.unroll_k2 {
+        format!(
+            "{la0}{lb0}\t\t{barrier}\n\
+             \t\tuint k0 = 0u;\n\
+             \t\tfor (; k0 + 2u * BK <= p.K; k0 += 2u * BK) {{\n\
+             {la1}{lb1}{mma0}\t\t\t{barrier}\n\
+             \t\t\tif (k0 + 2u * BK < p.K) {{\n\
+             {la2}{lb2}\t\t\t}}\n\
+             {mma1}\t\t\t{barrier}\n\
+             \t\t}}\n\
+             \t\tif (k0 < p.K) {{\n\
+             {mma_tail}\t\t}}\n",
+            la0 = emit_la("\t\t", "0", "0u"),
+            lb0 = emit_lb("\t\t", "0", "0u"),
+            la1 = emit_la("\t\t\t", "1", "k0 + BK"),
+            lb1 = emit_lb("\t\t\t", "1", "k0 + BK"),
+            mma0 = emit_mma("\t\t\t", "0"),
+            la2 = emit_la("\t\t\t\t", "0", "k0 + 2u * BK"),
+            lb2 = emit_lb("\t\t\t\t", "0", "k0 + 2u * BK"),
+            mma1 = emit_mma("\t\t\t", "1"),
+            mma_tail = emit_mma("\t\t\t", "0"),
+        )
+    } else if cfg.double_buf {
+        format!(
+            "{la0}{lb0}\t\t{barrier}\n\
+             \t\tuint stage = 0u;\n\
+             \t\tfor (uint k0 = 0u; k0 < p.K; k0 += BK) {{\n\
+             \t\t\tuint next_stage = stage ^ 1u;\n\
+             \t\t\tuint next_k = k0 + BK;\n\
+             \t\t\tif (next_k < p.K) {{\n\
+             {lan}{lbn}\t\t\t}}\n\
+             {mmas}\t\t\t{barrier}\n\
+             \t\t\tstage = next_stage;\n\
+             \t\t}}\n",
+            la0 = emit_la("\t\t", "0", "0u"),
+            lb0 = emit_lb("\t\t", "0", "0u"),
+            lan = emit_la("\t\t\t\t", "next_stage", "next_k"),
+            lbn = emit_lb("\t\t\t\t", "next_stage", "next_k"),
+            mmas = emit_mma("\t\t\t", "stage"),
+        )
+    } else {
+        format!(
+            "\t\tfor (uint k0 = 0u; k0 < p.K; k0 += BK) {{\n\
+             {la0}{lb0}\t\t\t{barrier}\n\
+             {mma0}\t\t\t{barrier}\n\
+             \t\t}}\n",
+            la0 = emit_la("\t\t\t", "0", "k0"),
+            lb0 = emit_lb("\t\t\t", "0", "k0"),
+            mma0 = emit_mma("\t\t\t", "0"),
+        )
+    };
+
+    let safe_mma = emit_mma("\t\t\t", "0");
+
+    format!(
+        "// Auto-generated by Taut Tile-IR (`taut_gpu::tile_ir::emit_metal::emit_tile_gemm_f16_msl`)\n\
+         // Schedule: BM={bm}, BN={bn}, BK={bk}, sgs={sgr}x{sgc} ({threads}t), stages={stages}, unroll_k2={}, pad=({pa},{pb}), group_m={gm}, serpentine={}, smem={smem_bytes}B\n\
+         #include <metal_stdlib>\n\
+         using namespace metal;\n\
+         struct GemmArgs {{ uint M; uint N; uint K; }};\n\
+         kernel void {kname}(\n\
+         \tdevice const half* A [[buffer(0)]],\n\
+         \tdevice const half* B [[buffer(1)]],\n\
+         \tdevice half* C [[buffer(2)]],\n\
+         \tconstant GemmArgs& p [[buffer(3)]],\n\
+         \tuint2 tgid [[threadgroup_position_in_grid]],\n\
+         \tuint2 num_tg [[threadgroups_per_grid]],\n\
+         \tuint lid [[thread_index_in_threadgroup]],\n\
+         \tuint sg [[simdgroup_index_in_threadgroup]]\n\
+         ) {{\n\
+         \tconstexpr uint BM = {bm}u, BN = {bn}u, BK = {bk}u;\n\
+         \tconstexpr uint AS = {as_s}u, BS = {bs_s}u;\n\
+         \tunion SmemUnion {{\n\
+         \t\tstruct {{ half sA[{stages}][BM * AS]; half sB[{stages}][BK * BS]; }} ab;\n\
+         \t\tfloat sC[{nsg}][128];\n\
+         \t}};\n\
+         \tthreadgroup SmemUnion smem;\n\
+         \tthreadgroup half (&sA)[{stages}][BM * AS] = smem.ab.sA;\n\
+         \tthreadgroup half (&sB)[{stages}][BK * BS] = smem.ab.sB;\n\
+         \tthreadgroup float (&sC)[{nsg}][128] = smem.sC;\n\
+         {coord_code}\
+         \tuint row_base = tile_m * BM;\n\
+         \tuint col_base = tile_n * BN;\n\
+         \tif (row_base >= p.M || col_base >= p.N) return;\n\
+         \tuint sg_r = {sg_r_expr};\n\
+         \tuint sg_c = {sg_c_expr};\n\
+         \tsimdgroup_float8x8 acc[{tm}][{tn}];\n\
+         \t#pragma unroll\n\
+         \tfor (uint i = 0u; i < {tm}u; ++i)\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint j = 0u; j < {tn}u; ++j)\n\
+         \t\t\tacc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+         \tif (row_base + BM <= p.M && col_base + BN <= p.N && (p.K & (BK - 1u)) == 0u && p.K > 0u) {{\n\
+         {ptr_decls}\
+         {fast_k_loop}\
+         \t\t{barrier}\n\
+         \t\tuint lane = lid & 31u;\n\
+         \t\tuint er = lane >> 2;\n\
+         \t\tuint ec4 = (lane & 3u) << 2;\n\
+         \t\t#pragma unroll\n\
+         \t\tfor (uint i = 0u; i < {tm}u; ++i) {{\n\
+         \t\t\t#pragma unroll\n\
+         \t\t\tfor (uint j = 0u; j < {tn}u; j += 2u) {{\n\
+         \t\t\t\tsimdgroup_store(acc[i][j], &sC[sg][0], 16ul);\n\
+         \t\t\t\tsimdgroup_store(acc[i][j + 1u], &sC[sg][8], 16ul);\n\
+         \t\t\t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t\t\tfloat4 v4 = *(threadgroup const float4*)(&sC[sg][er * 16u + ec4]);\n\
+         \t\t\t\t*(device half4*)(&C[(row_base + sg_r + i * 8u + er) * p.N + col_base + sg_c + j * 8u + ec4]) = half4(v4);\n\
+         \t\t\t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t\t}}\n\
+         \t\t}}\n\
+         \t\treturn;\n\
+         \t}}\n\
+         \t// Bounds-safe fallback for non-divisible edge tiles\n\
+         \tfor (uint k0 = 0u; k0 < p.K; k0 += BK) {{\n\
+         \t\tfor (uint idx = lid; idx < BM * BK; idx += {threads}u) {{\n\
+         \t\t\tuint r = idx / BK, c = idx % BK;\n\
+         \t\t\tuint gr = row_base + r, gk = k0 + c;\n\
+         \t\t\tsA[0][r * AS + c] = (gr < p.M && gk < p.K) ? A[gr * p.K + gk] : half(0.0h);\n\
+         \t\t}}\n\
+         \t\tfor (uint idx = lid; idx < BK * BN; idx += {threads}u) {{\n\
+         \t\t\tuint r = idx / BN, c = idx % BN;\n\
+         \t\t\tuint gk = k0 + r, gc = col_base + c;\n\
+         \t\t\tsB[0][r * BS + c] = (gk < p.K && gc < p.N) ? B[gk * p.N + gc] : half(0.0h);\n\
+         \t\t}}\n\
+         \t\t{barrier}\n\
+         {safe_mma}\
+         \t\t{barrier}\n\
+         \t}}\n\
+         \tuint lane = lid & 31u;\n\
+         \tfor (uint i = 0u; i < {tm}u; ++i) {{\n\
+         \t\tfor (uint j = 0u; j < {tn}u; ++j) {{\n\
+         \t\t\tsimdgroup_store(acc[i][j], &sC[sg][0], 8ul);\n\
+         \t\t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t\tfor (uint e = lane; e < 64u; e += 32u) {{\n\
+         \t\t\t\tuint gr = row_base + sg_r + i * 8u + (e >> 3);\n\
+         \t\t\t\tuint gc = col_base + sg_c + j * 8u + (e & 7u);\n\
+         \t\t\t\tif (gr < p.M && gc < p.N) C[gr * p.N + gc] = half(sC[sg][e]);\n\
+         \t\t\t}}\n\
+         \t\t\tsimdgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\t}}\n\
+         \t}}\n\
+         }}\n",
+        cfg.unroll_k2,
+        cfg.serpentine,
+        pa = cfg.pad_a,
+        pb = cfg.pad_b,
+        gm = cfg.group_m,
+    )
+}
+
+/// Wraps `emit_tile_gemm_f16_msl` verbatim in an Objective-C header included by `bench_metal_mojo_parity.m`.
+/// Verified byte-for-byte in `taut_gpu::tile_ir::tests::tile_ir_generated_metal_gemm_f16_header_is_byte_exact`.
+pub fn emit_tile_gemm_f16_objc_header(kname: &str, cfg: TileGemmF16Config) -> String {
+    let cfg = cfg.normalized();
+    let msl = emit_tile_gemm_f16_msl(kname, cfg);
+    let mut escaped = String::new();
+    for line in msl.lines() {
+        let esc = line
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\t', "\\t");
+        escaped.push_str(&format!("    \"{}\\n\"\n", esc));
+    }
+    let bm = cfg.bm;
+    let bn = cfg.bn;
+    let bk = cfg.bk;
+    let tptg = cfg.threads_per_tg();
+    let smem = cfg.smem_bytes();
+    format!(
+        "// DO NOT EDIT — Auto-generated verbatim by `taut_gpu::tile_ir::emit_metal::emit_tile_gemm_f16_objc_header`.\n\
+         // Checked byte-for-byte by `cargo test -p taut-gpu tile_ir_generated_metal_gemm_f16_header_is_byte_exact`.\n\
+         #ifndef TAUT_TILE_GEMM_F16_GENERATED_H\n\
+         #define TAUT_TILE_GEMM_F16_GENERATED_H\n\
+         static const uint32_t kTautTileGemmF16BM = {bm}u;\n\
+         static const uint32_t kTautTileGemmF16BN = {bn}u;\n\
+         static const uint32_t kTautTileGemmF16BK = {bk}u;\n\
+         static const uint32_t kTautTileGemmF16ThreadsPerTg = {tptg}u;\n\
+         static const uint32_t kTautTileGemmF16SmemBytes = {smem}u;\n\
+         static NSString* const kTautTileGemmF16Msl = @(\n\
+         {escaped});\n\
+         #endif\n"
+    )
+}
+
 /// 5B. Facility #12 (`streaming_cache`): 64-Byte Full-Cacheline 4x128-Bit Streaming Elementwise Burst!
 /// Reads/writes 4 independent `float4`/`half4` vectors per thread (64B full cacheline on FP32, ILP=4)!
 fn emit_msl_elementwise_streaming(

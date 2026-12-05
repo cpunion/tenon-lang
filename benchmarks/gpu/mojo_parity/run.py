@@ -23,11 +23,18 @@ SRC = HERE / "bench_metal_mojo_parity.m"
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run Mojo-parity Apple Metal GPU ceiling benchmark")
     ap.add_argument("--json", type=Path, help="Optional JSON output path")
+    ap.add_argument("--autotune", action="store_true", help="Run physical-hardware Tile-IR GEMM schedule autotuner first")
     args = ap.parse_args()
 
     if platform.system() != "Darwin":
         print("Skipping Metal Mojo-parity benchmark on non-macOS host.")
         return 0
+
+    if args.autotune:
+        at = subprocess.run([sys.executable, str(HERE / "autotune_metal_gemm.py")], check=False)
+        if at.returncode != 0:
+            return at.returncode
+        print()
 
     with tempfile.TemporaryDirectory(prefix="taut-metal-mojo-") as tmp:
         bin_path = Path(tmp) / "bench_metal_mojo_parity"
@@ -97,7 +104,7 @@ def main() -> int:
     print("| --- | --- | ---: | ---: | ---: | ---: |")
     for g in report["gemm_f16"]:
         print(
-            f"| FP16 `simdgroup_half8x8` GEMM | `{g['n']}x{g['n']}x{g['n']}` | "
+            f"| FP16 `simdgroup_float8x8` Tile-IR Autotuned GEMM (`tile_gemm_f16_generated.h`) | `{g['n']}x{g['n']}x{g['n']}` | "
             f"`{g['taut_ms']:.4f} ms` | MPS `{g['mps_ms']:.4f} ms` | "
             f"**`{g['taut_tflops']:.2f} TFLOPS`** (MPS `{g['mps_tflops']:.2f}`) | **`{g['pct_of_mps']:.1f}%` of MPS** (err `{g['max_err']:.4f}`) |"
         )
