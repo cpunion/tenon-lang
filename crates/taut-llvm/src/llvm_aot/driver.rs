@@ -130,8 +130,11 @@ pub fn compile_with_options(
         if opts.optimize_size && !opts.debug_info {
             rt_c.push_str("#define TAUT_RT_MINIMAL_SIZE 1\n");
         }
+        let is_lib_export = matches!(opts.output_kind, OutputKind::StaticLib | OutputKind::SharedLib);
         if uses_sync {
             rt_c.push_str("#define TAUT_THREAD_SAFE 1\n#define TAUT_USE_SYNC 1\n");
+        } else if is_lib_export {
+            rt_c.push_str("#define TAUT_THREAD_SAFE 1\n");
         }
         rt_c.push_str(aot_rt);
         if uses_sys_core {
@@ -339,6 +342,9 @@ pub fn compile_with_options(
         OutputKind::Object => {
             let mut c1 = Command::new("clang");
             c1.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+            if !windows_target && !is_freestanding {
+                c1.arg("-fPIC");
+            }
             for ta in &target_clang_args {
                 c1.arg(ta);
             }
@@ -366,6 +372,9 @@ pub fn compile_with_options(
 
             let mut c1 = Command::new("clang");
             c1.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+            if !windows_target && !is_freestanding {
+                c1.arg("-fPIC");
+            }
             for ta in &target_clang_args {
                 c1.arg(ta);
             }
@@ -390,6 +399,9 @@ pub fn compile_with_options(
             if compile_rt {
                 let mut c2 = Command::new("clang");
                 c2.arg(opt_flag).arg("-c");
+                if !windows_target && !is_freestanding {
+                    c2.arg("-fPIC");
+                }
                 for ta in &target_clang_args {
                     c2.arg(ta);
                 }
@@ -416,6 +428,9 @@ pub fn compile_with_options(
                 let eo = std::env::temp_dir().join(format!("taut_ex_{}_{}_{}.o", pid, seq, idx));
                 let mut ce = Command::new("clang");
                 ce.arg(opt_flag).arg("-c");
+                if !windows_target && !is_freestanding {
+                    ce.arg("-fPIC");
+                }
                 for ta in &target_clang_args {
                     ce.arg(ta);
                 }
@@ -839,7 +854,7 @@ pub fn compile_with_options(
                 } else {
                     if uses_http {
                         cmd.args(["-lcurl", "-lpthread"]);
-                    } else if (uses_sync || is_target_gpu_bundle) && !is_freestanding {
+                    } else if (uses_sync || matches!(opts.output_kind, OutputKind::StaticLib | OutputKind::SharedLib) || is_target_gpu_bundle) && !is_freestanding {
                         cmd.arg("-lpthread");
                     }
                     if ((cfg!(target_os = "linux") && is_host_target) || is_target_gpu_bundle) && !is_freestanding {

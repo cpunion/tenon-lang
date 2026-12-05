@@ -7,7 +7,7 @@ entry:
   br i1 %nz, label %chk, label %done
 chk:
   %obj = inttoptr i64 %p to ptr
-  %rc = load i64, ptr %obj, align 8
+  %rc = load atomic i64, ptr %obj monotonic, align 8
   %hi = lshr i64 %rc, 32
   %own = trunc i64 %hi to i32
   %me = load i32, ptr @taut_tls_owner_tid, align 4
@@ -15,7 +15,7 @@ chk:
   br i1 %mine, label %fast_inc, label %shared_chk
 fast_inc:
   %nxt = add i64 %rc, 1
-  store i64 %nxt, ptr %obj, align 8
+  store atomic i64 %nxt, ptr %obj monotonic, align 8
   br label %done
 shared_chk:
   %src = load atomic i64, ptr %obj monotonic, align 8
@@ -34,7 +34,7 @@ entry:
   br i1 %nz, label %chk, label %done
 chk:
   %obj = inttoptr i64 %p to ptr
-  %rc = load i64, ptr %obj, align 8
+  %rc = load atomic i64, ptr %obj monotonic, align 8
   %hi = lshr i64 %rc, 32
   %own = trunc i64 %hi to i32
   %me = load i32, ptr @taut_tls_owner_tid, align 4
@@ -46,16 +46,12 @@ fast_dec:
   br i1 %is1, label %free, label %fast_sub
 fast_sub:
   %nxt = sub i64 %rc, 1
-  store i64 %nxt, ptr %obj, align 8
+  store atomic i64 %nxt, ptr %obj monotonic, align 8
   br label %done
 shared_chk:
   %src = load atomic i64, ptr %obj acquire, align 8
   %pos = icmp sgt i64 %src, 0
-  br i1 %pos, label %shared_live, label %done
-shared_live:
-  %scnt = trunc i64 %src to i32
-  %sis1 = icmp eq i32 %scnt, 1
-  br i1 %sis1, label %free, label %atomic_dec
+  br i1 %pos, label %atomic_dec, label %done
 atomic_dec:
   %old = atomicrmw sub ptr %obj, i64 1 acq_rel, align 8
   %ocnt = trunc i64 %old to i32
@@ -74,7 +70,7 @@ entry:
   br i1 %nz, label %chk, label %ret0
 chk:
   %obj = inttoptr i64 %p to ptr
-  %rc = load i64, ptr %obj, align 8
+  %rc = load atomic i64, ptr %obj monotonic, align 8
   %hi = lshr i64 %rc, 32
   %own = trunc i64 %hi to i32
   %me = load i32, ptr @taut_tls_owner_tid, align 4

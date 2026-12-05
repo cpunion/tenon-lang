@@ -155,30 +155,69 @@ fn to_pascal_case(s: &str) -> String {
     if out.is_empty() { "TautLib".into() } else { out }
 }
 
-fn detect_python_includes() -> Vec<String> {
+struct PythonBuildConfig {
+    includes: Vec<String>,
+    gil_disabled: bool,
+    ext_suffix: String,
+}
+
+fn detect_python_config(explicit_py: Option<&str>) -> PythonBuildConfig {
+    let env_py = env::var("TAUT_PYTHON").ok().filter(|s| !s.trim().is_empty());
+    let chosen_py = explicit_py.map(|s| s.to_string()).or(env_py);
+    let query_py = |exe: &str| -> Option<PythonBuildConfig> {
+        let out = std::process::Command::new(exe)
+            .args([
+                "-c",
+                "import sysconfig; print(sysconfig.get_path('include') or ''); print(sysconfig.get_config_var('Py_GIL_DISABLED') or 0); print(sysconfig.get_config_var('EXT_SUFFIX') or '.so')",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let mut lines = s.lines();
+        let inc = lines.next().unwrap_or("").trim().to_string();
+        let gil_dis = lines.next().unwrap_or("0").trim() == "1";
+        let ext_suf = lines.next().unwrap_or(".so").trim().to_string();
+        if inc.is_empty() {
+            return None;
+        }
+        Some(PythonBuildConfig {
+            includes: vec![format!("-I{}", inc)],
+            gil_disabled: gil_dis,
+            ext_suffix: if ext_suf.is_empty() { ".so".into() } else { ext_suf },
+        })
+    };
+
+    if let Some(ref py) = chosen_py {
+        if let Some(cfg) = query_py(py) {
+            return cfg;
+        }
+    }
+    if let Some(cfg) = query_py("python3") {
+        return cfg;
+    }
     for tool in ["python3-config", "/opt/homebrew/bin/python3-config"] {
         if let Ok(out) = std::process::Command::new(tool).arg("--includes").output() {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout);
                 let flags: Vec<String> = s.split_whitespace().map(|x| x.to_string()).collect();
                 if !flags.is_empty() {
-                    return flags;
+                    return PythonBuildConfig {
+                        includes: flags,
+                        gil_disabled: false,
+                        ext_suffix: ".so".into(),
+                    };
                 }
             }
         }
     }
-    if let Ok(out) = std::process::Command::new("python3")
-        .args(["-c", "import sysconfig; print(sysconfig.get_path('include'))"])
-        .output()
-    {
-        if out.status.success() {
-            let inc = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !inc.is_empty() {
-                return vec![format!("-I{}", inc)];
-            }
-        }
+    PythonBuildConfig {
+        includes: Vec::new(),
+        gil_disabled: false,
+        ext_suffix: ".so".into(),
     }
-    Vec::new()
 }
 
 fn detect_jdk_include_dirs() -> Vec<PathBuf> {
@@ -269,7 +308,7 @@ fn run_polyglot_export(
         _ => "-O3",
     };
 
-    // 2. Python 3 Native C-API Extension (`.so` + `.pyi`) — ZERO boilerplate, exceeding PyO3!
+    // 2. Python 3 Native C-API Extension (`.so` + `.pyi`, PEP 703 Free-Threaded No-GIL ready!)
     if has("python") || has("py") {
         let py_c = export_dir.join(format!("{}_pyext.c", mod_name));
         let py_i = export_dir.join(format!("{}.pyi", mod_name));
@@ -281,11 +320,14 @@ fn run_polyglot_export(
         let py_proj = export_dir.join("pyproject.toml");
         fs::write(&py_proj, taut_llvm::polyglot::emit_python_pyproject(&mod_name))
             .map_err(|e| e.to_string())?;
-        let py_incs = detect_python_includes();
-        if !py_incs.is_empty() {
+        let py_cfg = detect_python_config(None);
+        if !py_cfg.includes.is_empty() {
             let mut cmd = std::process::Command::new("clang");
             cmd.args([opt_flag, "-shared", "-fPIC"]);
-            for inc in &py_incs {
+            if py_cfg.gil_disabled {
+                cmd.arg("-DPy_GIL_DISABLED=1");
+            }
+            for inc in &py_cfg.includes {
                 cmd.arg(inc);
             }
             if is_macos {
@@ -297,6 +339,9 @@ fn run_polyglot_export(
                 "-o",
                 py_so.to_str().unwrap(),
             ]);
+            if !is_macos {
+                cmd.arg("-lpthread");
+            }
             let out = cmd.output().map_err(|e| format!("clang python ext failed: {}", e))?;
             if !out.status.success() {
                 return Err(format!(
@@ -305,10 +350,16 @@ fn run_polyglot_export(
                 ));
             }
             let sz = fs::metadata(&py_so).map(|m| m.len()).unwrap_or(0);
+            if py_cfg.ext_suffix != ".so" {
+                let abi_so = export_dir.join(format!("{}{}", mod_name, py_cfg.ext_suffix));
+                let _ = fs::copy(&py_so, &abi_so);
+            }
+            let gil_tag = if py_cfg.gil_disabled { " [PEP 703 No-GIL]" } else { "" };
             println!(
-                "  [python] `{}` ({} bytes native C-API `.so`) + `{}`",
+                "  [python] `{}` ({} bytes native C-API `.so`{}) + `{}`",
                 py_so.display(),
                 sz,
+                gil_tag,
                 py_i.display()
             );
         } else {
@@ -612,6 +663,11 @@ pub(crate) fn cmd_build_aot(args: &[String]) -> ExitCode {
             }
             "--export-dir" if i + 1 < args.len() => {
                 export_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--python" if i + 1 < args.len() => {
+                // Safety: single-threaded CLI option setup before compilation
+                unsafe { env::set_var("TAUT_PYTHON", &args[i + 1]); }
                 i += 2;
             }
             "--opt" if i + 1 < args.len() => {

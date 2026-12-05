@@ -616,7 +616,8 @@ fn emit_llvm_ir_units_inner(
         acc.fn_defs.push('\n');
     }
 
-    let uses_sync = units.values().any(|u| ir_uses_sync_runtime(&u.fn_defs));
+    let uses_sync = units.values().any(|u| ir_uses_sync_runtime(&u.fn_defs))
+        || matches!(opts.output_kind, OutputKind::StaticLib | OutputKind::SharedLib);
 
     let mut root_extra_defs = String::new();
     for vt in &prepared.vtables {
