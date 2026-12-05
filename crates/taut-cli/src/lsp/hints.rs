@@ -41,65 +41,80 @@ impl LspServer {
             }
         }
 
-        // 2. Per-function static verification badges (`✓ L0/Z3`, `⚡ bounds`, `⚡ @mem.fip`, `⚡ no-ov`)
+        // 2. Per-function static verification badges (`✓ L0/Z3`, `⚡ bounds`, `⚡ nsw`, `🛡 Farkas`, `⚡ @mem.fip`)
         if let Some(prog) = analyzed.raw_program.as_ref() {
+            let emit_fn_proof_hint = |f: &taut_syntax::FnDecl,
+                                      fn_key: &str,
+                                      hints: &mut Vec<Value>| {
+                let fn_line = f.span.line.saturating_sub(1) as u32;
+                let fn_start = f.span.start;
+                let fn_end = f.body.span.end.max(f.span.end);
+                let fn_l0 = rep
+                    .proofs
+                    .iter()
+                    .filter(|p| {
+                        p.span.file_id == analyzed.active_file_id
+                            && p.span.start >= fn_start
+                            && p.span.start <= fn_end
+                            && p.tier == ProofTier::L0Fast
+                    })
+                    .count();
+                let fn_l1 = rep
+                    .proofs
+                    .iter()
+                    .filter(|p| {
+                        p.span.file_id == analyzed.active_file_id
+                            && p.span.start >= fn_start
+                            && p.span.start <= fn_end
+                            && p.tier == ProofTier::L1Smt
+                    })
+                    .count();
+                let fn_bounds = rep
+                    .mir
+                    .proved_safe_indices
+                    .iter()
+                    .filter(|&&off| off >= fn_start && off <= fn_end)
+                    .count();
+                let fn_no_ov = rep
+                    .mir
+                    .proved_no_overflow
+                    .iter()
+                    .filter(|&&off| off >= fn_start && off <= fn_end)
+                    .count();
+                let is_fip = rep.mir.fip_verified_fns.contains(fn_key);
+                let has_farkas = fn_bounds > 0 && rep.summary.farkas_kernel_audited > 0;
+                if fn_l0 + fn_l1 + fn_bounds + fn_no_ov > 0 || is_fip {
+                    let mut parts = Vec::new();
+                    if fn_l0 + fn_l1 > 0 {
+                        parts.push(format!("✓ {} L0 / {} Z3", fn_l0, fn_l1));
+                    }
+                    if fn_bounds > 0 {
+                        parts.push(format!("⚡ {} bounds", fn_bounds));
+                    }
+                    if fn_no_ov > 0 {
+                        parts.push(format!("⚡ {} nsw", fn_no_ov));
+                    }
+                    if has_farkas {
+                        parts.push("🛡 Farkas".into());
+                    }
+                    if is_fip {
+                        parts.push("⚡ @mem.fip".into());
+                    }
+                    if let Some(line_str) = lines.get(fn_line as usize) {
+                        hints.push(json!({
+                            "position": { "line": fn_line, "character": line_str.len() as u32 },
+                            "label": format!("  [{}]", parts.join(" · ")),
+                            "kind": 2,
+                            "paddingLeft": true,
+                            "tooltip": format!("Automatic static verification summary for `{}`: {}", f.name, parts.join(", "))
+                        }));
+                    }
+                }
+            };
+
             for item in &prog.items {
                 if let Item::Fn(f) = item {
-                    let fn_line = f.span.line.saturating_sub(1) as u32;
-                    let fn_l0 = rep
-                        .proofs
-                        .iter()
-                        .filter(|p| {
-                            p.span.start >= f.span.start
-                                && p.span.end <= f.span.end
-                                && p.tier == ProofTier::L0Fast
-                        })
-                        .count();
-                    let fn_l1 = rep
-                        .proofs
-                        .iter()
-                        .filter(|p| {
-                            p.span.start >= f.span.start
-                                && p.span.end <= f.span.end
-                                && p.tier == ProofTier::L1Smt
-                        })
-                        .count();
-                    let fn_bounds = rep
-                        .mir
-                        .proved_safe_indices
-                        .iter()
-                        .filter(|&&off| off >= f.span.start && off <= f.span.end)
-                        .count();
-                    let fn_no_ov = rep
-                        .mir
-                        .proved_no_overflow
-                        .iter()
-                        .filter(|&&off| off >= f.span.start && off <= f.span.end)
-                        .count();
-                    let is_fip = rep.mir.fip_verified_fns.contains(&f.name);
-                    if fn_l0 + fn_l1 + fn_bounds + fn_no_ov > 0 || is_fip {
-                        let mut parts = Vec::new();
-                        if fn_l0 + fn_l1 > 0 {
-                            parts.push(format!("✓ {} L0 / {} Z3", fn_l0, fn_l1));
-                        }
-                        if fn_bounds > 0 {
-                            parts.push(format!("⚡ {} bounds", fn_bounds));
-                        }
-                        if fn_no_ov > 0 {
-                            parts.push(format!("⚡ {} nsw", fn_no_ov));
-                        }
-                        if is_fip {
-                            parts.push("⚡ @mem.fip".into());
-                        }
-                        if let Some(line_str) = lines.get(fn_line as usize) {
-                            hints.push(json!({
-                                "position": { "line": fn_line, "character": line_str.len() as u32 },
-                                "label": format!("  [{}]", parts.join(" · ")),
-                                "kind": 2,
-                                "paddingLeft": true
-                            }));
-                        }
-                    }
+                    emit_fn_proof_hint(f, &f.name, &mut hints);
                     // 3. LSP 2.0 Tensor/Matrix static shape & compact byte-size inlay hints!
                     //    e.g. `Tensor[1, 1, 2, 3, 4, DType = Float16]` -> ` // rank=5, numel=24, 48B Float16`
                     fn collect_tensor_hints(
@@ -147,7 +162,11 @@ impl LspServer {
                     );
                 } else if let Item::Impl(im) = item {
                     let full_prog = analyzed.full_program.as_ref().unwrap_or(prog);
+                    let target_disp = im.target_ty.display_name();
+                    let target_base = target_disp.split('[').next().unwrap_or(&target_disp);
                     for m in &im.methods {
+                        let mkey = format!("__m__{}__{}", target_base, m.name);
+                        emit_fn_proof_hint(m, &mkey, &mut hints);
                         let mut locals: BTreeMap<String, String> = BTreeMap::new();
                         for p in &m.params {
                             let pty = if p.name == "self" && p.ty.display_name() == "Self" {
@@ -257,6 +276,12 @@ impl LspServer {
                         .iter()
                         .filter(|&&off| off >= fn_start && off <= fn_end)
                         .count();
+                    let no_ov_proved = rep
+                        .mir
+                        .proved_no_overflow
+                        .iter()
+                        .filter(|&&off| off >= fn_start && off <= fn_end)
+                        .count();
                     let mut badges = Vec::new();
                     if proof_count > 0 {
                         badges.push(format!(
@@ -273,6 +298,12 @@ impl LspServer {
                             bounds_elided,
                             if bounds_elided == 1 { "" } else { "s" }
                         ));
+                    }
+                    if no_ov_proved > 0 {
+                        badges.push(format!("⚡ {} nsw", no_ov_proved));
+                    }
+                    if bounds_elided > 0 && rep.summary.farkas_kernel_audited > 0 {
+                        badges.push("🛡 Farkas-audited".into());
                     }
                     if f.attrs.iter().any(|a| a.name == "gpu.kernel") {
                         let has_barrier_err = rep.diagnostics.iter().any(|d| {

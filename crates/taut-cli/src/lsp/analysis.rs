@@ -167,7 +167,21 @@ impl LspServer {
                     && (d.code.starts_with("V10")
                         || matches!(
                             d.code.as_str(),
-                            "E0410" | "E0411" | "E0412" | "E0413" | "E0420" | "E0421" | "E0430" | "E0440" | "E0441" | "E0442" | "E0443"
+                            "E0410"
+                                | "E0411"
+                                | "E0412"
+                                | "E0413"
+                                | "E0414"
+                                | "E0420"
+                                | "E0421"
+                                | "E0430"
+                                | "E0431"
+                                | "E0432"
+                                | "E0434"
+                                | "E0440"
+                                | "E0441"
+                                | "E0442"
+                                | "E0443"
                         ))
                 {
                     if let Some(cond) = crate::extract_span_snippet(&doc.text, d.span) {
@@ -189,7 +203,7 @@ impl LspServer {
                         .collect();
                     full_msg.push_str(&format!("\nZ3 counterexample: {}", ce.join(", ")));
                 }
-                lsp_diags.push(json!({
+                let mut diag_obj = json!({
                     "range": {
                         "start": { "line": l0, "character": c0 },
                         "end": { "line": l0, "character": c0 + len }
@@ -198,7 +212,19 @@ impl LspServer {
                     "code": d.code,
                     "source": "taut-verify",
                     "message": full_msg
-                }));
+                });
+                if !d.counterexample.is_empty() {
+                    let ce_map: serde_json::Map<String, Value> = d
+                        .counterexample
+                        .iter()
+                        .map(|(k, v)| (k.clone(), json!(v)))
+                        .collect();
+                    diag_obj["data"] = json!({
+                        "code": d.code,
+                        "counterexample": Value::Object(ce_map),
+                    });
+                }
+                lsp_diags.push(diag_obj);
             }
         }
 
