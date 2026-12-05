@@ -676,7 +676,9 @@ jobs:
       - name: Build Taut CLI natively on Windows
         run: cargo build --bin taut --locked
       - name: Run core cross-platform unit tests on Windows
+        shell: bash
         run: |
+          set -euo pipefail
           cargo test -p taut-syntax --locked
           cargo test -p taut-mir --locked
           cargo test -p taut-gpu --locked
@@ -684,6 +686,8 @@ jobs:
       - name: Smoke-test native Windows taut.exe (targets, modelcheck, doc)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           .\target\debug\taut.exe targets
           .\target\debug\taut.exe modelcheck --export-quint "$env:RUNNER_TEMP\taut_qnt_win"
           .\target\debug\taut.exe doc std/core/types.taut -o "$env:RUNNER_TEMP\taut_doc_win"
