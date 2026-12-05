@@ -581,7 +581,11 @@ def render_markdown(
         "Manual | Manual | Manual | Manual | None | None |"
     )
     lines.append(
-        "| **Single-Source CPU + GPU / AI** | **`@gpu.kernel` / `@gpu.graph`** with E0843 race-free proofs → Metal / CUDA PTX / ROCm HIP / WGSL / SPIR-V / StableHLO | "
+        "| **Hardware SIMD & Vectorization** | **First-class `Float32x4`/`Float32x8`/`Float64x4`/`Int32x4`/`Int64x4`/`UInt8x16` + `+,-,*,/,^` operators + 16B zero-alloc bitmasks** across **LLVM AOT (`<N x T>`), Cranelift JIT (`I8X16`/`F32X4`), and Wasm32 (`v128`)**; powers stdlib **16-way SwissTable `Map`**, SIMD JSON/Text scanners, and `nn.dot_f32_simd` | "
+        "`std::arch` stable; portable `std::simd` nightly (`hashbrown` SwissTable) | Experimental `simd/archsimd` (`swissmap` in 1.24+) | `SIMD4`/`SIMD16` in stdlib | Zig `@Vector` first-class; C intrinsics | Wasm `v128` (MoonBit) | Mojo `SIMD[DType, width]` first-class |"
+    )
+    lines.append(
+        "| **Single-Source CPU + GPU / AI** | **`@gpu.kernel` / `@gpu.graph`** with E0843 race-free proofs → Metal / CUDA PTX / ROCm HIP / WGSL / SPIR-V / StableHLO / MLIR Linalg+GPU | "
         "External (`rust-gpu` / `cudarc`) | CGO only | Separate MSL shader language | Manual bindings | Limited (Bend 2 pure compute) | Mojo strong on MLIR GPU/MAX |"
     )
     lines.append(
@@ -743,7 +747,7 @@ def main() -> int:
             cpu_data = json.loads(args.reuse_cpu.read_text())
         else:
             cpu_json = tmp_dir / "cpu.json"
-            print("[1/3] Running cross-language CPU & binary-size suite (15 workloads: C / Rust / Go / Taut)...")
+            print("[1/3] Running cross-language CPU & binary-size suite (16 workloads: C / Rust / Go / Taut)...")
             run_cmd(
                 [
                     sys.executable,
