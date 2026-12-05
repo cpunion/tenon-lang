@@ -275,6 +275,32 @@
       return;
     }
 
+    if (res.action === "quint") {
+      const specs = res.quint_specs || [];
+      if (!specs.length) {
+        outputEl.innerHTML = `<div class="pg-banner" data-verdict="warn">
+          <strong>No StateMachine found for Quint export</strong>
+          <span class="meta">${esc(elapsed)}</span>
+        </div>
+        <div class="callout callout-info">
+          <strong>Tip</strong>
+          <p>Switch to the <em>Code-as-Verification + @ghost</em> or <em>Lock Lattice &amp; Fenced Lease + TLA+</em> preset to export executable Quint (<code>.qnt</code>) specifications.</p>
+        </div>`;
+        return;
+      }
+      const blocks = specs.map((s) => `<div class="pg-card">
+        <div class="pg-card-head"><span>${esc(s.name)}.qnt</span><span class="badge badge-info">Quint Spec</span></div>
+        <pre class="pg-code-out">${esc(s.quint)}</pre>
+        <div class="pg-card-head" style="border-top:1px solid var(--line);"><span>${esc(s.name)}.scope.json</span><span class="badge badge-neutral">Quint Scope</span></div>
+        <pre class="pg-code-out">${esc(s.scope)}</pre>
+      </div>`).join("");
+      outputEl.innerHTML = `<div class="pg-banner" data-verdict="ok">
+        <strong>Exported ${specs.length} Quint specification(s)</strong>
+        <span class="meta">${esc(elapsed)}</span>
+      </div>${blocks}`;
+      return;
+    }
+
     if (res.action === "mir") {
       const verdict = res.ok ? "ok" : "err";
       outputEl.innerHTML = `
@@ -311,6 +337,10 @@
     // Metric pills
     const pills = [];
     if (summary.l0_proofs) pills.push(`<span class="badge badge-ok">${summary.l0_proofs} L0 proofs</span>`);
+    if (summary.bounds_checks_elided) pills.push(`<span class="badge badge-ok">&#x26A1; ${summary.bounds_checks_elided} bounds elided</span>`);
+    if (summary.overflow_free_ops) pills.push(`<span class="badge badge-ok">&#x26A1; ${summary.overflow_free_ops} nsw overflow-free</span>`);
+    if (summary.nonzero_divs_proved) pills.push(`<span class="badge badge-ok">${summary.nonzero_divs_proved} div!=0 proved</span>`);
+    if (summary.farkas_kernel_audited) pills.push(`<span class="badge badge-info">&#x1F6E1; ${summary.farkas_kernel_audited} Farkas kernel</span>`);
     if (summary.modelcheck_cases) pills.push(`<span class="badge badge-info">${summary.modelcheck_cases} model check(s) · ${summary.modelcheck_states} states</span>`);
     if (summary.ghost_records && summary.ghost_records.length) pills.push(`<span class="badge badge-ok">${summary.ghost_records.length} ghost record(s) erased</span>`);
     if (res.mir_verified) pills.push(`<span class="badge badge-ok">MIR verified</span>`);
@@ -337,8 +367,8 @@
 
     if (res.action === "modelcheck" && (!res.model_check_cases || !res.model_check_cases.length) && res.ok) {
       html += `<div class="callout callout-info">
-        <strong>No @model_check or protocol blocks in this file</strong>
-        <p>Add an <code>impl StateMachine</code> + <code>@model_check(...)</code> or switch to the <em>Code-as-Verification</em> / <em>WF vs SF Liveness</em> presets.</p>
+        <strong>No @verify.model_check or StateMachine blocks in this file</strong>
+        <p>Add an <code>impl StateMachine</code> + <code>@verify.model_check(...)</code> or switch to the <em>Code-as-Verification</em> / <em>WF vs SF Liveness</em> presets.</p>
       </div>`;
     }
 
@@ -347,10 +377,11 @@
 
   async function runAction(action) {
     const labelMap = {
-      check: "Static Verification (L0 + ghost + protocols)",
+      check: "Static Verification (Zero-Annot. + L0 + ghost + protocols)",
       run: "Verify & Run (Shared-MIR Evaluator)",
       modelcheck: "Exhaustive Model Check (BFS + Tarjan SCC)",
       tla: "TLA+ Export",
+      quint: "Quint (.qnt) Export",
       mir: "Unified Shared-MIR Inspection",
       format: "Format Source"
     };

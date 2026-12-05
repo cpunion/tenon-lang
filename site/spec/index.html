@@ -64,7 +64,7 @@
 
     <div class="guide-content">
       <div class="guide-intro">
-        <p class="eyebrow">Taut Language Specification · v0.1</p>
+        <p class="eyebrow">Taut Language Specification &middot; v0.3 (Synced with <code>main</code>)</p>
         <h1>Complete Language Specification</h1>
         <p>Normative overview of Taut's syntax, static semantics, formal verification tiers, Shared-MIR execution model, and systems/GPU contracts as implemented on <code>main</code>. See also the compact <a href="../syntax/">syntax cheat-sheet</a>.</p>
       </div>
@@ -111,9 +111,14 @@
                 <td data-label="Semantics">Value-semantic records and tagged sums; <code>@ffi.repr(C)</code>/<code>@ffi.packed</code>/<code>@ffi.align(N)</code> for C-ABI interop.</td>
               </tr>
               <tr>
-                <td data-label="Category">Collections &amp; Math</td>
-                <td data-label="Types"><code>List[T]</code>, <code>Map[K, V]</code>, <code>Set[T]</code>, <code>Option[T]</code>, <code>Result[T, E]</code>, <code>Tensor[T]</code>, <code>SimdVec[T, N]</code></td>
-                <td data-label="Semantics">Copy-on-write Perceus collections with in-place unique mutation (<code>unique</code> fast path = 0 clones).</td>
+                <td data-label="Category">Collections &amp; Graphs</td>
+                <td data-label="Types"><code>List[T]</code>, <code>Map[K, V]</code>, <code>OrderedMap[K, V]</code>, <code>Set[T]</code>, <code>Deque[T]</code>, <code>Heap[T]</code>, <code>Store[T]</code> / <code>Handle[T]</code>, <code>CyclicGraph</code>, <code>Option[T]</code>, <code>Result[T, E]</code>, <code>Matrix[R, C]</code>, <code>Tensor[T]</code></td>
+                <td data-label="Semantics">Zero-GC Perceus copy-on-write collections (16-way SwissTable, 32-way B-Tree, 4-ary Heap, 64B-aligned Flat POD lists) + generational <code>Store</code>/<code>CyclicGraph</code> with <code>unique</code> in-place fast path (0 clones).</td>
+              </tr>
+              <tr>
+                <td data-label="Category">Hardware SIMD</td>
+                <td data-label="Types"><code>Float32x4</code>, <code>Float32x8</code>, <code>Float64x4</code>, <code>Int32x4</code>, <code>Int64x4</code>, <code>UInt8x16</code> + 16B zero-alloc bitmask probes</td>
+                <td data-label="Semantics">First-class portable vector operators, load/select/shuffle, compiled natively across LLVM AOT, Cranelift JIT, and Wasm32 <code>v128</code> (<code>-msimd128</code>).</td>
               </tr>
             </tbody>
           </table>
@@ -144,8 +149,9 @@ pub pure fn safe_div(a Int, b NonZero) Int
 let p = x as? Percent   // Result[Percent, Text] if partial; statically `Percent` if src &lt;: Percent</code></pre>
         </div>
         <ul>
-          <li><strong>Tier L0 (Fast Algebraic)</strong>: Constant folding, interval arithmetic, parity/modulo rules, and linear inequality discharge in microseconds without spawning external solvers.</li>
-          <li><strong>Tier L1 (SMT — Z3 / cvc5)</strong>: Unresolved obligations compile to SMT-LIB2 with Fail-Closed semantics (<code>SmtOutcome::Unknown</code> is NEVER treated as proved). Standalone <code>.smt2</code> proof certificates can be exported and independently replayed via <code>taut verify-proofs</code>.</li>
+          <li><strong>Zero-Annotation Automatic Safety</strong>: On ordinary code with 0% annotations, Taut synthesizes forward, countdown, and offset loop bounds, proves overflow-free (<code>nsw</code>) arithmetic on <code>+</code>/<code>-</code>/<code>*</code>/<code>+=</code>/<code>-=</code>, and proves non-zero divisors automatically.</li>
+          <li><strong>Tier L0 (Fast Algebraic) &amp; Minimal-TCB <code>FarkasUnsat</code> Kernel</strong>: Constant folding, interval/offset-diff arithmetic, parity rules, and in-process zero-dependency Farkas linear-infeasibility certificate auditing discharge obligations in microseconds without trusting an external solver.</li>
+          <li><strong>Tier L1 (Pure-LIA SMT — Z3 / cvc5) &amp; MIR Hybrid Verifier</strong>: Unresolved obligations and cross-field <code>mutate</code> invariants compile to Fail-Closed SMT-LIB2 (<code>SmtOutcome::Unknown</code> never passes) paired with MIR-level checking for nested records, ADTs, lists, IEEE-754 floats, and <code>inout</code>/<code>old()</code>. Exportable <code>.smt2</code> certificates replay independently via <code>taut verify-proofs</code>.</li>
           <li><strong>Optimization Feedback</strong>: Proved bounds (<code>proved_safe_indices</code>), overflow-free arithmetic (<code>proved_no_overflow</code>), and infallible casts (<code>infallible_casts</code>) flow directly into <code>VerifiedMir</code> so Cranelift &amp; LLVM emit zero redundant runtime checks.</li>
         </ul>
       </section>
@@ -155,8 +161,9 @@ let p = x as? Percent   // Result[Percent, Text] if partial; statically `Percent
         <p>Taut has <strong>no tracing garbage collector</strong> and <strong>no Rust borrow-checker lifetime annotations</strong>. Every value has logical value semantics backed by deterministic Perceus reference counting with compile-time last-use move insertion (<code>run_last_use_move_pass</code>) and Functional-In-Place (<code>@mem.fip</code>) memory reuse.</p>
         <ul>
           <li><code>let x = expr</code> introduces an immutable binding; <code>var x = expr</code> introduces a reassignable local binding.</li>
-          <li><code>mutate x { x.field = val }</code> performs ergonomic structured in-place update on value-semantic records (updating directly in place when uniquely owned, copying only if shared).</li>
-          <li>Escape analysis promotes non-escaping allocations to stack storage automatically; <code>@mem.no_heap</code> and <code>@mem.arena</code> statically guarantee zero heap allocations on hot paths.</li>
+          <li><code>mutate x { x.field = val }</code> performs ergonomic transactional in-place update on value-semantic records (updating directly in place when uniquely owned, checking cross-field record invariants at block exit).</li>
+          <li><strong>Generational <code>Store[T]</code> / <code>Handle[T]</code> &amp; lexical <code>phase(store)</code></strong>: Zero-GC cyclic graphs and entity arenas use flat POD handles with lexical phase-scoped borrowing (<code>phase(store) { ... }</code>) that statically prevents aliasing and stale escapes without lifetime annotations.</li>
+          <li>Escape analysis &amp; stack-promoted <code>@ffi.packed</code> SROA keep non-escaping aggregates in registers/stack; <code>@mem.no_heap</code> and <code>@mem.arena</code> statically guarantee zero heap allocations on hot paths.</li>
         </ul>
       </section>
 
@@ -166,10 +173,11 @@ let p = x as? Percent   // Result[Percent, Text] if partial; statically `Percent
       </section>
 
       <section class="guide-section" id="functions">
-        <h2>6. Functions, Purity &amp; Async</h2>
+        <h2>6. Functions, Purity, <code>io[Cap]</code> Effects &amp; Async</h2>
         <ul>
           <li><code>pure fn</code> forbids impure syscalls, I/O, and non-deterministic side effects; only <code>pure fn</code> may be called inside <code>where</code>/<code>requires</code>/<code>ensures</code> predicates and <code>@verify.model_check</code> state transitions.</li>
-          <li><code>async fn</code> / <code>await</code> compiles to deterministic stackless state-machine futures executed via <code>std/sync/sched.taut</code> or <code>block_on</code>.</li>
+          <li><strong>Fine-grained capability effects (<code>io[Cap]</code>)</strong>: Functions can declare explicit capability sets (e.g. <code>io[Fs, Net]</code>, <code>io[Clock]</code>) so the verifier statically enforces least-privilege I/O boundaries across call graphs (<code>E06xx</code>).</li>
+          <li><code>async fn</code> / <code>await</code>, <strong>N-way <code>select</code></strong>, and <strong><code>AsyncIterator</code></strong> compile to deterministic stackless state-machine futures executed via the OS reactor (<code>std/net/reactor.taut</code>) and scheduler (<code>std/sync/sched.taut</code>).</li>
           <li><code>@test fn</code> marks unit/integration tests discovered automatically by <code>taut test</code> (supporting Perceus zero-leak verification <code>live_objects == 0</code>).</li>
         </ul>
       </section>
@@ -224,8 +232,8 @@ pub pure fn verify_protocol() Bool { true }</code></pre>
       </section>
 
       <section class="guide-section" id="protocols">
-        <h2>10. Deadlock-Free <code>@lock.lattice</code> (<code>std.lock</code>) &amp; TLA+ Export</h2>
-        <p>Executable <code>impl StateMachine</code> + <code>@verify.model_check</code> runs through the <strong>Shared-MIR BFS &amp; Tarjan-SCC engine</strong> and exports standard <code>.tla</code> + <code>.cfg</code> modules for external TLC cross-checking.</p>
+        <h2>10. Deadlock-Free <code>@lock.lattice</code> (<code>std.lock</code>), TLA+ &amp; Quint Export</h2>
+        <p>Executable <code>impl StateMachine</code> + <code>@verify.model_check</code> runs through the <strong>Shared-MIR BFS &amp; Tarjan-SCC engine</strong> and exports both standard <strong>TLA+</strong> (<code>--export-tla</code> → <code>.tla</code> + <code>.cfg</code>) and modern <strong>Quint</strong> (<code>--export-quint</code> → <code>.qnt</code> + <code>.scope.json</code>, plus <code>--backend quint</code> and deterministic <code>--replay &lt;trace.jsonl&gt;</code>).</p>
         <p><code>import std.lock</code> brings <code>@lock.lattice</code> and <code>@lock.acquires(...)</code> into scope — implemented 100% in pure Taut metaprogramming (<code>std/lock/lock.taut</code> via <code>@comptime.check</code> and <code>callees_of</code>) to prove acyclicity and both direct &amp; cross-function transitive lock ordering (<code>E0953</code> on violation).</p>
       </section>
 
@@ -235,11 +243,12 @@ pub pure fn verify_protocol() Bool { true }</code></pre>
       </section>
 
       <section class="guide-section" id="gpu">
-        <h2>12. Single-Source <code>@gpu.kernel</code> GPU &amp; Polyglot FFI</h2>
+        <h2>12. Single-Source <code>@gpu.kernel</code>, Tile-IR GPU &amp; Polyglot FFI</h2>
         <ul>
-          <li><strong><code>@gpu.kernel</code></strong>: Annotated compute functions are verified statically for memory bounds and cross-thread write disjointness (<code>gpu_writes.rs</code>), then compiled to <strong>Metal (MSL), CUDA (PTX/CUDA C), Vulkan (SPIR-V), WebGPU (WGSL), and AMD ROCm (HIPRTC)</strong>.</li>
-          <li><strong><code>@gpu.struct</code> &amp; <code>@gpu.graph</code></strong>: Verified host/device shared memory layouts (including <code>Float16</code>/<code>BFloat16</code>/<code>UInt32</code>) and fused execution graphs.</li>
-          <li><strong>Polyglot Bindings</strong>: Export <code>@ffi.export("sym")</code> C-ABI functions, zero-copy Python N-D DLPack modules, C++17 headers, Safe Rust wrappers, and machine-readable ABI JSON (<code>--emit-abi-json</code>).</li>
+          <li><strong><code>@gpu.kernel</code></strong>: Annotated compute functions are verified statically for memory bounds, <strong><code>E0842</code> barrier uniformity</strong>, and <strong><code>E0843</code> cross-thread write disjointness</strong>, then compiled to <strong>Metal (MSL), CUDA (PTX/CUDA C), Vulkan (SPIR-V), WebGPU (WGSL), AMD ROCm (HIPRTC), StableHLO, and MLIR Linalg+GPU</strong>.</li>
+          <li><strong>Tile-IR Closed Loop &amp; Autotuner</strong>: Compiler-generated Metal (<code>simdgroup_float8x8</code> FP16 GEMM, Causal FlashAttention-2, Fused RMSNorm, Q4_0 GEMV) and CUDA SM89/SM90/SM120 (WGMMA+TMA) kernels autotune on physical hardware with a persistent user cache and FP64 reference validation.</li>
+          <li><strong><code>@gpu.struct</code> &amp; <code>@gpu.graph</code></strong>: Verified host/device shared memory layouts (including <code>Float16</code>/<code>BFloat16</code>/<code>UInt32</code>) and fused execution graphs with buffer liveness/reuse planning.</li>
+          <li><strong>Polyglot Bindings &amp; PEP 703 Python 3.14t No-GIL Wheels</strong>: Export <code>@ffi.export</code> libraries via <code>taut build --export python|node|swift|java|kotlin|cpp|rust|zig|go|all</code> — including self-contained <strong>PEP 517 Python wheels</strong> (<code>pyproject.toml</code>, <code>setup.py</code>, <code>MANIFEST.in</code>, <code>.pyi</code>) with <strong>PEP 703 free-threaded No-GIL</strong> atomic shared RC and zero-copy PEP 3118 / DLPack tensors.</li>
         </ul>
       </section>
     </div>

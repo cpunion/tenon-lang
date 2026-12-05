@@ -63,6 +63,7 @@
           <button type="button" class="button button-secondary button-sm" data-pg-action="run" title="Verify &amp; Run main() in Shared-MIR (Ctrl/Cmd+Enter)">Run</button>
           <button type="button" class="button button-secondary button-sm" data-pg-action="modelcheck" title="Run exhaustive BFS &amp; Tarjan-SCC liveness (Ctrl/Cmd+Shift+Enter)">Model Check</button>
           <button type="button" class="button button-ghost button-sm" data-pg-action="tla">TLA+</button>
+          <button type="button" class="button button-ghost button-sm" data-pg-action="quint" title="Export executable Quint (.qnt) specification">Quint</button>
           <button type="button" class="button button-ghost button-sm" data-pg-action="mir">MIR</button>
           <button type="button" class="button button-ghost button-sm" data-pg-action="format" title="Format source (Ctrl/Cmd+Shift+F)">Format</button>
           <button type="button" class="button button-ghost button-sm" id="pg-share">Share URL</button>
@@ -96,7 +97,7 @@
       <div class="pg-pane pg-output-pane">
         <div class="pg-pane-head">
           <strong id="pg-output-title">Compiler &amp; Verifier Output</strong>
-          <span style="font-family:var(--mono);font-size:.77rem;color:var(--muted);">In-browser: L0 + Ghost + Shared-MIR Model Check + MIR Eval · Local CLI adds Z3/cvc5 &amp; LLVM AOT</span>
+          <span style="font-family:var(--mono);font-size:.77rem;color:var(--muted);">In-browser: Zero-Annot. Bounds/NSW + L0 + Ghost + Shared-MIR Model Check + TLA+/Quint · Local CLI adds Z3/cvc5 &amp; LLVM AOT</span>
         </div>
         <div id="pg-output" class="pg-output-body" aria-live="polite">
           <div class="pg-banner"><strong>Initializing Taut compiler...</strong></div>

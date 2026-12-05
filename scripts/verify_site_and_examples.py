@@ -26,6 +26,21 @@ def run_taut_check(label: str, source: str) -> None:
         print(f"  [OK] {label}: {first}")
 
 
+def verify_generated_site_in_sync() -> None:
+    print("0. Verifying auto-generated site/ & README.md sections match live compiler/stdlib/benchmark sources...")
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/sync_site.py"), "--check"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"`scripts/sync_site.py --check` failed:\n{r.stdout}\n{r.stderr}")
+    for line in r.stdout.strip().splitlines():
+        if "CHECK PASSED" in line:
+            print(f"  [OK] {line.strip()}")
+
+
 def verify_readme_examples() -> None:
     print("1. Verifying ALL Taut code blocks across README.md, docs/, site/, and examples/literate/ via `taut doctest`...")
     r = subprocess.run(
@@ -60,10 +75,20 @@ def verify_site_links_and_js() -> None:
 
     html_files = sorted((ROOT / "site").rglob("*.html"))
     broken = []
+    broken_repo_links = []
+    repo_prefix = "https://github.com/taut-lang/taut/"
     for hf in html_files:
         txt = hf.read_text(encoding="utf-8")
         for m in re.finditer(r'(?:href|src)="([^"]+)"', txt):
             url = m.group(1)
+            if url.startswith(repo_prefix):
+                rest = url[len(repo_prefix):].split("#")[0].split("?")[0]
+                for kind in ("blob/main/", "tree/main/"):
+                    if rest.startswith(kind):
+                        rel_path = rest[len(kind):]
+                        if rel_path and not (ROOT / rel_path).exists():
+                            broken_repo_links.append((str(hf.relative_to(ROOT)), rel_path))
+                continue
             if url.startswith(("http://", "https://", "mailto:", "#", "javascript:")):
                 continue
             path_part = url.split("#")[0].split("?")[0]
@@ -75,7 +100,8 @@ def verify_site_links_and_js() -> None:
             if not target.exists():
                 broken.append((str(hf.relative_to(ROOT)), url))
     assert not broken, f"Broken relative site links: {broken}"
-    print(f"  [OK] {len(html_files)} HTML pages checked: 0 broken links")
+    assert not broken_repo_links, f"Broken GitHub main repo links in site/: {broken_repo_links}"
+    print(f"  [OK] {len(html_files)} HTML pages checked: 0 broken relative or GitHub main links")
 
     subprocess.run(
         [
@@ -105,7 +131,7 @@ console.log("  [OK] TautHighlight lossless across taut, python, shell");
 
 
 def verify_playground_wasm() -> None:
-    print("4. Verifying all 8 Playground presets in `site/playground/taut_playground.wasm`...")
+    print("4. Verifying all Playground presets in `site/playground/taut_playground.wasm`...")
     subprocess.run(
         [
             "node",
@@ -146,8 +172,19 @@ if (!presets || presets.length < 8) throw new Error("Expected >= 8 TAUT_PRESETS"
     } else if (!res.ok) {
       throw new Error(`Preset ${p.id} failed: ` + JSON.stringify(res));
     }
+    if (p.id === "zero-annot-safety") {
+      if (!res.summary || !(res.summary.bounds_checks_elided >= 2 && res.summary.farkas_kernel_audited >= 2 && res.summary.overflow_free_ops >= 1)) {
+        throw new Error("zero-annot-safety expected bounds>=2, farkas>=2, nsw>=1, got " + JSON.stringify(res.summary));
+      }
+    }
+    if (p.id === "state-machine") {
+      const qnt = call({ action: "quint", source: p.source });
+      if (!qnt.ok || !qnt.quint_specs || !qnt.quint_specs.length) {
+        throw new Error("state-machine quint export failed: " + JSON.stringify(qnt));
+      }
+    }
   }
-  console.log(`  [OK] ${presets.length}/${presets.length} Playground WASM presets verified`);
+  console.log(`  [OK] ${presets.length}/${presets.length} Playground WASM presets + Quint export + zero-annot. telemetry verified`);
 })();
 """,
         ],
@@ -240,6 +277,7 @@ console.log(`  [OK] ai-demo DOM/UX/cache contract (${Object.keys(MODELS).length}
 
 def main() -> int:
     assert TAUT_BIN.is_file(), f"Taut binary not found at {TAUT_BIN}"
+    verify_generated_site_in_sync()
     verify_readme_examples()
     verify_website_cookbook_ai_examples()
     verify_site_links_and_js()

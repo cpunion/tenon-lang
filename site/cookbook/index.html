@@ -58,6 +58,7 @@
         <a href="#pytorch-nn">9. PyTorch-Style Transformer (std/nn)</a>
         <a href="#llama-llm">10. Llama-3 Inference, LoRA &amp; Training</a>
         <a href="#python-interop">11. Calling Python &amp; Zero-Copy NumPy</a>
+        <a href="#python-wheel">12. PEP 703 No-GIL Wheel &amp; 0-Annot. Safety</a>
       </nav>
     </aside>
 
@@ -334,8 +335,9 @@ pub fn commit_turn_safely(epoch Int) Int {
     epoch + 1
 }
 
-// Export polyglot bindings + ABI manifest:
-// taut build --emit-c-header out.h --emit-abi-json abi.json locks_and_export.taut</code></pre>
+// Export C header, ABI manifest, or self-contained PEP 517 Python 3.14t No-GIL wheel:
+// taut build --emit-header out.h --emit-abi-json abi.json locks_and_export.taut
+// taut build --export python --export-dir dist_py/ locks_and_export.taut</code></pre>
         </div>
       </section>
 
@@ -514,6 +516,47 @@ pub fn main() Int {
     mv.drop()
     0
 }</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="python-wheel">
+        <h2>12. Zero-Annotation Bounds Safety &amp; PEP 703 Python 3.14t No-GIL Wheels</h2>
+        <p>Write ordinary numeric loops with <strong>zero proof annotations</strong> — Taut automatically eliminates forward and countdown bounds checks, proves overflow-free (<code>nsw</code>) arithmetic, and exports a self-contained <strong>PEP 517 Python wheel</strong> (<code>pyproject.toml</code>, <code>setup.py</code>, <code>MANIFEST.in</code>, <code>.pyi</code>) with <strong>PEP 703 No-GIL</strong> multi-threaded scaling (<code>7.94&times;</code> on 8 threads, <code>212.6&times;</code> vs pure Python, <code>live_objects = 0</code>).</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>fast_stats.taut</span>
+            <div style="display:flex;gap:.45rem;">
+              <a class="term-btn" href="../playground/#preset=zero-annot-safety">Verify in Playground &rarr;</a>
+              <button class="copy-button" type="button" data-copy="cb-12" hidden>Copy</button>
+            </div>
+          </div>
+          <pre><code id="cb-12" data-lang="taut">import std.ffi
+
+// Zero annotations: Taut automatically proves 0 &lt;= i &lt; len(xs) and nsw loop increments!
+@ffi.export
+pub pure fn reverse_prefix_sum(xs List[Int]) Int {
+    var acc = 0
+    var i = len(xs)
+    while i &gt; 0 {
+        i -= 1
+        acc += xs[i]
+    }
+    acc
+}
+
+pub fn main() Int {
+    assert reverse_prefix_sum([10, 20, 30, 40]) == 100
+    0
+}</code></pre>
+        </div>
+        <div class="command-card">
+          <div class="command-header">
+            <span>Export &amp; install directly into Python 3.14t (Free-Threaded No-GIL)</span>
+            <button class="copy-button" type="button" data-copy="cb-12-sh" hidden>Copy</button>
+          </div>
+          <pre><code id="cb-12-sh" data-lang="shell">taut build fast_stats.taut --export python --export-dir dist/fast_stats
+uv pip install --no-build-isolation ./dist/fast_stats
+# Generates fast_stats.so, fast_stats.pyi, pyproject.toml, setup.py, MANIFEST.in</code></pre>
         </div>
       </section>
     </div>

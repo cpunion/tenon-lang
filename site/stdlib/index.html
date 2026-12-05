@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Complete Taut Standard Library Reference: searchable index of all 21 std/ namespaces including core, collections, math, simd, gpu, nn, net, web, db, ui, encoding, crypto, sync, os, interop, and testing.">
+  <meta name="description" content="Explore Taut's pure-Taut zero-GC standard library (auto-generated from std/): core, collections, cyclic_graph, text, math, simd, gpu, nn, ai, os, net, web, db, encoding, crypto, sync, ui, verify, lock, evolve, ffi, mem, interop, and testing.">
   <meta name="theme-color" content="#f8f7f3">
   <title>Standard Library — Taut</title>
   <link rel="icon" href="../mark.png" type="image/png">
@@ -44,343 +44,410 @@
   </header>
 
   <main id="main">
-    <section class="page-hero">
+    <section class="section" style="padding-bottom:1.5rem;">
       <div class="container">
-        <p class="eyebrow">Standard Library · 21 Namespaces</p>
+        <p class="eyebrow">Standard Library Reference &middot; <!-- BEGIN AUTO-GENERATED:STDLIB_COUNTS -->27 namespaces &middot; 107 modules<!-- END AUTO-GENERATED:STDLIB_COUNTS --></p>
         <h1>Pure-Taut Standard Library</h1>
-        <p class="lead">Zero-GC modules written in Taut and verified with Perceus <code>live_objects = 0</code>. Import any module via <code>import std.&lt;namespace&gt;.&lt;module&gt;</code> (default-qualified <code>module.symbol</code>, or explicit <code>.*</code> / <code>.{Name}</code>) — click any module chip below to open its source.</p>
+        <p class="lead">Zero-GC modules written in Taut and verified with Perceus <code>live_objects = 0</code> (auto-generated from <code>std/</code> via <code>scripts/sync_site.py</code> and guarded in CI). Import any module via <code>import std.&lt;namespace&gt;.&lt;module&gt;</code> (default-qualified <code>module.symbol</code>, or explicit <code>.*</code> / <code>.{Name}</code>) — click any module chip below to open its source.</p>
       </div>
     </section>
 
     <section class="section" data-filter-root>
       <div class="container">
+<!-- BEGIN AUTO-GENERATED:STDLIB -->
         <div class="filter-bar">
-          <input class="filter-input" type="search" placeholder="Search namespaces or modules (e.g. map, safetensors, http2, sqlite, gpu)..." aria-label="Search standard library" data-filter-input>
+          <input class="filter-input" type="search" placeholder="Search namespaces, modules, or symbols (e.g. cyclic_graph, llm, map, farkas, http2, gpu)..." aria-label="Search standard library" data-filter-input>
           <div class="filter-chips" role="group" aria-label="Filter by category">
-            <button type="button" class="chip" aria-pressed="true" data-filter-chip="all">All (21)</button>
-            <button type="button" class="chip" aria-pressed="false" data-filter-chip="core">Core &amp; Data</button>
-            <button type="button" class="chip" aria-pressed="false" data-filter-chip="ai">GPU, SIMD &amp; AI</button>
-            <button type="button" class="chip" aria-pressed="false" data-filter-chip="systems">OS, Net &amp; DB</button>
-            <button type="button" class="chip" aria-pressed="false" data-filter-chip="app">Web, UI &amp; Interop</button>
+            <button type="button" class="chip" aria-pressed="true" data-filter-chip="all">All (27)</button>
+            <button type="button" class="chip" aria-pressed="false" data-filter-chip="core">Core &amp; Data (9)</button>
+            <button type="button" class="chip" aria-pressed="false" data-filter-chip="verify">Formal, Memory &amp; FFI (5)</button>
+            <button type="button" class="chip" aria-pressed="false" data-filter-chip="ai">GPU, SIMD &amp; AI (4)</button>
+            <button type="button" class="chip" aria-pressed="false" data-filter-chip="systems">OS, Net, Sync &amp; DB (6)</button>
+            <button type="button" class="chip" aria-pressed="false" data-filter-chip="app">Web, UI &amp; Interop (3)</button>
           </div>
           <span style="font-family:var(--mono);font-size:.82rem;color:var(--muted);" data-filter-count></span>
         </div>
 
         <div class="stdlib-grid">
-          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/core types ops iter freestanding Option Result Eq Ord Hash StateMachine abs min max clamp">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/core core freestanding Q16_HALF Q16_ONE arena_align_up arena_alloc_offset arena_remaining crc16_ccitt_byte crc32_ieee_byte crc32_ieee_ptr q16_clamp q16_div q16_from_int q16_mul q16_to_int_trunc ring_advance ring_is_empty ring_is_full ring_is_pow2 ring_len ring_mask ring_pop_u8 ring_push_u8 ring_space iter AsyncIterator BytesIter EnumerateIter FilterIter Iterator ListIter MapIter RangeIter SkipIter TakeIter ZipIter bytes_iter enumerate_iter filter_iter iter_all iter_any iter_collect iter_count iter_find iter_fold iter_nth list_iter map_iter ops Add ByteReader ByteWriter Display Div Drop Eq Hash Index MatMul Mul Neg NonNegativeOf Ord PartialOrd StateMachine Sub Writer Zero abs all and_then any clear types ByteVal FiniteFloat HexNibble MaxBytes NonNegFloat NonNegative NonZero Positive PositiveFloat SliceRange UnitFloat clamp_non_neg div_exact hex_nibble is_alnum_byte is_alpha_byte is_digit_byte is_hex_byte is_lower_byte is_space_byte is_upper_byte parse_hex_digit parse_hex_digit_raw signum_int">
             <div class="stdlib-head">
               <span class="language-token">std/core</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/core">4 modules &rarr;</a>
             </div>
             <h3>Core Primitives &amp; Interfaces</h3>
-            <p class="stdlib-summary"><code>Option</code>, <code>Result</code>, refined types (<code>Positive</code>, <code>NonNegative</code>, <code>NonNegFloat</code>), <code>Eq</code>/<code>Ord</code>/<code>Hash</code>, <code>StateMachine</code>, and iterators.</p>
+            <p class="stdlib-summary"><code>Option</code>, <code>Result</code>, refined types (<code>Positive</code>, <code>NonNegative</code>), <code>Eq</code>/<code>Ord</code>/<code>Hash</code>, <code>StateMachine</code>, and iterators.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/types.taut">types</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/ops.taut">ops</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/iter.taut">iter</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/freestanding.taut">freestanding</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/iter.taut">iter</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/ops.taut">ops</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/types.taut">types</a>
             </div>
           </article>
-
-          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/collections map set ordered_map ordered_set deque heap lru bitvec bytes store algo">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/collections collections algo binary_search contains_item dedup index_of_item is_sorted is_sorted_by lower_bound max_item min_item sort sort_by upper_bound bitvec all and_with any clear_all clear_bit count_ones count_zeros filled first_set get is_empty len new not_in_place or_with push_bit set set_all to_indices toggle with_bits xor_with bytes append append_text as_ptr bytes_with_capacity bytes_zeroed equals find_byte from_hex from_text push read_u16_be read_u16_le read_u32_be read_u32_le read_u64_be read_u64_le slice to_hex to_text cyclic_graph CyclicGraph EdgeSlot NodeId NodeSlot add_edge add_node compact_node_edges edge_count get_or handle_to_node_id is_valid node_count node_gen node_id_to_handle node_slot pack_node_id remove_node set_val sum_2hop_from deque DequeIter back back_or capacity clear from_list front front_or iter next pop_back pop_back_or pop_front pop_front_or push_back push_front rotate_left rotate_right heap MaxHeap MinHeap into_sorted_list into_sorted_list_desc peek pop replace lru LruCache contains_key keys_mru put remove map extend for_each has insert keys keys_iter map_mix_hash map_next_pow2_cap map_random_seed rehash reserve retain ordered_map OrderedMap OrderedMapIter ceil_key floor_key max_entry min_entry range_keys values ordered_set OrderedSet OrderedSetIter ceil contains difference floor intersection range to_list union_with is_disjoint is_subset is_superset items symmetric_difference store Handle get_dense resolve_dense set_dense store_new">
             <div class="stdlib-head">
               <span class="language-token">std/collections</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/collections">11 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/collections">12 modules &rarr;</a>
             </div>
-            <h3>Value-Semantic Collections</h3>
-            <p class="stdlib-summary">Zero-GC maps, sets, queues, heaps, LRU caches, bitsets, and byte buffers with in-place reuse.</p>
+            <h3>Value-Semantic Collections &amp; Cyclic Graph</h3>
+            <p class="stdlib-summary">Zero-GC 16-way SwissTable <code>Map</code>, 32-way flat-arena B-Tree <code>OrderedMap</code>, 4-ary <code>Heap</code>, ring-buffer <code>Deque</code>, generational <code>Store</code>, and flat-POD <code>CyclicGraph</code>.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/map.taut">map</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/set.taut">set</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/ordered_map.taut">ordered_map</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/ordered_set.taut">ordered_set</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/algo.taut">algo</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/bitvec.taut">bitvec</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/bytes.taut">bytes</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/cyclic_graph.taut">cyclic_graph</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/deque.taut">deque</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/heap.taut">heap</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/lru.taut">lru</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/bitvec.taut">bitvec</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/bytes.taut">bytes</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/map.taut">map</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/ordered_map.taut">ordered_map</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/ordered_set.taut">ordered_set</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/set.taut">set</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/store.taut">store</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/algo.taut">algo</a>
             </div>
           </article>
-
-          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/text builder unicode string utf8">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/text text builder TextBuilder finish new push push_byte push_line push_str buf_push_int byte_at byte_len contains count_byte display ends_with find find_byte find_from int_to_text is_empty join_text len lines pad_left pad_right parse parse_float parse_int repeat replace_all replace_first rfind unicode is_valid_utf8 is_valid_utf8_bytes unicode_case_fold_char utf8_case_fold utf8_char_count utf8_chars utf8_encode_char utf8_eq_ignore_case utf8_from_chars utf8_grapheme_count utf8_graphemes utf8_is_char_boundary utf8_next_char utf8_next_grapheme utf8_slice_chars utf8_to_upper">
             <div class="stdlib-head">
               <span class="language-token">std/text</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/text">3 modules &rarr;</a>
             </div>
             <h3>Text, Builder &amp; Unicode</h3>
-            <p class="stdlib-summary">Linear-time string builder, UTF-8 rune utilities, splitting, trimming, and formatting.</p>
+            <p class="stdlib-summary">SIMD-accelerated scanning, linear-time string builder, UTF-8 rune utilities, splitting, trimming, and formatting.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/text/text.taut">text</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/text/builder.taut">builder</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/text/text.taut">text</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/text/unicode.taut">unicode</a>
             </div>
           </article>
-
-          <article class="stdlib-card" data-filter-item data-category="core ai" data-search="std/math decimal fft linalg math numerics sqrt abs min max clamp floor ceil round sum mean">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/math math decimal DEC_HALF_SCALE DEC_SCALE Decimal64 dec_abs dec_add dec_cmp dec_div dec_eq dec_from_cents dec_from_int dec_from_scaled dec_mul dec_neg dec_parse dec_sub dec_to_text dec_zero fft Complex c_abs2 c_add c_conj c_mul c_new c_sub cos_f64 dft_reference fft_energy fft_radix2 sin_f64 linalg SolveResult cholesky_solve lu_solve mat_norm_inf matvec_f64 solve_scaled_residual vec_norm_inf E LN2 PI SQRT2 TAU abs approx_eq bit_count ceil clamp deg_to_rad div_ceil div_floor floor gcd ilog2 ipow is_pow2 lcm leading_zeros lerp max mean midpoint numerics AccumMode DTypeKind DeviceCap ExecutionPlan OpRequirement PlacementPolicy ReproMode StageReceipt approx_eq_tol checked_numel dtype_byte_width dtype_eq dtype_name matmul_f32_contract plan_graph promote_dtype reduce_mean_f64 reduce_sum_f64_kahan sqrt sqrt_nonnegative_float">
             <div class="stdlib-head">
               <span class="language-token">std/math</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/math">6 modules &rarr;</a>
             </div>
-            <h3>Numerics, FFT, LinAlg &amp; Decimal</h3>
-            <p class="stdlib-summary">Overloaded &amp; variadic <code>abs</code>/<code>min</code>/<code>max</code>/<code>clamp</code>/<code>sqrt</code>/<code>floor</code>/<code>ceil</code>/<code>round</code>/<code>sum</code>/<code>mean</code>, radix-2 FFT, dense LinAlg, and exact decimal arithmetic.</p>
+            <h3>Math, Numerics, FFT &amp; Linear Algebra</h3>
+            <p class="stdlib-summary">Fixed-precision <code>Decimal</code>, IEEE-754 numerics, radix-2 FFT, verified square roots, and linear algebra kernels.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/math.taut">math</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/sqrt.taut">sqrt</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/numerics.taut">numerics</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/decimal.taut">decimal</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/fft.taut">fft</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/linalg.taut">linalg</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/decimal.taut">decimal</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/math.taut">math</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/numerics.taut">numerics</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/sqrt.taut">sqrt</a>
             </div>
           </article>
-
-          <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/nn tensor autograd module train safetensors gguf dlpack interop Linear TransformerEncoderLayer AdamW SGD GradScaler">
-            <div class="stdlib-head">
-              <span class="language-token">std/nn</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/nn">8 modules &rarr;</a>
-            </div>
-            <h3>Deep Learning &amp; Weight Formats</h3>
-            <p class="stdlib-summary">Compile-time shape-verified <code>Tensor[R, C]</code>, callable OOP modules (<code>Linear</code>, <code>TransformerEncoderLayer</code>, <code>AdamW</code>/<code>SGD</code>), autograd, DLPack, SafeTensors, and GGUF.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/tensor.taut">tensor</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/autograd.taut">autograd</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/module.taut">module</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/train.taut">train</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/safetensors.taut">safetensors</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/gguf.taut">gguf</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/dlpack.taut">dlpack</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/interop.taut">interop</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/gpu runtime tensor Metal CUDA Vulkan ROCm WebGPU">
-            <div class="stdlib-head">
-              <span class="language-token">std/gpu</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/gpu">2 modules &rarr;</a>
-            </div>
-            <h3>Multi-Backend GPU Runtime</h3>
-            <p class="stdlib-summary">Unified device buffers, command encoders, and GPU tensors across Metal, CUDA, Vulkan, WGSL, and ROCm.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/runtime.taut">runtime</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/tensor.taut">tensor</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/simd simd SimdVec vector neon avx2">
-            <div class="stdlib-head">
-              <span class="language-token">std/simd</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/simd">1 module &rarr;</a>
-            </div>
-            <h3>Portable Hardware SIMD</h3>
-            <p class="stdlib-summary">Portable <code>SimdVec[T, N]</code> operations lowering to ARM64 NEON, x86-64 AVX2, and Wasm SIMD128.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/simd/simd.taut">simd</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/os args env fs http io net path process print println read write open">
-            <div class="stdlib-head">
-              <span class="language-token">std/os</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/os">8 modules &rarr;</a>
-            </div>
-            <h3>OS, Filesystem &amp; Processes</h3>
-            <p class="stdlib-summary">Overloaded <code>print</code>/<code>println</code>, Pythonic <code>fs.read</code>/<code>write</code>/<code>open</code>, paths, env vars, CLI args, and subprocesses.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/io.taut">io</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/fs.taut">fs</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/path.taut">path</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/env.taut">env</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/args.taut">args</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/process.taut">process</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/net.taut">net</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/http.taut">http</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/net http http2 ws sse tls reactor async_net">
-            <div class="stdlib-head">
-              <span class="language-token">std/net</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/net">7 modules &rarr;</a>
-            </div>
-            <h3>Networking &amp; Wire Protocols</h3>
-            <p class="stdlib-summary">Non-blocking event reactor plus HTTP/1.1, HTTP/2, WebSockets, SSE, and TLS transport.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/http.taut">http</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/http2.taut">http2</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/ws.taut">ws</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/sse.taut">sse</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/tls.taut">tls</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/reactor.taut">reactor</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/async_net.taut">async_net</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="app" data-search="std/web app router middleware static server">
-            <div class="stdlib-head">
-              <span class="language-token">std/web</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/web">4 modules &rarr;</a>
-            </div>
-            <h3>Web Server &amp; Routing</h3>
-            <p class="stdlib-summary">Typed HTTP router, composable middleware pipelines, and static file serving.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/app.taut">app</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/router.taut">router</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/middleware.taut">middleware</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/static.taut">static</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/db sqlite postgres ddl pool sql">
-            <div class="stdlib-head">
-              <span class="language-token">std/db</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/db">4 modules &rarr;</a>
-            </div>
-            <h3>SQLite, PostgreSQL &amp; Pooling</h3>
-            <p class="stdlib-summary">Native SQL drivers, connection pooling, and DDL helpers paired with schema evolution.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/sqlite.taut">sqlite</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/postgres.taut">postgres</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/pool.taut">pool</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/ddl.taut">ddl</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/encoding json toml csv base64 url dotenv compress gzip">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/encoding encoding base64 base64_decode base64_decode_text base64_encode base64_encode_text base64_url_decode base64_url_encode base64_url_encode_no_pad compress adler32 crc32 deflate_compress deflate_decompress deflate_decompress_from gzip_compress gzip_decompress zlib_compress zlib_decompress csv csv_encode csv_encode_row csv_parse dotenv dotenv_lookup dotenv_parse lookup parse json FromJson JsonEntry JsonError JsonParsed JsonSchema JsonValue ToJson append array as_bool as_float as_int as_str at codepoint_to_utf8 derive_from_json_impl derive_json_schema_impl derive_to_json_impl display get get_bool get_float get_int get_str toml TomlDoc get_int_array get_raw get_str_array has_key keys len parse_toml section_keys url QueryPair query_encode query_parse url_decode url_encode">
             <div class="stdlib-head">
               <span class="language-token">std/encoding</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/encoding">7 modules &rarr;</a>
             </div>
-            <h3>Data Formats &amp; Compression</h3>
-            <p class="stdlib-summary">Pure-Taut codecs for JSON, TOML, CSV, Base64, URLs, <code>.env</code>, and compression.</p>
+            <h3>Serialization &amp; Compression</h3>
+            <p class="stdlib-summary">SIMD-scanned JSON, TOML, CSV, Base64, URL encoding, <code>.env</code> parsing, and lossless compression.</p>
             <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/base64.taut">base64</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/compress.taut">compress</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/csv.taut">csv</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/dotenv.taut">dotenv</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/json.taut">json</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/toml.taut">toml</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/csv.taut">csv</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/base64.taut">base64</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/url.taut">url</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/dotenv.taut">dotenv</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/compress.taut">compress</a>
             </div>
           </article>
-
-          <article class="stdlib-card" data-filter-item data-category="app" data-search="std/ui gpui_app layout scene vdom tui openui font_raster">
-            <div class="stdlib-head">
-              <span class="language-token">std/ui</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/ui">7 modules &rarr;</a>
-            </div>
-            <h3>GPU Desktop UI, VDOM &amp; TUI</h3>
-            <p class="stdlib-summary">Hardware-accelerated scene graph, flexbox layout, glyph rasterizer, VDOM, and terminal UI.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/gpui_app.taut">gpui_app</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/scene.taut">scene</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/layout.taut">layout</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/font_raster.taut">font_raster</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/vdom.taut">vdom</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/openui.taut">openui</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/tui.taut">tui</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/sync sync sched async channel mutex future">
-            <div class="stdlib-head">
-              <span class="language-token">std/sync</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/sync">2 modules &rarr;</a>
-            </div>
-            <h3>Concurrency &amp; Async Scheduler</h3>
-            <p class="stdlib-summary">Channels, mutexes, deterministic task scheduling, and async future combinators.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/sync/sync.taut">sync</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/sync/sched.taut">sched</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="app ai" data-search="std/interop python objc ffi dlpack c-abi">
-            <div class="stdlib-head">
-              <span class="language-token">std/interop</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/interop">2 modules &rarr;</a>
-            </div>
-            <h3>Python &amp; Objective-C Interop</h3>
-            <p class="stdlib-summary">Direct Python C-API / DLPack bridge and macOS Objective-C runtime bindings.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/interop/python.taut">python</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/interop/objc.taut">objc</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/crypto sha256 hmac ed25519 aes hash">
-            <div class="stdlib-head">
-              <span class="language-token">std/crypto</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/crypto">1 module &rarr;</a>
-            </div>
-            <h3>Cryptography</h3>
-            <p class="stdlib-summary">Constant-time cryptographic hashing, MACs, and secure byte primitives.</p>
-            <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/crypto/crypto.taut">crypto</a>
-            </div>
-          </article>
-
-          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/regex regex pattern match">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/regex regex CharClass NfaState regex_compile regex_find regex_full_match regex_is_match">
             <div class="stdlib-head">
               <span class="language-token">std/regex</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/regex">1 module &rarr;</a>
             </div>
             <h3>Regular Expressions</h3>
-            <p class="stdlib-summary">Linear-time NFA regex matching without catastrophic backtracking.</p>
+            <p class="stdlib-summary">Linear-time zero-backtracking regular expression matching and capture groups.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/regex/regex.taut">regex</a>
             </div>
           </article>
-
-          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/time time clock duration instant">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/time time DateTime Duration Instant TimeZone ZonedDateTime add add_secs as_micros as_millis as_nanos as_secs civil_from_days cmp datetime_to_unix_secs days_from_civil days_in_month_gregorian diff_secs duration_from_secs_ms elapsed elapsed_ms elapsed_ns eq fixed_offset format_offset_rfc3339">
             <div class="stdlib-head">
               <span class="language-token">std/time</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/time">1 module &rarr;</a>
             </div>
-            <h3>Time &amp; Clocks</h3>
-            <p class="stdlib-summary">Monotonic high-resolution timers, wall-clock timestamps, and durations.</p>
+            <h3>Time, Clocks &amp; Durations</h3>
+            <p class="stdlib-summary">Monotonic and wall clocks, durations, RFC-3339 timestamps, and timezone helpers.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/time/time.taut">time</a>
             </div>
           </article>
-
-          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/random rng prng pcg xoshiro">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/random random rng choose from_seed next_bool next_bounded next_float01 next_int next_non_neg range_int shuffle">
             <div class="stdlib-head">
               <span class="language-token">std/random</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/random">1 module &rarr;</a>
             </div>
-            <h3>Deterministic Randomness</h3>
-            <p class="stdlib-summary">Seedable PRNGs for reproducible simulations, sampling, and property testing.</p>
+            <h3>Deterministic PRNG</h3>
+            <p class="stdlib-summary">Seedable SplitMix64 / Xoshiro256** random generators and distribution samplers.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/random/rng.taut">rng</a>
             </div>
           </article>
-
-          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/log log structured tracing">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/testing testing assert assert_approx_eq assert_contains_text assert_eq assert_eq_int assert_eq_text assert_err assert_false assert_list_eq assert_ne assert_none assert_ok assert_ok_eq assert_some assert_some_eq assert_true">
+            <div class="stdlib-head">
+              <span class="language-token">std/testing</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/testing">1 module &rarr;</a>
+            </div>
+            <h3>Assertions &amp; Test Harness</h3>
+            <p class="stdlib-summary">Typed equality assertions, float tolerance checks, and stdlib regression helpers.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/testing/assert.taut">assert</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="verify" data-search="std/verify verify checkfree lemma model_check strict_match verify_model_check_metadata">
+            <div class="stdlib-head">
+              <span class="language-token">std/verify</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/verify">1 module &rarr;</a>
+            </div>
+            <h3>Formal Verification Attributes</h3>
+            <p class="stdlib-summary">Importable <code>@verify.model_check</code>, <code>@verify.lemma</code>, <code>@verify.checkfree</code>, and <code>@verify.strict_match</code> with compile-time validation.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/verify/verify.taut">verify</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="verify" data-search="std/lock lock acquires lattice verify_lock_lattice">
+            <div class="stdlib-head">
+              <span class="language-token">std/lock</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/lock">1 module &rarr;</a>
+            </div>
+            <h3>Deadlock-Free Lock Lattice</h3>
+            <p class="stdlib-summary">100% pure-Taut <code>@comptime.check</code> verifier for <code>@lock.lattice</code> and <code>@lock.acquires</code> catching direct and transitive lock inversions (<code>E0953</code>).</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/lock/lock.taut">lock</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="verify" data-search="std/evolve evolve alias allow_loss archive field from migration requires_cap retain schema supports_cap verify_evolve_metadata">
+            <div class="stdlib-head">
+              <span class="language-token">std/evolve</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/evolve">1 module &rarr;</a>
+            </div>
+            <h3>Verified Schema Evolution</h3>
+            <p class="stdlib-summary">Importable <code>@evolve.schema</code>, <code>@evolve.field</code>, and <code>@evolve.migration</code> for SMT-proved bidirectional lenses and expand/contract SQL.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/evolve/evolve.taut">evolve</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="verify" data-search="std/mem mem arena fip no_heap verify_mem_contracts">
+            <div class="stdlib-head">
+              <span class="language-token">std/mem</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/mem">1 module &rarr;</a>
+            </div>
+            <h3>Memory &amp; Reuse Contracts</h3>
+            <p class="stdlib-summary">Importable <code>@mem.no_heap</code>, <code>@mem.arena</code>, and <code>@mem.fip</code> static allocation and Functional-In-Place reuse contracts.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/mem/mem.taut">mem</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="verify" data-search="std/ffi ffi align c_src export link packed repr verify_ffi_metadata">
+            <div class="stdlib-head">
+              <span class="language-token">std/ffi</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/ffi">1 module &rarr;</a>
+            </div>
+            <h3>C-ABI Layout &amp; Linkage</h3>
+            <p class="stdlib-summary">Importable <code>@ffi.repr(C)</code>, <code>@ffi.packed</code>, <code>@ffi.align</code>, <code>@ffi.export</code>, <code>@ffi.link</code>, and <code>@ffi.c_src</code>.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ffi/ffi.taut">ffi</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/ai ai cli gguf GGUF_TYPE_ARRAY GGUF_TYPE_BOOL GGUF_TYPE_FLOAT32 GGUF_TYPE_FLOAT64 GGUF_TYPE_INT16 GGUF_TYPE_INT32 GGUF_TYPE_INT64 GGUF_TYPE_INT8 GGUF_TYPE_STRING GGUF_TYPE_UINT16 GGUF_TYPE_UINT32 GGUF_TYPE_UINT64 GGUF_TYPE_UINT8 GgufModelMeta GgufTensorInfo U32FloatBits gguf_decode_token gguf_encode_llama3_chat gguf_encode_segment gguf_find_tensor_info gguf_find_tensor_off gguf_find_tensor_type gguf_tensor_byte_len parse_gguf_full hal LlmPipelines ai_backend_kind ai_buf_alloc ai_buf_free ai_buf_read_f32 ai_buf_read_i32 ai_buf_write_bytes ai_buf_write_f32 ai_buf_write_i32 ai_ceil_div ai_cmd_begin ai_cmd_commit_wait ai_compile_llm_pipelines ai_fd_close ai_fd_open ai_fd_pread_buf ai_gpu_device_name ai_gpu_init ai_gpu_vram_mb ai_mmap_file ai_mmap_read_bytes ai_mmap_size ai_now_ms ai_rss_mb kernels GpuParams k_add_vec k_argmax_stage1 k_argmax_stage2 k_embed_q4_0 k_embed_q4_0_batch k_embed_q6_k k_embed_q6_k_batch k_embed_q8_0 k_embed_q8_0_batch k_gemv_f32 k_gqa_attn k_gqa_prefill_attn k_moe_expert_accum k_moe_topk_router k_paged_gqa_decode k_paged_gqa_decode_f32 k_paged_gqa_prefill k_paged_kv_scatter k_precompute_rope_inv k_q4_0_gate_up_swiglu k_q4_0_gemm_batch_mma k_q4_0_gemm_small_b k_q4_0_gemv llm GenerateResult LayerWeights MoECache acquire arch bos_id d_ff d_model detokenize device_name eos_id error free generate is_ready load n_heads n_kv n_layers new now_ms prefill rss_mb server main">
+            <div class="stdlib-head">
+              <span class="language-token">std/ai</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/ai">6 modules &rarr;</a>
+            </div>
+            <h3>100% Pure-Taut LLM &amp; MoE Inference</h3>
+            <p class="stdlib-summary">Cross-backend quantized GGUF LLM &amp; sparse MoE inference (Q4_0/Q4_1/Q6_K/Q8_0), unified Metal/CUDA HAL, streaming CLI, and OpenAI SSE server.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ai/cli.taut">cli</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ai/gguf.taut">gguf</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ai/hal.taut">hal</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ai/kernels.taut">kernels</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ai/llm.taut">llm</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ai/server.taut">server</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/nn nn autograd GradTensor ParamData ParamGroup Parameter Tensor add backward cross_entropy data div empty gelu grad item layer_norm len matmul mse_loss mul neg new relu scale dlpack DLDataType DLDevice DLTensor dl_device_cpu dl_device_metal dl_dtype_bf16 dl_dtype_f16 dl_dtype_f32 dlpack_from_f16_list kDLBfloat kDLCPU kDLCUDA kDLFloat kDLInt kDLMetal kDLUInt kDLVulkan kDLWebGPU gguf GGML_TYPE_F16 GGML_TYPE_F32 GGML_TYPE_Q4_0 GGML_TYPE_Q8_0 GGUF_MAGIC_LE GGUF_VERSION_3 GgufHeader ggml_tensor_bytes gguf_encode_header gguf_parse_header gpu/gpu_ops NnLinearDims metal_linear_forward metal_mlp2_forward_timed nn_bias_add nn_linear_relu_graph nn_matmul_kernel nn_relu_act gpu/transformer_mps MpsTransformer TransformerConfig TransformerWeightsF16 argmax_f16 cpu_transformer_forward_ref destroy forward_tokens from_weights reset_kv_cache tf_causal_mask_f16 tf_embed_lookup_f16 tf_kv_cache_write_f16 tf_residual_add_f16 tf_rmsnorm_f16 tf_rope_f16 tf_swiglu_f16 tf_transpose_from_heads_f16 tf_transpose_to_heads_f16 transformer_export_safetensors transformer_load_safetensors transformer_param_count transformer_weights_init gpu/transformer_tpu shlo_bf16_matmul shlo_int8_matmul shlo_llama3_block_bf16 shlo_llama3_full_model shlo_llama3_fused_unrolled shlo_llama3_gqa_int8mxu_unrolled shlo_w4a16_matmul shlo_w4a8_matmul shlo_w4a8_packed_matmul shlo_w8a16_matmul gpu interop DLViewDesc OnnxNodeDesc dlpack_release_consumer dlpack_validate_zero_copy dlview_is_broadcast_aliased onnx_validate_graph module AdamW GradScaler Linear MixedPrecisionLinear SGD SelfAttention TransformerEncoderLayer add_params attention_weights call forward get_scale parameters step sync_f16 weight_f16_len zero_grad safetensors Float64Bits SafeTensorEntry SafeTensorsFile f16_bits_to_f64 f64_to_f16_bits safetensors_encode_f16 safetensors_get_f16 safetensors_parse AdamWParamState Dim PosFloat UnitInterval adamw_state_new adamw_step dot_f32_simd nn_abs nn_det_weight nn_exp nn_ln nn_max nn_min nn_sqrt nn_tanh sgd_step train AllReduceOutcome OpRegistration RankGrad RmsNormGrad RngKey TrainCheckpoint TrainStepReceipt apply_stateless_dropout checkpoint_save checkpoint_validate_restore dp_allreduce_weighted grads_all_finite key_uniform01 rmsnorm_amp_train_step rmsnorm_forward rmsnorm_op_spec rmsnorm_vjp rng_key_new split_step_key validate_training_ops">
+            <div class="stdlib-head">
+              <span class="language-token">std/nn</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/nn">12 modules &rarr;</a>
+            </div>
+            <h3>Neural Nets, Autograd &amp; GPU Training</h3>
+            <p class="stdlib-summary">PyTorch-style statically shape-checked <code>Linear</code>, <code>TransformerEncoderLayer</code>, reverse-mode autograd, AdamW/AMP training, SafeTensors, GGUF, and DLPack.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/autograd.taut">autograd</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/dlpack.taut">dlpack</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/gguf.taut">gguf</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/gpu/gpu_ops.taut">gpu/gpu_ops</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/gpu/transformer_mps.taut">gpu/transformer_mps</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/gpu/transformer_tpu.taut">gpu/transformer_tpu</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/gpu.taut">gpu</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/interop.taut">interop</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/module.taut">module</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/safetensors.taut">safetensors</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/tensor.taut">tensor</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/train.taut">train</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/gpu gpu attr graph kernel struct cuda/cuda CudaBuffer CudaKernel compile cuda_compute_cap cuda_device_name cuda_init cuda_peak_gbs cuda_sm_count cuda_sync cuda_vram_mb free from_f16_list from_f32_list from_u32_list launch_3buf_u32 read_f16 read_f32 uninit metal/gpu GpuBuffer GpuComputePipeline GpuGraphPlan GpuQuadPass QuadInstance active_bucket arena_bytes begin bench_ms bench_replay_ms bench_stream_ms bind_input bind_output compile_msl destroy dispatch4 dispatch_tiled4 donated_bytes from_bf16_list from_bytes metal/mps MpsBatch commit_and_wait mps_available mps_batched_gemm_f16_raw mps_blit_copy mps_dispatch6 mps_download_f16_at mps_download_f32_at mps_gemm_f16_raw mps_gemm_f32_raw mps_softmax_f16_raw mps_softmax_f32_raw mps_upload_f16_at mps_upload_u32_at mps_write_params4 rocm/rocm_stream runtime ExecTrace FallbackPolicy GraphBackend GraphExecution gpu_auto_linear_relu gpu_auto_mlp gpu_last_linear_relu_trace gpu_run_linear_relu gpu_run_mlp tensor FP8 IQ4_XS Int4 MXFP4 MatMulParams Matrix NdTensor Q2_K Q3_K Q4_0 Q4_K Q5_0 Q5_1 Q5_K Q6_K Q8_0 Shape Tensor2D Tensor3D Tensor4D add matmul mul tpu/tpu TPU_BF16 TPU_F16 TPU_F32 TPU_S32 TPU_S4 TPU_S8 TpuBuffer TpuExecutable bf16_list_to_f32 compile_mlir f32_list_to_bf16 from_bf16_1d from_bf16_2d from_f32_1d from_f32_2d from_s4_2d from_s8_2d read_bf16 run_2 run_3 run_many run_pipelined vulkan/gpu VkBuffer read_into_f32 vk_device_name vk_info vk_init vk_self_test window/window WinEvent win_begin_text win_clear_scissor win_clipboard_get win_draw_text win_gpu_name win_height win_open win_poll_event win_present win_save_png win_set_scissor win_width">
+            <div class="stdlib-head">
+              <span class="language-token">std/gpu</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/gpu">10 modules &rarr;</a>
+            </div>
+            <h3>Single-Source GPU &amp; Tensor Runtime</h3>
+            <p class="stdlib-summary"><code>@gpu.kernel</code> / <code>@gpu.graph</code> attributes, statically shaped <code>Matrix[R, C]</code>, Metal/MPS, CUDA, Vulkan, ROCm, TPU StableHLO, and GPU windowing.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/attr.taut">attr</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/cuda/cuda.taut">cuda/cuda</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/metal/gpu.taut">metal/gpu</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/metal/mps.taut">metal/mps</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/rocm/rocm_stream.taut">rocm/rocm_stream</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/runtime.taut">runtime</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/tensor.taut">tensor</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/tpu/tpu.taut">tpu/tpu</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/vulkan/gpu.taut">vulkan/gpu</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/window/window.taut">window/window</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/simd simd add bytes_cmpeq_mask16 bytes_cmpgt_mask16 bytes_cmplt_mask16 cmpeq_mask cmpeq_vec_mask cmplt_mask div dot f32x4_load f32x8_from_halves f32x8_load f32x8_splat f64x4_load fma lane max min mul reduce_sum select set_lane shuffle sub">
+            <div class="stdlib-head">
+              <span class="language-token">std/simd</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/simd">1 module &rarr;</a>
+            </div>
+            <h3>First-Class Hardware SIMD</h3>
+            <p class="stdlib-summary">Portable <code>Float32x4</code>, <code>Float32x8</code>, <code>Float64x4</code>, <code>Int32x4</code>, <code>Int64x4</code>, <code>UInt8x16</code> + 16B bitmask probes across LLVM AOT, Cranelift JIT, and Wasm32 <code>v128</code>.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/simd/simd.taut">simd</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/os os args CliArgs flag_count get_int_opt get_opt get_opt_or has_flag parse_args positional_count positionals env cwd from_dotenv_file get get_or_dotenv set fs File FileMeta FileSystem FsError MemFs OsFs SEEK_CURRENT SEEK_END SEEK_START close exists flush is_dir is_file is_open message mkdir_all new open read read_bytes read_dir remove_dir_all remove_file http HttpStream next_line io Console Stderr Stdout eprint eprintln print println read_line net TcpListener TcpStream UdpSocket UnixListener UnixStream accept dns_lookup invalid local_port recv_from send_to set_nonblocking tcp_connect tcp_listen udp_bind unix_connect unix_listen write path SafeRelPath extension file_name file_stem is_absolute is_safe_rel_path is_valid join normalize parent parse shell_quote with_extension process CommandOutput ExecOutput exec is_ok spawn_capture">
+            <div class="stdlib-head">
+              <span class="language-token">std/os</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/os">8 modules &rarr;</a>
+            </div>
+            <h3>OS, Filesystem, Process &amp; Sockets</h3>
+            <p class="stdlib-summary">Files, directories, paths, environment variables, CLI args, subprocesses, stdio, and blocking sockets.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/args.taut">args</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/env.taut">env</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/fs.taut">fs</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/http.taut">http</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/io.taut">io</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/net.taut">net</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/path.taut">path</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/process.taut">process</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/net net async_net AsyncExecutor AsyncScope CancelToken WAIT_KIND_READ WAIT_KIND_TIMER WAIT_KIND_WRITE WAIT_KIND_YIELD async_accept async_accept_nb async_select_readable2 async_sleep_cancellable async_sleep_ms async_tcp_read async_tcp_write async_wait_readable async_wait_writable cancel cancel_and_join child close is_cancelled join2 join_all len http HttpConn HttpConnLimits HttpHeader HttpRequest HttpResponse ascii_eq_ignore_case encode_http_request encode_http_response get header http_bad_request http_connect http_default_limits http_get http_json http_not_found http_ok http_post http_response http_serve_conn http_serve_multiplexed http_serve_multiplexed_hardened http_serve_reactor http2 H2Connection H2Frame H2Header H2StepResult H2Stream H2StreamState H2_CLIENT_PREFACE H2_DEFAULT_WINDOW_SIZE H2_ERR_FLOW_CONTROL_ERROR H2_ERR_NO_ERROR H2_ERR_PROTOCOL_ERROR H2_ERR_REFUSED_STREAM H2_FLAG_ACK H2_FLAG_END_HEADERS H2_FLAG_END_STREAM H2_FRAME_CONTINUATION H2_FRAME_DATA H2_FRAME_GOAWAY H2_FRAME_HEADERS H2_FRAME_PING H2_FRAME_PRIORITY H2_FRAME_PUSH_PROMISE H2_FRAME_RST_STREAM H2_FRAME_SETTINGS reactor EVENT_EOF EVENT_READ EVENT_WRITE event_flags event_is_eof event_is_readable event_is_writable event_token invalid is_open reactor_open register unregister wait sse SseEvent sse_format_event sse_http_response sse_parse_stream tls SSL_CTRL_SET_TLSEXT_HOSTNAME SSL_ERROR_WANT_READ SSL_ERROR_WANT_WRITE SSL_FILETYPE_PEM SSL_VERIFY_NONE SSL_VERIFY_PEER ShutdownToken TlsContext TlsStream accept_fd connect_fd connect_fd_sni enable_verify_peer https_get_with_context https_serve_loop https_serve_stream is_shutdown load_cert_key new read_reactor read_text request_shutdown ws WS_OP_BINARY WS_OP_CLOSE WS_OP_CONT WS_OP_PING WS_OP_PONG WS_OP_TEXT WsFrame base64_encode sha1_digest ws_accept_key ws_decode_frame ws_encode_frame ws_upgrade_response">
+            <div class="stdlib-head">
+              <span class="language-token">std/net</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/net">7 modules &rarr;</a>
+            </div>
+            <h3>Async Reactor, HTTP/1.1–2, TLS, WS &amp; SSE</h3>
+            <p class="stdlib-summary">Non-blocking OS reactor, Slowloris-hardened C10K HTTP/1.1, HTTP/2 framing, TLS, WebSockets, and Server-Sent Events.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/async_net.taut">async_net</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/http.taut">http</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/http2.taut">http2</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/reactor.taut">reactor</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/sse.taut">sse</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/tls.taut">tls</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/ws.taut">ws</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/db db ddl SqlDdl col derive_sql_ddl_impl primary_key sql_check_clause_for sql_create_table_for table unique pool ConnPool PooledConn acquire acquire_guard acquire_healthy active_count close conn_pool_new get is_checked_out release postgres PgClient PgFrame PgRow begin bytes_to_hex col_by_name col_index commit hmac_sha256 invalid is_open pbkdf2_hmac_sha256 pg_base64_decode pg_base64_encode pg_connect pg_decode_data_row pg_decode_frame pg_decode_row_desc pg_encode_bind pg_encode_data_row pg_encode_describe_portal pg_encode_execute sqlite SQLITE_DONE SQLITE_OK SQLITE_ROW SqliteDb exec query_int query_text sql_create_table_ddl sqlite_open">
+            <div class="stdlib-head">
+              <span class="language-token">std/db</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/db">4 modules &rarr;</a>
+            </div>
+            <h3>SQLite, PostgreSQL, Pools &amp; Typed DDL</h3>
+            <p class="stdlib-summary">Embedded SQLite, PostgreSQL wire client, connection pooling, and <code>@ddl.table</code> / <code>@ddl.col</code> typed schema definitions.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/ddl.taut">ddl</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/pool.taut">pool</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/postgres.taut">postgres</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/sqlite.taut">sqlite</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/sync sync sched join preemptions spawn steals tasks_completed workers yield_now ChannelStream ORDER_ACQUIRE ORDER_ACQ_REL ORDER_RELAXED ORDER_RELEASE ORDER_SEQ_CST SelectReady TaskScope Thread async_stream_collect cancel cancel_and_join cas channel_stream close fetch_add fetch_sub get hw_concurrency is_cancelled join_all len load topology DigestRefBlobArchetype FencedIncrementalArchetype SnapshotReplaceArchetype SyncArchetype VolatilePrefixDeltaArchetype archetype_name axis channel client partition reconciled requires_epoch_fence stream subscriber supports_bounded_reset verify_sync_topology view">
+            <div class="stdlib-head">
+              <span class="language-token">std/sync</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/sync">3 modules &rarr;</a>
+            </div>
+            <h3>Concurrency, Channels, Scheduler &amp; Topology</h3>
+            <p class="stdlib-summary">Mutexes, atomics, MPMC channels, N-way <code>select</code>, structured task scheduling, and pure-Taut <code>@sync.*</code> stream/view topology checks.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/sync/sched.taut">sched</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/sync/sync.taut">sync</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/sync/topology.taut">topology</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/crypto crypto base64_decode_any base64url_encode crypto_base64_encode crypto_bytes_to_hex crypto_hmac_sha256 crypto_hmac_sha256_hex crypto_pbkdf2_hmac_sha256 crypto_sha1_bytes crypto_sha1_hex crypto_sha256_bytes crypto_sha256_hex ct_eq ct_eq_bytes jwt_sign_hs256 jwt_verify_hs256">
+            <div class="stdlib-head">
+              <span class="language-token">std/crypto</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/crypto">1 module &rarr;</a>
+            </div>
+            <h3>Cryptography &amp; Hashing</h3>
+            <p class="stdlib-summary">SHA-256, HMAC, CSPRNG, constant-time equality, and cryptographic building blocks.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/crypto/crypto.taut">crypto</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/log log LOG_DEBUG LOG_ERROR LOG_INFO LOG_WARN Logger debug error format_record info json log_fields log_level_name new should_log warn with_level">
             <div class="stdlib-head">
               <span class="language-token">std/log</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/log">1 module &rarr;</a>
             </div>
             <h3>Structured Logging</h3>
-            <p class="stdlib-summary">Leveled diagnostics and structured JSON log formatting.</p>
+            <p class="stdlib-summary">Zero-allocation leveled structured logging with key-value fields.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/log/log.taut">log</a>
             </div>
           </article>
-
-          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/testing assert test stdlib_phase1_test">
+          <article class="stdlib-card" data-filter-item data-category="app" data-search="std/web web app RouteEntry WebApp delete dispatch_core get head infer_mime_type into_handler mount_annotated_routes patch post put route serve serve_static_with sse static_dir_with static_path_is_safe use_mw web_app_new with_openapi ws middleware Handler compose_middlewares cors_middleware format_access_log_json request_id_middleware security_headers_middleware structured_log_middleware timing_middleware router Context RadixEdge RadixLookup RadixMethodSlot RadixNode RadixRouter RouteMatch RouteParam bad_request body header insert json json_body json_raw lookup match_route_pattern not_found ok param param_int query radix_router_new text static serve_static_file">
             <div class="stdlib-head">
-              <span class="language-token">std/testing</span>
-              <a href="https://github.com/taut-lang/taut/tree/main/std/testing">2 modules &rarr;</a>
+              <span class="language-token">std/web</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/web">4 modules &rarr;</a>
             </div>
-            <h3>Assertions &amp; Test Suites</h3>
-            <p class="stdlib-summary">Assertion helpers and leak-checked suites executed via <code>taut test</code>.</p>
+            <h3>Web Application Framework</h3>
+            <p class="stdlib-summary">Typed <code>@web.get</code>/<code>@web.post</code>/<code>@web.ws</code>/<code>@web.sse</code> routing, middleware pipeline, and static asset serving.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/testing/assert.taut">assert</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/testing/stdlib_phase1_test.taut">stdlib_phase1_test</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/app.taut">app</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/middleware.taut">middleware</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/router.taut">router</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/static.taut">static</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="app" data-search="std/ui ui font_raster GLYPH_CELL_H GLYPH_CELL_W GLYPH_PAD_X GlyphAtlasBuffer GlyphQuad TextRasterResult bitmap_5x7_row blit_glyph_5x7 find_packed_glyph glyph_atlas_buffer_new maybe_blit_glyph_5x7 rasterize_text_run gpui_app GpuiActionEvent HitTarget gpui_dispatch_click gpui_extract_targets gpui_focus_next gpui_hit_test gpui_hovered_action gpui_point_in_target layout LayoutBox LayoutRect layout_vdom openui OpenUiCall OpenUiComponentSchema OpenUiDoc OpenUiExpr OpenUiStatement openui_default_schemas openui_generate_system_prompt openui_parse_stream openui_to_vdom scene A11yNode A11yRole ClipRect GlyphAtlasPacker GlyphAtlasRect SceneGraph SceneQuad alloc_glyph layout_to_a11y_tree layout_to_scene new scene_clip_quads vdom_to_scene tui TuiBuffer TuiCell render_vdom_to_tui tui_blank_cell tui_buffer_new tui_buffer_to_plain_text tui_diff_ansi tui_draw_box tui_draw_text tui_set_cell vdom UiStateEntry UiStore VDomPatch VElement VNode VProp diff_vdom patches_to_json ui_store_get ui_store_get_or ui_store_new ui_store_set vel vel_keyed vnode_key vnode_prop vnode_prop_or vnode_to_html vtext">
+            <div class="stdlib-head">
+              <span class="language-token">std/ui</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/ui">7 modules &rarr;</a>
+            </div>
+            <h3>GPU Desktop UI, OpenUI Web &amp; TUI</h3>
+            <p class="stdlib-summary">Unified declarative VDOM, flexbox layout engine, GPU scene graph &amp; font rasterization, native desktop <code>gpui_app</code>, OpenUI Web, and terminal UI.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/font_raster.taut">font_raster</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/gpui_app.taut">gpui_app</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/layout.taut">layout</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/openui.taut">openui</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/scene.taut">scene</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/tui.taut">tui</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/vdom.taut">vdom</a>
+            </div>
+          </article>
+          <article class="stdlib-card" data-filter-item data-category="app" data-search="std/interop interop objc ObjcObj drop objc_class objc_nsstring objc_subclass_with_method send0_int send0_obj send1_int send1_obj to_text python PyObj append attach_exported_float_method attach_exported_method attach_native_method attr call0 call1 call2 call3 get_item is_instance is_valid method0 method1 method2 py_bool py_dict_new py_eval py_exec py_float py_import py_init">
+            <div class="stdlib-head">
+              <span class="language-token">std/interop</span>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/interop">2 modules &rarr;</a>
+            </div>
+            <h3>Python &amp; Objective-C Native Interop</h3>
+            <p class="stdlib-summary">Dynamic <code>libpython3</code> bridge with zero-copy <code>memoryview</code> / PEP 703 No-GIL support, plus native Apple Objective-C runtime interop.</p>
+            <div class="mod-pills">
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/interop/objc.taut">objc</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/interop/python.taut">python</a>
             </div>
           </article>
         </div>
+<!-- END AUTO-GENERATED:STDLIB -->
       </div>
     </section>
   </main>

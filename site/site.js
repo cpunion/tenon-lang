@@ -6,25 +6,28 @@
 (function (global) {
   "use strict";
 
+/* BEGIN AUTO-GENERATED:TAUT_LEXER */
   const TAUT_KEYWORDS = new Set([
-    "pub", "fn", "pure", "async", "await", "let", "var", "const",
-    "type", "record", "enum", "union", "interface", "impl",
-    "for", "in", "if", "else", "match", "while", "return", "break",
-    "continue", "defer", "discard", "where", "requires", "ensures", "decreases",
-    "invariant", "mutate", "ghost", "assert", "unsafe", "import", "as",
-    "comptime", "macro", "attr", "quote", "unquote", "inout", "extern", "dyn",
-    "forall", "exists", "old", "self", "result", "true", "false"
+    "import", "as", "pub", "type", "record", "enum", "interface", "impl",
+    "for", "in", "dyn", "fn", "pure", "async", "await", "inout",
+    "comptime", "where", "let", "var", "if", "else", "while", "break",
+    "continue", "defer", "unsafe", "extern", "union", "const", "match", "return",
+    "assert", "mutate", "true", "false", "discard", "requires", "ensures", "decreases",
+    "invariant", "ghost", "macro", "attr", "quote", "unquote", "forall", "exists",
+    "old", "self", "result", "phase", "select", "io"
   ]);
 
   const TAUT_BUILTIN_TYPES = new Set([
-    "Int", "Int8", "Int16", "Int32", "Int64",
-    "UInt8", "UInt16", "UInt32", "UInt64", "USize",
-    "Float", "Float16", "Float32", "Float64", "BFloat16",
-    "Bool", "Text", "Bytes", "Unit", "Any", "Self",
-    "List", "Map", "Set", "OrderedMap", "OrderedSet",
-    "Option", "Result", "Future", "Tensor", "SimdVec",
-    "StateMachine", "Ptr", "MutPtr", "CVoid"
+    "Int", "Int8", "Int16", "Int32", "Int64", "UInt8",
+    "UInt16", "UInt32", "UInt64", "USize", "Float", "Float16",
+    "Float32", "Float64", "BFloat16", "Float32x4", "Float32x8", "Float64x4",
+    "Int32x4", "Int64x4", "UInt8x16", "Bool", "Text", "Bytes",
+    "Unit", "Any", "Self", "List", "Map", "Set",
+    "OrderedMap", "OrderedSet", "Deque", "Heap", "Store", "Handle",
+    "CyclicGraph", "Option", "Result", "Future", "AsyncIterator", "Matrix",
+    "Tensor", "StateMachine", "Ptr", "MutPtr", "CVoid"
   ]);
+/* END AUTO-GENERATED:TAUT_LEXER */
 
   const TLA_KEYWORDS = new Set([
     "MODULE", "EXTENDS", "VARIABLES", "VARIABLE", "CONSTANTS", "CONSTANT",

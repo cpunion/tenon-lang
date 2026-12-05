@@ -5,6 +5,17 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "std/**"
+      - "docs/adr/**"
+      - "benchmarks/latest_perf.json"
+      - "crates/taut-wasm-playground/**"
+      - "crates/taut-syntax/**"
+      - "crates/taut-mir/**"
+      - "crates/taut-prove/**"
+      - "crates/taut-verify/**"
+      - "crates/taut-cli/src/main.rs"
+      - "scripts/sync_site.py"
+      - "scripts/build_wasm_playground.sh"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -19,7 +30,46 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
+      - name: Install Rust stable + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pages-wasm-playground-ubuntu-latest
+      - name: Auto-generate stdlib, syntax, CLI, error codes, ADRs, and benchmark charts
+        run: python3 scripts/sync_site.py
+      - name: Rebuild taut_playground.wasm fresh from main
+        run: bash scripts/build_wasm_playground.sh
+      - name: Verify Playground WASM presets & site JS
+        run: |
+          node --check site/site.js
+          node --check site/playground/playground.js
+          node --check site/playground/presets.js
+      - name: Stamp content-hash cache-busting query on static assets
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib, re
+
+          root = pathlib.Path("site")
+          h = hashlib.sha256()
+          for p in sorted(root.rglob("*")):
+              if p.is_file():
+                  h.update(str(p.relative_to(root)).encode())
+                  h.update(p.read_bytes())
+          v = h.hexdigest()[:10]
+          print(f"Asset content hash: {v}")
+
+          pat = re.compile(r'((?:\.\.?/)+(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:js|css|wasm|svg))(?=["\'])')
+          for p in sorted(root.rglob("*")):
+              if p.suffix in (".html", ".js"):
+                  txt = p.read_text(encoding="utf-8")
+                  new_txt, n = pat.subn(rf"\1?v={v}", txt)
+                  if n:
+                      p.write_text(new_txt, encoding="utf-8")
+                      print(f"  cache-busted {p}: {n} URL(s)")
+          PY
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:

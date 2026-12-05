@@ -68,10 +68,10 @@
         <div class="demo" id="hero-demo" data-hero-demo>
           <div class="demo-tabs" role="tablist" aria-label="Orthogonal capability examples">
             <button type="button" role="tab" aria-selected="true" data-hero-tab="refinements">Refinements</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="zero-annot-safety">0-Annot. Safety</button>
             <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="state-machine">StateMachine + ghost</button>
             <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="ghost-leak">E0703 Non-Interference</button>
             <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="liveness-fairness">WF vs SF Liveness</button>
-            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="ordinary-taut">Zero-Boilerplate</button>
           </div>
           <div class="demo-header">
             <span class="file-name"><span class="file-mark" aria-hidden="true"></span><span id="hero-filename">refinements.taut</span></span>
@@ -108,9 +108,9 @@
             <h3>1. Refinement Contracts</h3>
             <p class="pillar-lead">Encode domain rules directly in types and catch violations before runtime.</p>
             <ul class="pillar-points">
-              <li>Instant <strong>L0</strong> algebraic proofs in milliseconds</li>
-              <li>Fail-closed <strong>L1 Z3 / cvc5</strong> with replayable <code>.smt2</code> certificates</li>
-              <li>Automatically eliminates runtime bounds &amp; overflow checks</li>
+              <li><strong>Zero-annotation safety</strong>: auto bounds elision (forward/countdown/offset) &amp; <code>nsw</code> overflow proofs</li>
+              <li>In-process zero-dep <strong><code>FarkasUnsat</code> proof kernel</strong> + Fail-Closed <strong>Z3 / cvc5</strong></li>
+              <li>Replayable <code>.smt2</code> certificates &amp; per-function LSP proof hover / sanitized counterexamples</li>
             </ul>
             <div class="card-foot">
               <a href="./cookbook/#refinements">Recipe</a>
@@ -388,7 +388,7 @@ pub fn attach_taut_method() {
               </div>
             </div>
             <div class="compare-foot">
-              <span>Works alongside zero-copy Python N-D DLPack exports (<code>taut bindgen</code>) and Apple Objective-C interop.</span>
+              <span>Works alongside zero-copy PEP 703 No-GIL Python 3.14t wheels (<code>taut build --export python</code>), N-D DLPack, and Apple Objective-C interop.</span>
               <a href="./cookbook/#python-interop">Full Python interop recipe &rarr;</a>
             </div>
           </div>
@@ -399,43 +399,106 @@ pub fn attach_taut_method() {
     <section class="section section-white" id="benchmarks">
       <div class="container">
         <div class="section-intro">
-          <h2>Systems &amp; AI Performance Benchmarks</h2>
-          <p>Measured on Apple M4 Max: <strong>1.00&times; C (<code>clang -O3</code>)</strong> geometric mean across 9 CPU/stdlib workloads with 33&ndash;51 KB binaries, and one <strong>1.16 MiB</strong> Pure-Taut Metal binary running LLM, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM with <code>Perceus live_objects = 0</code>.</p>
+          <h2>Systems, Formal, GPU Tile-IR &amp; AI Benchmarks</h2>
+<!-- BEGIN AUTO-GENERATED:BENCH_INTRO -->          <p>Measured on Apple M4 Max (commit <code>645f450</code>): <strong>0.92&times; C (<code>clang -O3</code>)</strong>, <strong>0.91&times; Rust</strong>, and <strong>0.53&times; Go</strong> (<strong>1.89&times; faster than Go</strong>) across all <strong>16 CPU &amp; stdlib benchmarks</strong> with <strong>32.8&ndash;51.7 KB</strong> binaries, <strong>1,538 zero-annotation auto proofs</strong>, <strong>98.4% of Apple MPS</strong> on compiler-generated Metal Tile-IR FP16 GEMM, and <strong>212.6&times; / 7.94&times; 8T</strong> on Python 3.14t No-GIL. Live reproducible tracker: <a href="https://github.com/taut-lang/taut/blob/main/benchmarks/PERFORMANCE.md"><code>benchmarks/PERFORMANCE.md</code></a> &middot; <a href="https://github.com/taut-lang/taut/issues/86">Issue #86</a>.</p><!-- END AUTO-GENERATED:BENCH_INTRO -->
         </div>
 
         <div class="tabs-shell" data-tabs>
           <div class="tab-bar" role="tablist" aria-label="Benchmark categories">
-            <button type="button" role="tab" aria-selected="true" aria-controls="bench-cpu">CPU vs C / Rust / Go</button>
+            <button type="button" role="tab" aria-selected="true" aria-controls="bench-cpu">CPU &amp; Stdlib (16x)</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="bench-gpu-py">GPU Tile-IR, Formal &amp; Python 3.14t</button>
             <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="bench-ai">Multimodal AI &amp; LLM Arena</button>
             <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="bench-table">Full Data Table</button>
           </div>
 
           <div id="bench-cpu" class="tab-panel" role="tabpanel">
             <div class="chart-figure">
-              <img src="./charts/bench_cpu_languages.svg" alt="Taut vs C, Rust, and Go CPU execution time relative to C and native binary sizes on Apple M4 Max" width="980" height="455" loading="lazy">
+              <img src="./charts/bench_cpu_languages.svg" alt="Taut vs C, Rust, and Go 16-benchmark runtime relative to C and native binary sizes on Apple M4 Max" width="980" height="540" loading="lazy">
             </div>
+<!-- BEGIN AUTO-GENERATED:BENCH_CPU_CARDS -->
             <div class="chart-grid">
               <div class="chart-card">
-                <h3>JSON Parse + Mutate + Serialize (<code>05_json</code>)</h3>
-                <p class="chart-sub">5,000 nested objects · ms (lower is faster)</p>
+                <h3>32-Way Flat-Arena B-Tree (<code>15_ordered_map</code>)</h3>
+                <p class="chart-sub">Insert/lookup/delete · ms (lower is faster)</p>
                 <div class="bar-list">
-                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Taut (-O3 ThinLTO)</strong><span class="val">6.31 ms (0.98&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:40%;"></div></div></div>
-                  <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">6.47 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:41%;"></div></div></div>
-                  <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">6.49 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:41.1%;"></div></div></div>
-                  <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27</span><span class="val">15.78 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Taut (-O3 ThinLTO)</strong><span class="val">11.17 ms (0.65&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:36.5%;"></div></div></div>
+                  <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">13.19 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:43.1%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">17.24 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:56.3%;"></div></div></div>
+                  <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27</span><span class="val">30.61 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100.0%;"></div></div></div>
+                </div>
+              </div>
+              <div class="chart-card">
+                <h3>Zero-GC Dynamic Cyclic Graph (<code>17_cyclic_graph_churn</code>)</h3>
+                <p class="chart-sub">Flat-POD <code>Store</code>/<code>CyclicGraph</code> churn · ms (lower is faster)</p>
+                <div class="bar-list">
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Taut (-O3 ThinLTO)</strong><span class="val">6.36 ms (5.2&times; faster than Go)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:19.2%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">6.56 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:19.8%;"></div></div></div>
+                  <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">7.86 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:23.7%;"></div></div></div>
+                  <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27 (GC)</span><span class="val">33.16 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100.0%;"></div></div></div>
+                </div>
+              </div>
+              <div class="chart-card">
+                <h3>JSON Parse + Mutate + Serialize (<code>05_json</code>)</h3>
+                <p class="chart-sub">SIMD scanner · 5,000 nested objects · ms (lower is faster)</p>
+                <div class="bar-list">
+                  <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">6.00 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:41.7%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">6.03 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:41.9%;"></div></div></div>
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Taut (-O3 ThinLTO)</strong><span class="val">6.22 ms (1.03&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:43.2%;"></div></div></div>
+                  <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27</span><span class="val">14.40 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100.0%;"></div></div></div>
                 </div>
               </div>
               <div class="chart-card">
                 <h3>4-Thread MPMC Channel (<code>09_mpmc_threads</code>)</h3>
                 <p class="chart-sub">100M SplitMix64 iterations · ms (lower is faster)</p>
                 <div class="bar-list">
-                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Taut (-O3 ThinLTO)</strong><span class="val">66.08 ms (1.00&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.5%;"></div></div></div>
-                  <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">66.25 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.7%;"></div></div></div>
-                  <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">66.41 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.9%;"></div></div></div>
-                  <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27</span><span class="val">93.70 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Taut (-O3 ThinLTO)</strong><span class="val">66.46 ms (1.00&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:71.7%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">66.69 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:72.0%;"></div></div></div>
+                  <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">66.81 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:72.1%;"></div></div></div>
+                  <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27</span><span class="val">92.63 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100.0%;"></div></div></div>
                 </div>
               </div>
             </div>
+<!-- END AUTO-GENERATED:BENCH_CPU_CARDS -->
+          </div>
+
+          <div id="bench-gpu-py" class="tab-panel" role="tabpanel" hidden>
+<!-- BEGIN AUTO-GENERATED:BENCH_GPU_PYTHON_PANEL -->
+            <div class="chart-grid">
+              <div class="chart-card">
+                <h3>Apple M4 Max Metal Tile-IR Utilization (% Hardware Ceiling)</h3>
+                <p class="chart-sub">Compiler-generated <code>tile_*_generated.h</code> autotuned on hardware (higher is better)</p>
+                <div class="bar-list">
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>FP16 GEMM 2048&sup3; (14.70 TFLOPS)</strong><span class="val">98.4% of Apple MPS</span></div><div class="bar-track"><div class="bar-fill" style="--pct:98.4%;"></div></div></div>
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Fused RMSNorm 4096&sup2; (473.1 GB/s)</strong><span class="val">86.6% of 546 GB/s BW</span></div><div class="bar-track"><div class="bar-fill" style="--pct:86.6%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>Causal FlashAttn-2 D=128 (10.09 TFLOPS)</span><span class="val">67.5% of dense MPS peak</span></div><div class="bar-track"><div class="bar-fill" style="--pct:67.5%;"></div></div></div>
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Q4_0 GEMV 8192&times;4096 (SLC-assisted)</strong><span class="val">622.1 GB/s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100.0%;"></div></div></div>
+                </div>
+              </div>
+              <div class="chart-card">
+                <h3>Python 3.14t Free-Threaded No-GIL Scaling (<code>--export python</code>)</h3>
+                <p class="chart-sub">212.6&times; vs Pure Python (1T) · 44.5&times; zero-copy dot · live_objects=0</p>
+                <div class="bar-list">
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>8 Threads (13,889 Mops/s)</strong><span class="val">7.94&times; linear</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100.0%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>4 Threads (6,961 Mops/s)</span><span class="val">3.98&times; linear</span></div><div class="bar-track"><div class="bar-fill" style="--pct:50.1%;"></div></div></div>
+                  <div class="bar-row"><div class="bar-meta"><span>2 Threads (3,505 Mops/s)</span><span class="val">2.00&times; linear</span></div><div class="bar-track"><div class="bar-fill" style="--pct:25.2%;"></div></div></div>
+                  <div class="bar-row is-go"><div class="bar-meta"><span>1 Thread (1,748 Mops/s)</span><span class="val">1.00&times; baseline</span></div><div class="bar-track"><div class="bar-fill" style="--pct:12.6%;"></div></div></div>
+                </div>
+              </div>
+            </div>
+            <div class="table-wrapper" tabindex="0" role="region" aria-label="Zero-annotation formal verification and multi-vendor GPU receipts" style="margin-top:1rem;">
+              <table class="data-table stack-mobile">
+                <thead>
+                  <tr><th>Dimension</th><th>Workload / Target</th><th class="num-col">Annotations / Cost</th><th class="num-col">Measured Result</th><th>Proof / Receipt</th></tr>
+                </thead>
+                <tbody>
+                  <tr class="highlight-row"><td data-label="Dimension"><strong>Zero-Annotation Formal</strong></td><td data-label="Workload">All 16 CPU benchmarks (619 LOC)</td><td data-label="Annotations" class="num-col"><strong>0.00%</strong> (0 lines)</td><td data-label="Result" class="num-col"><strong>1,538 auto proofs</strong></td><td data-label="Receipt">581 bounds elided · 859 <code>nsw</code> · 98 div!=0 · 213 <code>FarkasUnsat</code></td></tr>
+                  <tr><td data-label="Dimension"><strong>Stdlib Collections</strong></td><td data-label="Workload">5 core modules (3,448 LOC)</td><td data-label="Annotations" class="num-col">1.13% (39 lines)</td><td data-label="Result" class="num-col"><strong>1,021 auto</strong> + 929 contract</td><td data-label="Receipt">430 bounds elided · <strong>134 <code>FarkasUnsat</code></strong> kernel-audited</td></tr>
+                  <tr><td data-label="Dimension"><strong>CUDA Physical GPU</strong></td><td data-label="Workload">Hosted 2-layer FP32 MLP (256&times;256)</td><td data-label="Annotations" class="num-col">Single-source <code>@gpu.graph</code></td><td data-label="Result" class="num-col"><strong>74.3&times;</strong> Blackwell · <strong>40.0&times;</strong> L4 · <strong>35.2&times;</strong> T4</td><td data-label="Receipt"><code>0.369 ms</code> RTX PRO 6000 (SM120) · <code>1.118 ms</code> L4 · <code>1.200 ms</code> T4 · <code>live=0</code></td></tr>
+                  <tr><td data-label="Dimension"><strong>Cold Compile Speed</strong></td><td data-label="Workload">16 benchmarks median (<code>TAUT_NO_CACHE=1</code>)</td><td data-label="Annotations" class="num-col">Includes L0/L1 verify</td><td data-label="Result" class="num-col">check <strong>34.4 ms</strong> · AOT <strong>314.4 ms</strong></td><td data-label="Receipt">vs C <code>127.3 ms</code> · Rust <code>114.9 ms</code> · Go <code>99.0 ms</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+<!-- END AUTO-GENERATED:BENCH_GPU_PYTHON_PANEL -->
           </div>
 
           <div id="bench-ai" class="tab-panel" role="tabpanel" hidden>
@@ -467,86 +530,34 @@ pub fn attach_taut_method() {
           </div>
 
           <div id="bench-table" class="tab-panel" role="tabpanel" hidden>
-            <div class="table-wrapper" tabindex="0" role="region" aria-label="Multimodal AI and systems benchmarks on Apple M4 Max">
+<!-- BEGIN AUTO-GENERATED:BENCH_FULL_TABLE -->
+            <div class="table-wrapper" tabindex="0" role="region" aria-label="Full systems, compiler, formal verification, GPU, Python and AI benchmarks">
               <table class="data-table stack-mobile">
                 <thead>
                   <tr>
                     <th>Workload</th>
                     <th>Model / Suite</th>
                     <th>Parity / Verification</th>
-                    <th class="num-col">Cold Start</th>
+                    <th class="num-col">Cold / Latency</th>
                     <th class="num-col">Warm Speed</th>
                     <th class="num-col">Peak RSS / Size</th>
                     <th>Comparison</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr class="highlight-row">
-                    <td data-label="Workload"><strong>CPU Systems (9x)</strong></td>
-                    <td data-label="Model"><code>benchmarks/</code></td>
-                    <td data-label="Parity">Exact checksums + <code>live=0</code></td>
-                    <td data-label="Cold Start" class="num-col">&lt; 1 ms</td>
-                    <td data-label="Warm Speed" class="num-col"><strong>1.00&times; C</strong> geo-mean</td>
-                    <td data-label="Peak RSS" class="num-col">33&ndash;51 KB bin</td>
-                    <td data-label="Comparison">Matches <code>clang -O3</code>; <strong>10&times; smaller</strong> than Rust, <strong>60&times;</strong> than Go</td>
-                  </tr>
-                  <tr>
-                    <td data-label="Workload"><strong>LLM Serving (B=16)</strong></td>
-                    <td data-label="Model"><code>Llama-3.2-1B-Q8</code></td>
-                    <td data-label="Parity">100% char-identical SSE</td>
-                    <td data-label="Cold Start" class="num-col">574 ms</td>
-                    <td data-label="Warm Speed" class="num-col">612.9 tok/s</td>
-                    <td data-label="Peak RSS" class="num-col">315 MiB</td>
-                    <td data-label="Comparison"><strong>1.47&times; faster</strong> &amp; <strong>5.5&times; lower RSS</strong> than <code>llama.cpp</code></td>
-                  </tr>
-                  <tr class="highlight-row">
-                    <td data-label="Workload"><strong>Multimodal VLM</strong></td>
-                    <td data-label="Model"><code>SmolVLM2-500M</code></td>
-                    <td data-label="Parity">64/64 exact tokens, cos 0.999998</td>
-                    <td data-label="Cold Start" class="num-col">556 ms</td>
-                    <td data-label="Warm Speed" class="num-col">260 tok/s (39.5 ms TTFT)</td>
-                    <td data-label="Peak RSS" class="num-col">103.4 MiB</td>
-                    <td data-label="Comparison"><strong>14&times; lower RSS</strong> than MLX, <strong>32&times; lower</strong> &amp; <strong>5.1&times; faster</strong> than PyTorch MPS</td>
-                  </tr>
-                  <tr>
-                    <td data-label="Workload"><strong>Speech Synthesis (TTS)</strong></td>
-                    <td data-label="Model"><code>Kokoro-82M</code> (24 kHz)</td>
-                    <td data-label="Parity">100% duration, Mel cos 0.999981</td>
-                    <td data-label="Cold Start" class="num-col">286.5 ms</td>
-                    <td data-label="Warm Speed" class="num-col">87.6&times; RT (70.8 ms)</td>
-                    <td data-label="Peak RSS" class="num-col">485.9 MiB</td>
-                    <td data-label="Comparison"><strong>4.0&times; faster</strong> than PyTorch MPS; Pure-Taut G2P (0.04 ms)</td>
-                  </tr>
-                  <tr>
-                    <td data-label="Workload"><strong>Speech Recognition (ASR)</strong></td>
-                    <td data-label="Model"><code>Whisper-Tiny</code></td>
-                    <td data-label="Parity">28/28 &amp; 91/91 exact (0% WER)</td>
-                    <td data-label="Cold Start" class="num-col">275 ms</td>
-                    <td data-label="Warm Speed" class="num-col">102.4&times; RT (107.4 ms)</td>
-                    <td data-label="Peak RSS" class="num-col">147.6 MiB</td>
-                    <td data-label="Comparison"><strong>3.2&times; faster</strong> than <code>whisper.cpp</code>, <strong>3.6&times;</strong> than PyTorch MPS</td>
-                  </tr>
-                  <tr>
-                    <td data-label="Workload"><strong>Formal Protocol</strong></td>
-                    <td data-label="Model"><code>EffectBudgetProtocol</code></td>
-                    <td data-label="Parity">1,846/1,846 states vs TLC 2.19</td>
-                    <td data-label="Cold Start" class="num-col">&lt; 50 ms</td>
-                    <td data-label="Warm Speed" class="num-col">Shared-MIR BFS + SCC</td>
-                    <td data-label="Peak RSS" class="num-col">0 B ghost</td>
-                    <td data-label="Comparison">7 invariants + SF liveness + 3 negative controls on prod MIR</td>
-                  </tr>
-                  <tr class="highlight-row">
-                    <td data-label="Workload"><strong>Compiler Scale (10.7k LOC)</strong></td>
-                    <td data-label="Model"><code>benchmarks/compiler_scale/</code> (642 fns)</td>
-                    <td data-label="Parity">4,118 proofs (2,303 L0 + 1,815 L1)</td>
-                    <td data-label="Cold Start" class="num-col">368.8 ms par</td>
-                    <td data-label="Warm Speed" class="num-col"><strong>173.2 ms</strong> 1-pure-fn edit · <strong>81.0 ms</strong> warm</td>
-                    <td data-label="Peak RSS" class="num-col">104.3 ms O2</td>
-                    <td data-label="Comparison"><code>fn_v2</code> transitive dep-graph cutoff (<strong>5.4&times;</strong>) + <code>fastbin_v1</code> O2 rebuild (<strong>18.1&times;</strong>)</td>
-                  </tr>
+                  <tr class="highlight-row"><td data-label="Workload"><strong>CPU + Stdlib (16x)</strong></td><td data-label="Model"><code>benchmarks/</code> (Core 9 + 7 Containers)</td><td data-label="Parity">Exact checksums · <strong>1,538</strong> auto proofs · <code>live=0</code></td><td data-label="Cold" class="num-col">34.4 ms check</td><td data-label="Warm" class="num-col"><strong>0.92&times; C</strong> (0.82&times; containers)</td><td data-label="Size" class="num-col">32.8&ndash;51.7 KB (med 33.9)</td><td data-label="Comparison"><strong>0.91&times; Rust</strong> · <strong>1.89&times; faster than Go</strong> · HTTP C10K 104.8 KB</td></tr>
+                  <tr class="highlight-row"><td data-label="Workload"><strong>Metal Tile-IR GPU</strong></td><td data-label="Model"><code>tile_*_generated.h</code> (Apple M4 Max)</td><td data-label="Parity">err <code>0.0000</code> GEMM / <code>0.00002</code> FlashAttn-2</td><td data-label="Cold" class="num-col">1.17 ms (2048&sup3;)</td><td data-label="Warm" class="num-col"><strong>14.70 TFLOPS</strong> GEMM · <strong>10.09</strong> FlashAttn-2</td><td data-label="Size" class="num-col">473.1 / 622.1 GB/s</td><td data-label="Comparison"><strong>98.4% of Apple MPS</strong> · <strong>86.6% BW</strong> RMSNorm · CUDA SM89/90/120</td></tr>
+                  <tr><td data-label="Workload"><strong>Python 3.14t No-GIL</strong></td><td data-label="Model"><code>--export python</code> (PEP 703 + PEP 517)</td><td data-label="Parity"><code>gil_not_used=True</code> · <code>live=0</code></td><td data-label="Cold" class="num-col">937 ms build</td><td data-label="Warm" class="num-col"><strong>212.6&times;</strong> 1T · <strong>7.94&times;</strong> 8T</td><td data-label="Size" class="num-col">93.4 KB <code>.so</code></td><td data-label="Comparison"><strong>44.5&times;</strong> zero-copy dot · self-contained <code>pyproject.toml</code> wheel</td></tr>
+                  <tr><td data-label="Workload"><strong>LLM Serving (B=16)</strong></td><td data-label="Model"><code>Llama-3.2-1B-Q8</code> (Pure-Taut Metal)</td><td data-label="Parity">100% char-identical SSE</td><td data-label="Cold" class="num-col">574 ms</td><td data-label="Warm" class="num-col"><strong>612.9 tok/s</strong> (415+ Q4_0 1-req)</td><td data-label="Size" class="num-col">315 MiB</td><td data-label="Comparison"><strong>1.47&times; faster</strong> &amp; <strong>5.5&times; lower RSS</strong> than <code>llama.cpp</code></td></tr>
+                  <tr><td data-label="Workload"><strong>Multimodal VLM</strong></td><td data-label="Model"><code>SmolVLM2-500M</code></td><td data-label="Parity">64/64 exact tokens, cos 0.999998</td><td data-label="Cold" class="num-col">556 ms</td><td data-label="Warm" class="num-col">260 tok/s (39.5 ms TTFT)</td><td data-label="Size" class="num-col">103.4 MiB</td><td data-label="Comparison"><strong>14&times; lower RSS</strong> than MLX, <strong>32&times; lower</strong> &amp; <strong>5.1&times; faster</strong> than PyTorch MPS</td></tr>
+                  <tr><td data-label="Workload"><strong>Speech TTS &amp; ASR</strong></td><td data-label="Model"><code>Kokoro-82M</code> &amp; <code>Whisper-Tiny</code></td><td data-label="Parity">Mel cos 0.999981 · 0% WER</td><td data-label="Cold" class="num-col">275–286 ms</td><td data-label="Warm" class="num-col">87.6&times; RT TTS · 102.4&times; RT ASR</td><td data-label="Size" class="num-col">148–486 MiB</td><td data-label="Comparison"><strong>4.0&times; faster</strong> than PyTorch MPS (TTS) · <strong>3.2&times;</strong> than <code>whisper.cpp</code> (ASR)</td></tr>
+                  <tr><td data-label="Workload"><strong>Formal Protocol</strong></td><td data-label="Model"><code>EffectBudgetProtocol</code></td><td data-label="Parity">1,846/1,846 states vs TLC 2.19</td><td data-label="Cold" class="num-col">&lt; 50 ms</td><td data-label="Warm" class="num-col">Shared-MIR BFS + Tarjan SCC</td><td data-label="Size" class="num-col">0 B ghost</td><td data-label="Comparison">7 invariants + SF liveness + TLA+ / Quint export on prod MIR</td></tr>
+                  <tr class="highlight-row"><td data-label="Workload"><strong>Compiler Scale (10.7k LOC)</strong></td><td data-label="Model"><code>benchmarks/compiler_scale/</code> (642 fns)</td><td data-label="Parity">4,129 proofs verified</td><td data-label="Cold" class="num-col">440.5 ms par</td><td data-label="Warm" class="num-col"><strong>146.9 ms</strong> 1-fn · <strong>66.9 ms</strong> warm</td><td data-label="Size" class="num-col">98.0 ms O2</td><td data-label="Comparison"><strong>5.95&times;</strong> par · <strong>39.2&times;</strong> warm · <strong>18.3&times;</strong> <code>fastbin_v1</code></td></tr>
+                  <tr><td data-label="Workload"><strong>Stage-3 Self-Host</strong></td><td data-label="Model"><code>verify_fixed_point.sh</code> (0% Rust)</td><td data-label="Parity">SHA-256(Stage-3) == SHA-256(Stage-4)</td><td data-label="Cold" class="num-col">3776 ms</td><td data-label="Warm" class="num-col">Bit-exact fixed point</td><td data-label="Size" class="num-col">19.74 MB <code>taut</code></td><td data-label="Comparison">Full self-hosted compiler + CI fixed-point gate on Linux &amp; macOS</td></tr>
                 </tbody>
               </table>
             </div>
+<!-- END AUTO-GENERATED:BENCH_FULL_TABLE -->
           </div>
         </div>
       </div>
@@ -562,8 +573,8 @@ pub fn attach_taut_method() {
           <article class="ladder-step">
             <div class="ladder-level"><span class="badge badge-neutral">Level 0</span><span style="font-size:.82rem;color:var(--muted);">Everyday Code</span></div>
             <div>
-              <h3>Zero Extra Syntax</h3>
-              <p>Ordinary records, enums, exhaustive <code>match</code>, and <code>mutate</code> — with automatic zero-GC Perceus memory safety.</p>
+              <h3>Zero Extra Syntax — Automatic Safety</h3>
+              <p>Ordinary records, enums, exhaustive <code>match</code>, and <code>mutate</code> — with automatic zero-GC Perceus memory safety, automatic loop bounds elision, and <code>nsw</code> overflow proofs at 0% annotation burden.</p>
             </div>
             <pre class="ladder-snippet"><code data-lang="taut">var next = cart
 mutate next { next.total = total }</code></pre>
@@ -611,7 +622,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32]) { out[gpu_global_id_x()] 
         </div>
         <div class="example-links">
           <a href="./playground/">
-            <span><strong>Interactive Playground</strong><span>Run real L0 verification, ghost E0703, Shared-MIR execution, BFS + Tarjan-SCC model checking, and TLA+ export right in your browser.</span></span>
+            <span><strong>Interactive Playground</strong><span>Run real zero-annotation bounds/nsw proofs, L0 verification, ghost E0703, Shared-MIR execution, BFS + Tarjan-SCC model checking, and TLA+ / Quint export right in your browser.</span></span>
             <span class="link-kind">Interactive</span>
           </a>
           <a href="./ai-demo/">
@@ -619,24 +630,24 @@ pub fn saxpy(x List[Float32], inout out List[Float32]) { out[gpu_global_id_x()] 
             <span class="link-kind">WebGPU / CPU</span>
           </a>
           <a href="./guide/">
-            <span><strong>Getting Started &amp; Installation Guide</strong><span>Release binaries across 9 targets, Homebrew Tap (<code>taut-lang/tap/taut</code>), WinGet, Scoop, AUR, Gemfury APT/YUM, GitHub Action <code>setup-taut@v1</code>, and building from source.</span></span>
+            <span><strong>Getting Started &amp; Installation Guide</strong><span>Release binaries across 9 targets, Homebrew Tap (<code>taut-lang/tap/taut</code>), WinGet, Scoop, AUR, Gemfury APT/YUM, GitHub Action <code>setup-taut@v1</code>, LSP, and shared global cache.</span></span>
             <span class="link-kind">Guide</span>
           </a>
           <a href="./spec/">
-            <span><strong>Complete Language Specification</strong><span>Full formal syntax, type &amp; refinement rules, Perceus value semantics, StateMachine/ghost semantics, GPU &amp; FFI.</span></span>
+            <span><strong>Complete Language Specification</strong><span>Full formal syntax, zero-annotation &amp; Farkas verification, <code>io[Cap]</code> / <code>phase(store)</code>, first-class SIMD, StateMachine/Quint/ghost semantics, GPU Tile-IR &amp; PEP 703 Python FFI.</span></span>
             <span class="link-kind">Specification</span>
           </a>
           <a href="./cookbook/">
-            <span><strong>Practical Cookbook</strong><span>11 end-to-end recipes covering refinements, EffectBudget + ghost, WF/SF liveness, @ffi.repr(C)/@mem.fip, GPU kernels, PyTorch/std/nn, Llama inference &amp; training, and Python interop.</span></span>
-            <span class="link-kind">11 Recipes</span>
+            <span><strong>Practical Cookbook</strong><span>12 end-to-end recipes covering refinements, EffectBudget + ghost, WF/SF liveness, @ffi.repr(C)/@mem.fip, GPU kernels, PyTorch/std/nn, Llama inference &amp; training, Python interop, and PEP 703 No-GIL wheels.</span></span>
+            <span class="link-kind">12 Recipes</span>
           </a>
           <a href="./stdlib/">
-            <span><strong>Standard Library Reference</strong><span>Searchable catalog of all 21 <code>std/</code> namespaces (90+ modules): collections, nn, gpu, net, web, db, ui, crypto, sync, and more.</span></span>
-            <span class="link-kind">21 Namespaces</span>
+            <span><strong>Standard Library Reference</strong><span>Auto-generated searchable catalog of all 27 <code>std/</code> namespaces (107 modules): collections, cyclic_graph, ai, nn, gpu, simd, net, web, db, ui, verify, lock, evolve, and more.</span></span>
+            <span class="link-kind">27 Namespaces</span>
           </a>
           <a href="./references/">
-            <span><strong>References Hub (CLI, Error Codes, Attributes &amp; ADRs)</strong><span>Every CLI flag, diagnostic code (<code>E01xx</code>&ndash;<code>E10xx</code>), compiler attribute, ADR, and ecosystem package.</span></span>
-            <span class="link-kind">Reference</span>
+            <span><strong>References Hub (CLI, Error Codes, Attributes &amp; ADRs)</strong><span>Auto-generated from compiler sources: every CLI flag, active diagnostic code, domain <code>pub attr</code>, ADR, and ecosystem package.</span></span>
+            <span class="link-kind">Auto-Synced</span>
           </a>
         </div>
       </div>
@@ -713,11 +724,19 @@ pub fn saxpy(x List[Float32], inout out List[Float32]) { out[gpu_global_id_x()] 
               const cases = res.model_check_cases.map((c) => `${c.case_name} [${c.verdict}, ${c.states_explored} states]`).join(" · ");
               outEl.innerHTML = `<p><strong>PASS</strong> <span>${res.model_check_cases.length} checks, ${states} states explored${esc(ms)}.</span></p><p style="opacity:.85;font-family:var(--mono);font-size:.8rem;">${esc(cases)}</p>`;
             } else if (action === "run") {
-              const l0 = res.summary ? res.summary.l0_proofs : 0;
-              outEl.innerHTML = `<p><strong>PASS</strong> <span>${l0} L0 proof(s) discharged${esc(ms)}. Executed <code>${esc(res.run_entry)}()</code> &rarr; <code>${esc(res.run_value)}</code> (stdout: <code>${esc((res.stdout || []).join(", "))}</code>).</span></p>`;
+              const s = res.summary || {};
+              const l0 = s.l0_proofs || 0;
+              const autoParts = [];
+              if (s.bounds_checks_elided) autoParts.push(`${s.bounds_checks_elided} bounds elided`);
+              if (s.overflow_free_ops) autoParts.push(`${s.overflow_free_ops} nsw`);
+              const proofDesc = autoParts.length ? `${l0} L0 + ${autoParts.join(", ")}` : `${l0} L0 proof(s)`;
+              outEl.innerHTML = `<p><strong>PASS</strong> <span>${esc(proofDesc)} discharged${esc(ms)}. Executed <code>${esc(res.run_entry)}()</code> &rarr; <code>${esc(res.run_value)}</code> (stdout: <code>${esc((res.stdout || []).join(", "))}</code>).</span></p>`;
             } else {
-              const l0 = res.summary ? res.summary.l0_proofs : 0;
-              outEl.innerHTML = `<p><strong>PASS</strong> <span>${l0} proof(s) discharged cleanly${esc(ms)}.</span></p>`;
+              const s = res.summary || {};
+              const l0 = s.l0_proofs || 0;
+              const autoN = s.zero_annotation_proofs || 0;
+              const suffix = autoN ? ` + ${autoN} zero-annot. auto` : "";
+              outEl.innerHTML = `<p><strong>PASS</strong> <span>${l0} proof(s)${suffix} discharged cleanly${esc(ms)}.</span></p>`;
             }
           } else if (res.diagnostics && res.diagnostics.length) {
             const d = res.diagnostics[0];
