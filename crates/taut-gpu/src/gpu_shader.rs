@@ -3139,7 +3139,7 @@ fn scan_block_for_embedded_gpu(
                 scan_expr_for_embedded_gpu(iter, needs, opt_specs);
                 scan_block_for_embedded_gpu(body, needs, opt_specs);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } | Stmt::Defer { body, .. } => {
                 scan_block_for_embedded_gpu(body, needs, opt_specs);
             }
             _ => {}
@@ -3256,7 +3256,7 @@ fn replace_block_embedded_gpu(
                 replace_expr_embedded_gpu(iter, srcs, opt_cache);
                 replace_block_embedded_gpu(body, srcs, opt_cache);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } | Stmt::Defer { body, .. } => {
                 replace_block_embedded_gpu(body, srcs, opt_cache);
             }
             _ => {}

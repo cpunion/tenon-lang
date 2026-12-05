@@ -1152,6 +1152,17 @@ impl CheckerCtx {
                         span: *span,
                     }
                 }
+                Stmt::Phase { target, body, span } => {
+                    let new_target = local_map
+                        .get(target)
+                        .cloned()
+                        .unwrap_or_else(|| target.clone());
+                    Stmt::Phase {
+                        target: new_target,
+                        body: self.alpha_rename_block(body, &local_map, old_map, used_names),
+                        span: *span,
+                    }
+                }
                 Stmt::While {
                     cond,
                     invariants,

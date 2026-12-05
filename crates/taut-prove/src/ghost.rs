@@ -71,7 +71,10 @@ pub fn expr_references_ghost_field(
             Stmt::Assert { cond, .. } => {
                 expr_references_ghost_field(cond, ghost_fields, self_record)
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 walk_block(body, ghost_fields, self_record)
             }
             Stmt::While {
@@ -699,7 +702,10 @@ impl<'a> GhostAnalyzer<'a> {
                         return true;
                     }
                 }
-                Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                Stmt::Mutate { body, .. }
+                | Stmt::Phase { body, .. }
+                | Stmt::Defer { body, .. }
+                | Stmt::Ghost { body, .. } => {
                     let mut inner = var_tys.clone();
                     if self.block_reads_ghost_or_calls_observer(body, &mut inner) {
                         return true;
@@ -1119,7 +1125,7 @@ impl<'a> GhostAnalyzer<'a> {
                     }
                     block_side_effect = true;
                 }
-                Stmt::Mutate { body, .. } => {
+                Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
                     let binfo = self.check_block(
                         body,
                         fn_name,
@@ -1871,7 +1877,10 @@ fn collect_spec_calls_in_block(block: &Block, out: &mut BTreeSet<String>) {
                 }
                 collect_spec_calls_in_block(body, out);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::For { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::For { body, .. } => {
                 collect_spec_calls_in_block(body, out);
             }
             Stmt::Expr { expr, .. } => collect_spec_calls_in_expr(expr, out),
@@ -1923,7 +1932,10 @@ fn collect_called_fn_names_block(block: &Block, out: &mut BTreeSet<String>) {
                 }
             }
             Stmt::Assert { cond, .. } => collect_called_fn_names_expr(cond, out),
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 collect_called_fn_names_block(body, out);
             }
             Stmt::While { cond, body, .. } => {

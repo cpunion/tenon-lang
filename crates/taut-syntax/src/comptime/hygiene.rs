@@ -45,7 +45,10 @@ pub(super) fn block_mentions_type_params(blk: &Block, tps: &BTreeSet<String>) ->
         Stmt::For { iter, body, .. } => {
             expr_mentions_type_params(iter, tps) || block_mentions_type_params(body, tps)
         }
-        Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+        Stmt::Mutate { body, .. }
+        | Stmt::Phase { body, .. }
+        | Stmt::Defer { body, .. }
+        | Stmt::Ghost { body, .. } => {
             block_mentions_type_params(body, tps)
         }
         _ => false,
@@ -198,7 +201,7 @@ pub(super) fn hygienize_block(
                 }
                 hygienize_block(body, param_set, &mut inner_renames, hyg_id);
             }
-            Stmt::Mutate { target, body, .. } => {
+            Stmt::Mutate { target, body, .. } | Stmt::Phase { target, body, .. } => {
                 if let Some(fresh) = renames.get(target) {
                     *target = fresh.clone();
                 }
@@ -454,7 +457,10 @@ pub(super) fn subst_block_params(blk: &mut Block, subst: &BTreeMap<String, Expr>
                 subst_expr_params(iter, subst);
                 subst_block_params(body, subst);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 subst_block_params(body, subst)
             }
             _ => {}
@@ -486,7 +492,10 @@ pub(super) fn subst_ctval_in_block(blk: &mut Block, binding: &str, val: &CtVal) 
                 subst_ctval_in_expr(iter, binding, val);
                 subst_ctval_in_block(body, binding, val);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 subst_ctval_in_block(body, binding, val)
             }
             _ => {}
@@ -908,6 +917,7 @@ pub(super) fn collect_callees_block(blk: &Block, out: &mut Vec<String>, seen: &m
                 collect_callees_block(body, out, seen);
             }
             Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
             | Stmt::Defer { body, .. }
             | Stmt::Ghost { body, .. } => collect_callees_block(body, out, seen),
             _ => {}

@@ -411,7 +411,10 @@ pub(super) fn expand_block(
                 let _ = span;
                 new_stmts.push(s);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 expand_block(ctx, body, type_params, var_types, depth)?;
                 new_stmts.push(s);
             }

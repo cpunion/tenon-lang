@@ -79,6 +79,7 @@ pub(super) fn rename_ident_in_block_checked(blk: &mut Block, old_name: &str, new
             | Stmt::Continue { .. } => {}
             Stmt::Assign { .. }
             | Stmt::Mutate { .. }
+            | Stmt::Phase { .. }
             | Stmt::While { .. }
             | Stmt::For { .. }
             | Stmt::Defer { .. }
@@ -405,7 +406,10 @@ pub(super) fn block_contains_old(blk: &Block) -> bool {
         | Stmt::Expr { expr: e, .. } => expr_contains_old(e),
         Stmt::While { cond, body, .. } => expr_contains_old(cond) || block_contains_old(body),
         Stmt::For { iter, body, .. } => expr_contains_old(iter) || block_contains_old(body),
-        Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+        Stmt::Mutate { body, .. }
+        | Stmt::Phase { body, .. }
+        | Stmt::Defer { body, .. }
+        | Stmt::Ghost { body, .. } => {
             block_contains_old(body)
         }
         _ => false,
@@ -1255,7 +1259,7 @@ pub(super) fn collect_all_idents_block(blk: &Block, out: &mut BTreeSet<String>) 
             | Stmt::Expr { expr: e, .. } => {
                 collect_all_idents_expr(e, out);
             }
-            Stmt::Mutate { target, body, .. } => {
+            Stmt::Mutate { target, body, .. } | Stmt::Phase { target, body, .. } => {
                 out.insert(target.clone());
                 collect_all_idents_block(body, out);
             }
@@ -1437,7 +1441,7 @@ pub(super) fn collect_expr_var_refs_block(
                 collect_expr_var_refs(iter, subst, out);
                 collect_expr_var_refs_block(body, subst, out);
             }
-            Stmt::Mutate { target, body, .. } => {
+            Stmt::Mutate { target, body, .. } | Stmt::Phase { target, body, .. } => {
                 insert_var_and_root(target, out);
                 collect_expr_var_refs_block(body, subst, out);
             }
@@ -1757,7 +1761,10 @@ pub(super) fn collect_mutated_captured_idents_block(
                 }
                 collect_mutated_captured_idents_block(body, &mut fb, out);
             }
-            Stmt::Defer { body, .. } | Stmt::Mutate { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Defer { body, .. }
+            | Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 collect_mutated_captured_idents_block(body, bound, out);
             }
             _ => {}
@@ -1865,7 +1872,10 @@ pub(super) fn collect_captured_idents_block(
                 collect_captured_idents_expr(iter, bound, out);
                 collect_captured_idents_block(body, bound, out);
             }
-            Stmt::Defer { body, .. } | Stmt::Mutate { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Defer { body, .. }
+            | Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 collect_captured_idents_block(body, bound, out);
             }
             _ => {}
@@ -2420,7 +2430,11 @@ impl CheckerCtx {
                         n += 1;
                     }
                 }
-                Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+                Stmt::While { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::Mutate { body, .. }
+                | Stmt::Phase { body, .. }
+                | Stmt::Defer { body, .. } => {
                     n += self.count_var_assignments_in_block(body, var);
                 }
                 Stmt::Expr { expr, .. } => {
@@ -2482,7 +2496,7 @@ impl CheckerCtx {
                         return None;
                     }
                 }
-                Stmt::Mutate { target, body, .. } => {
+                Stmt::Mutate { target, body, .. } | Stmt::Phase { target, body, .. } => {
                     if target == iv {
                         return None;
                     }
@@ -2858,7 +2872,10 @@ pub(super) fn collect_masked_loop_var_updates(blk: &Block, var_name: &str, found
                 invalidate(found);
                 return;
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 collect_masked_loop_var_updates(body, var_name, found);
             }
             Stmt::Return { value: Some(e), .. }
@@ -2918,7 +2935,7 @@ pub(super) fn collect_assigned_idents_block(blk: &Block, local_bound: &BTreeSet<
                 }
                 collect_assigned_idents_block(body, &fb, out);
             }
-            Stmt::Mutate { target, body, .. } => {
+            Stmt::Mutate { target, body, .. } | Stmt::Phase { target, body, .. } => {
                 if !bound.contains(target) {
                     out.insert(target.clone());
                 }
@@ -3022,7 +3039,10 @@ pub(super) fn collect_lambda_mutated_vars_block(blk: &Block, out: &mut BTreeSet<
                 collect_lambda_mutated_vars_expr(iter, out);
                 collect_lambda_mutated_vars_block(body, out);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 collect_lambda_mutated_vars_block(body, out);
             }
             Stmt::Return { value: Some(e), .. }

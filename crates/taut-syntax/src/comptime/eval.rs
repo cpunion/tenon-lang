@@ -210,7 +210,7 @@ impl<'a> Evaluator<'a> {
                 Stmt::Expr { expr, .. } => {
                     last = self.eval_expr_env(expr, env)?;
                 }
-                Stmt::Mutate { body, .. } => {
+                Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
                     last = self.eval_block_env(body, env)?;
                 }
                 Stmt::Defer { .. } | Stmt::Ghost { .. } => {}
@@ -743,7 +743,7 @@ impl<'a> Evaluator<'a> {
                 *body = self.splice_quoted_block(body, env)?;
                 Ok(())
             }
-            Stmt::Mutate { body, .. } => {
+            Stmt::Mutate { body, .. } | Stmt::Phase { body, .. } => {
                 *body = self.splice_quoted_block(body, env)?;
                 Ok(())
             }

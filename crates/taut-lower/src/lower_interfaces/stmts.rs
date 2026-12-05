@@ -468,6 +468,16 @@ impl LowerCtx {
                         });
                     }
                 }
+                Stmt::Phase { target, body, span } => {
+                    let lb = self.lower_block(body, var_types, ret_ty);
+                    if !lb.stmts.is_empty() || lb.tail.is_some() {
+                        stmts.push(Stmt::Phase {
+                            target: target.clone(),
+                            body: lb,
+                            span: *span,
+                        });
+                    }
+                }
                 Stmt::While {
                     cond,
                     invariants,

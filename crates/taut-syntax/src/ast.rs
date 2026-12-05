@@ -1,6 +1,6 @@
 use crate::span::Span;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Per-file module visibility metadata recorded by `project.rs` when loading multi-file programs.
 /// Enforces default-qualified dotted imports (`import std.core.types` -> `types.xxx`) unless
@@ -337,7 +337,7 @@ impl FnDecl {
             || self.ret_ty.as_ref().is_some_and(ty_has_version)
     }
 
-    /// Returns declared effect names from trailing `/ E, io, async` clause on the function signature.
+    /// Returns declared effect names from trailing `/ E, io[Fs, Net], async` clause on the function signature.
     pub fn declared_effects(&self) -> Vec<String> {
         let mut out = Vec::new();
         for a in &self.attrs {
@@ -350,6 +350,31 @@ impl FnDecl {
             }
         }
         out
+    }
+
+    /// Returns the explicit capability set when the function declares `/ io[Cap1, Cap2]` or `/ io[]`.
+    /// Returns `None` if no fine-grained `io[...]` capability restriction is declared on the signature.
+    pub fn declared_io_caps(&self) -> Option<BTreeSet<String>> {
+        let mut has_cap_decl = false;
+        let mut caps = BTreeSet::new();
+        for eff in self.declared_effects() {
+            if eff == "io[]" {
+                has_cap_decl = true;
+            } else if let Some(inner) = eff.strip_prefix("io[").and_then(|s| s.strip_suffix(']')) {
+                has_cap_decl = true;
+                for part in inner.split(',') {
+                    let c = part.trim();
+                    if !c.is_empty() {
+                        caps.insert(c.to_string());
+                    }
+                }
+            }
+        }
+        if has_cap_decl {
+            Some(caps)
+        } else {
+            None
+        }
     }
 }
 
@@ -595,6 +620,11 @@ pub enum Stmt {
         span: Span,
     },
     Mutate {
+        target: String,
+        body: Block,
+        span: Span,
+    },
+    Phase {
         target: String,
         body: Block,
         span: Span,

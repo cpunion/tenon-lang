@@ -456,7 +456,10 @@ impl CheckerCtx {
             },
         );
         if !f.is_ghost {
+            let prev_io_caps = self.cur_io_caps.clone();
+            self.cur_io_caps = f.declared_io_caps();
             self.check_block_effects(&f.body, f.is_async, f.is_pure, no_heap, &f.name, false);
+            self.cur_io_caps = prev_io_caps;
             if is_fip {
                 let non_alloc_builtins: BTreeSet<&str> = BUILTIN_SIGS
                     .iter()
@@ -876,7 +879,25 @@ impl CheckerCtx {
                 Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
                     self.check_expr_effects(value, in_async, in_pure, no_heap, fn_name, inside_block_on);
                 }
-                Stmt::Assign { value, .. } => {
+                Stmt::Assign { target, value, span, .. } => {
+                    if !self.active_phases.is_empty() {
+                        if let Some(root) = expr_root_ident(target) {
+                            if self.active_phases.iter().any(|p| p == root) {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0862".into(),
+                                    message: format!(
+                                        "cannot reassign or structurally mutate pinned store `{}` inside `phase({})` block in `{}`",
+                                        root, root, fn_name
+                                    ),
+                                    span: *span,
+                                    notes: vec![
+                                        "complete the `phase(...)` access block before reassigning or mutating the store handle".into(),
+                                    ],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    }
                     self.check_expr_effects(value, in_async, in_pure, no_heap, fn_name, inside_block_on);
                 }
                 Stmt::Return { value: Some(e), .. } => {
@@ -903,6 +924,15 @@ impl CheckerCtx {
                     let prev = self.in_critical_section;
                     self.in_critical_section = Some("mutate");
                     self.check_block_effects(body, in_async, in_pure, no_heap, fn_name, inside_block_on);
+                    self.in_critical_section = prev;
+                }
+                Stmt::Phase { target, body, .. } => {
+                    let prev = self.in_critical_section;
+                    self.in_critical_section = Some("phase");
+                    self.active_phases.push(target.clone());
+                    self.check_phase_escape(body, target, fn_name);
+                    self.check_block_effects(body, in_async, in_pure, no_heap, fn_name, inside_block_on);
+                    self.active_phases.pop();
                     self.in_critical_section = prev;
                 }
                 Stmt::Defer { body, .. } => {
@@ -940,16 +970,30 @@ impl CheckerCtx {
         match &expr.kind {
             ExprKind::Await(inner) => {
                 if let Some(crit) = self.in_critical_section {
+                    let (code, msg, note) = if crit == "phase" {
+                        (
+                            "E0861",
+                            format!(
+                                "cannot suspend with `await` inside `phase(...)` short access block in `{}`",
+                                fn_name
+                            ),
+                            "exit the `phase(...)` block before awaiting to preserve handle stability and prevent view invalidation",
+                        )
+                    } else {
+                        (
+                            "E0603",
+                            format!(
+                                "cannot suspend with `await` inside `{}` critical section in `{}`",
+                                crit, fn_name
+                            ),
+                            "release locks or complete `mutate` before awaiting to prevent deadlocks and broken invariants",
+                        )
+                    };
                     self.diagnostics.push(Diagnostic {
-                        code: "E0603".into(),
-                        message: format!(
-                            "cannot suspend with `await` inside `{}` critical section in `{}`",
-                            crit, fn_name
-                        ),
+                        code: code.into(),
+                        message: msg,
                         span: expr.span,
-                        notes: vec![
-                            "release locks or complete `mutate` before awaiting to prevent deadlocks and broken invariants".into(),
-                        ],
+                        notes: vec![note.into()],
                         counterexample: BTreeMap::new(),
                     });
                 }
@@ -1081,6 +1125,36 @@ impl CheckerCtx {
                                 }
                             }
                         }
+                        // Fine-grained `io[Cap]` capability enforcement (`E0860`, docs/05 §2.1 & ADR-0001 D04)
+                        if let Some(allowed_caps) = self.cur_io_caps.clone() {
+                            self.check_call_io_caps(fname, args, &allowed_caps, fn_name, expr.span);
+                        }
+                        // Phase structural mutation guard (`E0862`) for `store_remove`/`store_clear`/`store_compact`
+                        if !self.active_phases.is_empty()
+                            && matches!(
+                                fname.as_str(),
+                                "store_remove" | "store_clear" | "store_compact"
+                            )
+                        {
+                            if let Some(first_arg) = args.first() {
+                                if let Some(root) = expr_root_ident(&first_arg.value) {
+                                    if self.active_phases.iter().any(|p| p == root) {
+                                        self.diagnostics.push(Diagnostic {
+                                            code: "E0862".into(),
+                                            message: format!(
+                                                "cannot call structural mutation `{}` on pinned store `{}` inside `phase({})` block in `{}`",
+                                                fname, root, root, fn_name
+                                            ),
+                                            span: expr.span,
+                                            notes: vec![
+                                                "defer store removal/clearing until after the `phase(...)` block exits".into(),
+                                            ],
+                                            counterexample: BTreeMap::new(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         // `@mem.no_heap` enforcement on calls!
                         if no_heap {
                             if self.all_fns.contains_key(fname) {
@@ -1124,7 +1198,47 @@ impl CheckerCtx {
                         }
                     }
                 }
-                if let ExprKind::Field { field, .. } = &callee.kind {
+                if let ExprKind::Field { target: recv, field } = &callee.kind {
+                    if !self.active_phases.is_empty()
+                        && matches!(
+                            field.as_str(),
+                            "remove" | "clear" | "compact" | "swap_remove" | "truncate" | "drain"
+                        )
+                    {
+                        if let Some(root) = expr_root_ident(recv) {
+                            if self.active_phases.iter().any(|p| p == root) {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0862".into(),
+                                    message: format!(
+                                        "cannot call structural mutation `{}.{}(...)` inside `phase({})` block in `{}`",
+                                        root, field, root, fn_name
+                                    ),
+                                    span: expr.span,
+                                    notes: vec![
+                                        "structural removal/compaction is forbidden during an active `phase(...)` access window; perform it after exiting the block".into(),
+                                    ],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    }
+                    if let Some(allowed_caps) = self.cur_io_caps.clone() {
+                        if let Some(req_cap) = builtin_required_io_cap(field) {
+                            if !allowed_caps.contains(req_cap) {
+                                let allowed_str = format_io_caps(&allowed_caps);
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0860".into(),
+                                    message: format!(
+                                        "capability violation in `{}`: method `.{}()` requires `io[{}]`, but function declares `{}`",
+                                        fn_name, field, req_cap, allowed_str
+                                    ),
+                                    span: expr.span,
+                                    notes: vec![format!("add `{}` to the function's `/ io[...]` capability list", req_cap)],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    }
                     if no_heap && field == "parse" {
                         self.diagnostics.push(Diagnostic {
                             code: "E0701".into(),
@@ -2726,6 +2840,31 @@ impl CheckerCtx {
                         }
                     }
                 }
+                Stmt::Phase { target, body, span } => {
+                    if !var_types.contains_key(target) {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0201".into(),
+                            message: format!(
+                                "undefined store variable `{}` in `phase({})` block in `{}`",
+                                target, target, cur_fn.name
+                            ),
+                            span: *span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    let _ = self.check_block(
+                        body,
+                        cur_fn,
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        var_types,
+                        mutable_vars,
+                        active_mutate,
+                        saw_return,
+                    );
+                }
                 Stmt::While {
                     cond,
                     invariants,
@@ -3993,4 +4132,326 @@ impl CheckerCtx {
         }
     }
 
+    /// Enforces fine-grained `io[Cap]` capability boundaries (`E0860`, docs/05 §2.1 & ADR-0001 D04).
+    pub(super) fn check_call_io_caps(
+        &mut self,
+        fname: &str,
+        args: &[CallArg],
+        allowed_caps: &BTreeSet<String>,
+        fn_name: &str,
+        span: Span,
+    ) {
+        if let Some(target_fn) = self.all_fns.get(fname).cloned() {
+            if target_fn.is_pure {
+                return;
+            }
+            let eff_params = target_fn.effect_params();
+            let decl_effs = target_fn.declared_effects();
+            if let Some(req_caps) = target_fn.declared_io_caps() {
+                for cap in &req_caps {
+                    if !allowed_caps.contains(cap) {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0860".into(),
+                            message: format!(
+                                "capability violation in `{}`: calling `{}` requires `io[{}]`, but `{}` only declares `{}`",
+                                fn_name,
+                                fname,
+                                cap,
+                                fn_name,
+                                format_io_caps(allowed_caps)
+                            ),
+                            span,
+                            notes: vec![format!(
+                                "add `{}` to `{}`'s `/ io[...]` capability clause or refactor `{}`",
+                                cap, fn_name, fname
+                            )],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                }
+                return;
+            }
+            let is_effect_poly = !eff_params.is_empty()
+                && decl_effs
+                    .iter()
+                    .all(|e| e == "pure" || eff_params.contains(e));
+            if is_effect_poly {
+                // Propagate callback function arguments' capability requirements through effect polymorphism.
+                for a in args {
+                    if let ExprKind::Ident(cb_name) = &a.value.kind {
+                        if self.all_fns.contains_key(cb_name) || builtin_required_io_cap(cb_name).is_some() {
+                            self.check_call_io_caps(cb_name, &[], allowed_caps, fn_name, a.value.span);
+                        }
+                    }
+                }
+                return;
+            }
+            // Fail-Closed: unrestricted impure function cannot be called from an explicit `/ io[...]` function.
+            self.diagnostics.push(Diagnostic {
+                code: "E0860".into(),
+                message: format!(
+                    "capability violation in `{}`: calling unrestricted impure function `{}` from `{}` declaring `{}`",
+                    fn_name,
+                    fname,
+                    fn_name,
+                    format_io_caps(allowed_caps)
+                ),
+                span,
+                notes: vec![format!(
+                    "annotate `{}` with `pure fn` or an explicit `/ io[...]` capability subset of `{}`",
+                    fname,
+                    format_io_caps(allowed_caps)
+                )],
+                counterexample: BTreeMap::new(),
+            });
+            return;
+        }
+        if let Some(req_cap) = builtin_required_io_cap(fname) {
+            if !allowed_caps.contains(req_cap) {
+                self.diagnostics.push(Diagnostic {
+                    code: "E0860".into(),
+                    message: format!(
+                        "capability violation in `{}`: builtin `{}` requires `io[{}]`, but `{}` only declares `{}`",
+                        fn_name,
+                        fname,
+                        req_cap,
+                        fn_name,
+                        format_io_caps(allowed_caps)
+                    ),
+                    span,
+                    notes: vec![format!(
+                        "add `{}` to `{}`'s `/ io[...]` capability list",
+                        req_cap, fn_name
+                    )],
+                    counterexample: BTreeMap::new(),
+                });
+            }
+        }
+    }
+
+    /// Enforces `phase(store)` non-escaping view invariant (`E0863`, docs/05 §1.2 & ADR-0001 D03/D09).
+    pub(super) fn check_phase_escape(&mut self, blk: &Block, store_var: &str, fn_name: &str) {
+        let mut local_bindings: BTreeSet<String> = BTreeSet::new();
+        let mut view_aliases: BTreeSet<String> = BTreeSet::new();
+        view_aliases.insert(store_var.to_string());
+        self.check_phase_escape_block(blk, store_var, fn_name, &mut local_bindings, &mut view_aliases);
+    }
+
+    fn check_phase_escape_block(
+        &mut self,
+        blk: &Block,
+        store_var: &str,
+        fn_name: &str,
+        local_bindings: &mut BTreeSet<String>,
+        view_aliases: &mut BTreeSet<String>,
+    ) {
+        let is_store_view_expr = |e: &Expr, aliases: &BTreeSet<String>| -> bool {
+            match &e.kind {
+                ExprKind::Ident(id) => aliases.contains(id),
+                ExprKind::Field { target, field } => {
+                    matches!(field.as_str(), "items" | "sparse" | "gens")
+                        && expr_root_ident(target).is_some_and(|r| aliases.contains(r))
+                }
+                ExprKind::Call { callee, .. } => {
+                    if let ExprKind::Field { target, field } = &callee.kind {
+                        matches!(field.as_str(), "values" | "items" | "iter" | "slice")
+                            && expr_root_ident(target).is_some_and(|r| aliases.contains(r))
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+
+        for st in &blk.stmts {
+            match st {
+                Stmt::Let { name, value, .. } => {
+                    local_bindings.insert(name.clone());
+                    if is_store_view_expr(value, view_aliases) {
+                        view_aliases.insert(name.clone());
+                    }
+                }
+                Stmt::LetTuple { names, .. } => {
+                    for n in names {
+                        local_bindings.insert(n.clone());
+                    }
+                }
+                Stmt::Assign { target, value, span, .. } => {
+                    if let Some(root) = expr_root_ident(target) {
+                        if !local_bindings.contains(root) && is_store_view_expr(value, view_aliases) {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0863".into(),
+                                message: format!(
+                                    "phase view escape in `{}`: cannot assign store `{}` or its phase view to outer variable `{}` inside `phase({})`",
+                                    fn_name, store_var, root, store_var
+                                ),
+                                span: *span,
+                                notes: vec![
+                                    "extract concrete scalar/copied values rather than escaping the pinned store or its view out of `phase(...)`".into(),
+                                ],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
+                }
+                Stmt::Return { value: Some(e), span } => {
+                    if is_store_view_expr(e, view_aliases) {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0863".into(),
+                            message: format!(
+                                "phase view escape in `{}`: cannot return pinned store `{}` or its phase view from inside `phase({})`",
+                                fn_name, store_var, store_var
+                            ),
+                            span: *span,
+                            notes: vec![
+                                "exit the `phase(...)` block before returning the store, or return an extracted element value".into(),
+                            ],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::Mutate { body, .. }
+                | Stmt::Phase { body, .. }
+                | Stmt::Defer { body, .. } => {
+                    self.check_phase_escape_block(body, store_var, fn_name, local_bindings, view_aliases);
+                }
+                Stmt::Expr { expr, .. } => {
+                    self.check_phase_escape_expr(expr, store_var, fn_name, local_bindings, view_aliases);
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = &blk.tail {
+            self.check_phase_escape_expr(t, store_var, fn_name, local_bindings, view_aliases);
+        }
+    }
+
+    fn check_phase_escape_expr(
+        &mut self,
+        expr: &Expr,
+        store_var: &str,
+        fn_name: &str,
+        local_bindings: &mut BTreeSet<String>,
+        view_aliases: &mut BTreeSet<String>,
+    ) {
+        match &expr.kind {
+            ExprKind::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                self.check_phase_escape_block(then_block, store_var, fn_name, local_bindings, view_aliases);
+                if let Some(eb) = else_branch {
+                    self.check_phase_escape_expr(eb, store_var, fn_name, local_bindings, view_aliases);
+                }
+            }
+            ExprKind::Block(b) => {
+                self.check_phase_escape_block(b, store_var, fn_name, local_bindings, view_aliases);
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms {
+                    self.check_phase_escape_expr(&a.body, store_var, fn_name, local_bindings, view_aliases);
+                }
+            }
+            _ => {}
+        }
+    }
+
+}
+
+fn expr_root_ident(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Ident(s) => Some(s.as_str()),
+        ExprKind::Field { target, .. } | ExprKind::Index { target, .. } => expr_root_ident(target),
+        _ => None,
+    }
+}
+
+fn format_io_caps(caps: &BTreeSet<String>) -> String {
+    if caps.is_empty() {
+        "io[]".to_string()
+    } else {
+        let items: Vec<&str> = caps.iter().map(|s| s.as_str()).collect();
+        format!("io[{}]", items.join(", "))
+    }
+}
+
+/// Maps impure builtins / syscalls to their fine-grained `io[Cap]` capability category.
+pub(super) fn builtin_required_io_cap(name: &str) -> Option<&'static str> {
+    if matches!(
+        name,
+        "sys_read_file" | "sys_write_file" | "sys_file_ok" | "read_file" | "write_file"
+    ) || name.starts_with("sys_fs_")
+    {
+        return Some("Fs");
+    }
+    if name.starts_with("net_")
+        || name.starts_with("reactor_")
+        || name.starts_with("sys_http_")
+        || name.starts_with("sys_tcp_")
+        || name.starts_with("sys_udp_")
+        || name.starts_with("sys_dns_")
+        || name.starts_with("sys_tls_")
+        || name.starts_with("sys_unix_")
+    {
+        return Some("Net");
+    }
+    if matches!(
+        name,
+        "time_now_ms"
+            | "time_now_ns"
+            | "time_unix_secs"
+            | "time_local_offset_secs"
+            | "thread_sleep_ms"
+            | "async_sleep"
+            | "async_sleep_cancellable"
+    ) || name.starts_with("sys_time_")
+    {
+        return Some("Clock");
+    }
+    if name.starts_with("sys_sqlite_")
+        || name.starts_with("sys_pg_")
+        || name.starts_with("sqlite_")
+        || name.starts_with("pg_")
+    {
+        return Some("Db");
+    }
+    if matches!(name, "sys_env" | "sys_set_env" | "sys_args" | "sys_cwd") {
+        return Some("Env");
+    }
+    if matches!(
+        name,
+        "sys_exec" | "sys_exec_args" | "sys_exec_stderr" | "sys_exec_exit_code" | "sys_exit" | "sys_pid"
+    ) {
+        return Some("Process");
+    }
+    if matches!(
+        name,
+        "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "dbg"
+            | "sys_write_stdout"
+            | "sys_write_stderr"
+            | "sys_read_line"
+            | "sys_is_eof"
+    ) {
+        return Some("Stdio");
+    }
+    if name.starts_with("win_") || name.starts_with("metal_") {
+        return Some("Gpu");
+    }
+    if let Some(b) = lookup_builtin(name) {
+        if !b.is_pure {
+            if name.starts_with("gpu_") || name.starts_with("tg_") {
+                return Some("Gpu");
+            }
+            return Some("Io");
+        }
+    }
+    None
 }

@@ -710,7 +710,7 @@ fn collect_block_user_idents(b: &Block, out: &mut BTreeSet<String>) {
             Stmt::Return { value: Some(v), .. } => collect_expr_user_idents(v, out),
             Stmt::Assert { cond, .. } => collect_expr_user_idents(cond, out),
             Stmt::Expr { expr, .. } => collect_expr_user_idents(expr, out),
-            Stmt::Mutate { target, body, .. } => {
+            Stmt::Mutate { target, body, .. } | Stmt::Phase { target, body, .. } => {
                 out.insert(target.clone());
                 collect_block_user_idents(body, out);
             }
@@ -1026,6 +1026,8 @@ struct CheckerCtx {
     in_unsafe: bool,
     in_ghost: bool,
     in_critical_section: Option<&'static str>,
+    cur_io_caps: Option<BTreeSet<String>>,
+    active_phases: Vec<String>,
     ssa_counter: usize,
     cur_float_sorts: BTreeMap<String, crate::smt::SmtSort>,
     cur_bool_vars: BTreeSet<String>,
@@ -1707,6 +1709,8 @@ impl CheckerCtx {
             in_unsafe: false,
             in_ghost: false,
             in_critical_section: None,
+            cur_io_caps: None,
+            active_phases: Vec::new(),
             ssa_counter: 0,
             cur_float_sorts: BTreeMap::new(),
             cur_bool_vars: BTreeSet::new(),
@@ -1777,6 +1781,8 @@ impl CheckerCtx {
             in_unsafe: false,
             in_ghost: false,
             in_critical_section: None,
+            cur_io_caps: None,
+            active_phases: Vec::new(),
             ssa_counter: 0,
             cur_float_sorts: BTreeMap::new(),
             cur_bool_vars: BTreeSet::new(),

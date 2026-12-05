@@ -439,7 +439,10 @@ pub(super) fn collect_direct_calls_in_block(blk: &Block, out: &mut BTreeSet<Stri
                 collect_direct_calls_in_expr(iter, out);
                 collect_direct_calls_in_block(body, out);
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 collect_direct_calls_in_block(body, out);
             }
             Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
@@ -938,7 +941,10 @@ pub(super) fn block_has_loop_spec(blk: &Block) -> bool {
             }
             Stmt::Return { value, .. } => value.as_ref().is_some_and(expr_has_loop_spec),
             Stmt::For { iter, body, .. } => expr_has_loop_spec(iter) || block_has_loop_spec(body),
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            Stmt::Mutate { body, .. }
+            | Stmt::Phase { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Ghost { body, .. } => {
                 block_has_loop_spec(body)
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => false,
